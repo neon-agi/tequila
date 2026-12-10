@@ -145,6 +145,10 @@ struct File {
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
     heap: bool,
+    /// Its `.views` file has a `keep-translation-views` line: the replacement was
+    /// emitted by `larp-shader` itself, so it keeps the translation's `slot_views`
+    /// (`BYTES_IN_HEAP`), `half_views`, and `lds_meetings`.
+    keep_translation_views: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
 }
@@ -256,10 +260,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
             let views = views(&path);
             match views {
-                Ok((views, heap)) => {
+                Ok((views, heap, keep_translation_views)) => {
                     let file = files.get_mut(&key).expect("checked above");
                     file.views = views;
                     file.heap = heap;
+                    file.keep_translation_views = keep_translation_views;
                     Ok(())
                 }
                 Err(why) => {
@@ -317,12 +322,15 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// parameter> <dword>` (decimal; `#` begins a comment), `k` below
 /// `RTAS_VIEWS` and each at most once, the dword a multiple of 8 (a view
 /// descriptor is 32 bytes), optionally followed by the word `positions`
-/// ([`View`]); and a line `heap` for a replacement that also picks
-/// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
+/// ([`View`]); a line `heap` for a replacement that also picks structures
+/// from the view heap; and an optional `keep-translation-views` line for a
+/// translator-emitted `.dxil` that shares `BYTES_IN_HEAP`, `half_views`, and
+/// `lds_meetings` with the native translation.
+fn views(path: &Path) -> Result<(Vec<View>, bool, bool), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
+    let mut keep_translation_views = false;
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -330,6 +338,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         if line == "heap" {
             heap = true;
+            continue;
+        }
+        if line == "keep-translation-views" {
+            keep_translation_views = true;
             continue;
         }
         let bad =
@@ -359,10 +371,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         views.push(View { k: k as u8, slot, dword, positions });
     }
-    if views.is_empty() {
+    if views.is_empty() && !keep_translation_views {
         return Err("it declares no structure view".to_owned());
     }
-    Ok((views, heap))
+    Ok((views, heap, keep_translation_views))
 }
 
 /// What an `.interface` file declares ([`Interface`]).
@@ -446,6 +458,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bindings,
         views: Vec::new(),
         heap: false,
+        keep_translation_views: false,
         interface: None,
     };
     Ok(((hash, stage), file))
@@ -633,23 +646,25 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     *host = with;
     host.dxil = file.bytes.clone();
-    // The replacement's own code says how it reads its views: no place is
-    // shown an unsigned twin for it (`crate::halves`).
-    host.half_views.clear();
-    host.half_accesses = 0;
-    // And it takes every entry of its tables as a view's slot alone: none
-    // is named by its bytes' place for it
-    // (`larp_shader::emit::BYTES_IN_HEAP`).
-    host.slot_views = host
-        .user_data
-        .iter()
-        .filter(|u| u.root == RootType::Table)
-        .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    // (nor are the translation's meetings its)
-    host.lds_meetings = [0; 2];
+    if !file.keep_translation_views {
+        // The replacement's own code says how it reads its views: no place is
+        // shown an unsigned twin for it (`crate::halves`).
+        host.half_views.clear();
+        host.half_accesses = 0;
+        // And it takes every entry of its tables as a view's slot alone: none
+        // is named by its bytes' place for it
+        // (`larp_shader::emit::BYTES_IN_HEAP`).
+        host.slot_views = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // (nor are the translation's meetings its)
+        host.lds_meetings = [0; 2];
+    }
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -667,6 +682,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
+        keep_translation_views = file.keep_translation_views,
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
@@ -830,4 +846,26 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_parses_keep_translation_views() {
+        let dir = std::env::temp_dir().join(format!("larp_sr_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("39f0e9aeb156a61c.compute.views");
+        std::fs::write(&p, "# translator-emitted DXIL\nkeep-translation-views\n").unwrap();
+        let (v, heap, keep) = views(&p).unwrap();
+        assert!(v.is_empty());
+        assert!(!heap);
+        assert!(keep);
+
+        let empty = dir.join("empty.compute.views");
+        std::fs::write(&empty, "# only comment\n").unwrap();
+        assert!(views(&empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
