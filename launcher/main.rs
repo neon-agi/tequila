@@ -179,6 +179,7 @@ fn run() -> Result<i32, String> {
     set_if_not_default(&mut cmd, "compile_threads", "LARP_PRELOAD_THREADS", "16");
     set_if_not_default(&mut cmd, "heap_nonuniform", "LARP_HEAP_NONUNIFORM", "default");
     set_if_not_default(&mut cmd, "amd_leave_out", "LARP_AMD_LEAVE_OUT", "default");
+    set_if_not_default(&mut cmd, "amd_fast_lower", "LARP_AMD_FAST_LOWER", "default");
     set_if_not_default(&mut cmd, "audio_gain", "LARP_DSP_GAIN", "default");
 
     if opt(&opts, "darner_mouse", "default") == "on" {

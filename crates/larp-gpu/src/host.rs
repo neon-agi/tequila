@@ -2052,6 +2052,11 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        if larp_shader::emit::amd_fast_lower() {
+            tracing::info!(
+                "shader translation: AMD RDNA native fast lowering active (LARP_AMD_FAST_LOWER=1: legacyF32ToF16, native FMax/FMin/Frc, const legacy_mul; exact var*var legacy_mul & med3)"
+            );
+        }
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see

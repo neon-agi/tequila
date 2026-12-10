@@ -2124,6 +2124,26 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether RDNA-native fast lowering is active (`LARP_AMD_FAST_LOWER=0|1`,
+/// default ON on AMD hosts via [`set_host_amd`]):
+/// - `max_min` → plain `FMax`/`FMin` (AMD RDNA hardware natively orders `-0 < +0`)
+/// - `fract` → plain `Frc` (AMD RDNA `v_fract_f32` natively guarantees `[0, 1)`)
+/// - `f16_bits` → `dx.op.legacyF32ToF16` (1 hardware `v_cvt_f16_f32` vs 42 int ops)
+/// - `legacy_mul` with a normal finite non-zero constant → plain `fmul`
+///   (mathematically NaN/Inf-equivalent; `var × var` keeps its `0 * anything = 0`
+///   guard, and `med3` keeps its exact NaN guard to prevent volumetric sky blocks).
+pub fn amd_fast_lower() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("LARP_AMD_FAST_LOWER").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            Some("0" | "off" | "false" | "no") => Some(false),
+            _ => None,
+        }
+    });
+    ov.unwrap_or_else(host_is_amd)
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -5087,6 +5107,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if amd_fast_lower() {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5131,6 +5154,16 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if amd_fast_lower() {
+            return self.s.op(
+                self.cur,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[f],
+            );
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5275,6 +5308,9 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        if amd_fast_lower() {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -5331,8 +5367,11 @@ impl<'a> Lower<'a> {
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
-        if self.same_fsrc(inst, 0, 1) {
-            return self.s.m.bin(c, Bin::Mul, a, a);
+        if self.same_fsrc(inst, 0, 1)
+            || (amd_fast_lower()
+                && (self.s.m.is_finite_nonzero_f32(a) || self.s.m.is_finite_nonzero_f32(b)))
+        {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);

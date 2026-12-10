@@ -290,6 +290,17 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+    /// True iff `v` is a normal finite non-zero f32 constant (neither ±0, denormal, ±Inf, nor NaN).
+    pub fn is_finite_nonzero_f32(&self, v: V) -> bool {
+        if let V::Const(id) = v
+            && let Some((_, Const::Float(bits))) = self.consts.get(id as usize)
+        {
+            let exp = (bits >> 23) & 0xFF;
+            exp != 0 && exp != 0xFF
+        } else {
+            false
+        }
+    }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
@@ -1609,5 +1620,30 @@ mod tests {
             }
             assert!(!m.write().is_empty());
         }
+    }
+
+    #[test]
+    fn finite_nonzero_f32_rejects_zeros_denormals_infs_and_nans() {
+        let mut m = Module::default();
+        for bits in [
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            0x0000_0001u32, // min subnormal
+            0x007F_FFFFu32, // max subnormal
+            0x8000_0001u32, // neg subnormal
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+            0x7FC0_0001u32, // payload NaN
+        ] {
+            let v = m.f32(bits);
+            assert!(!m.is_finite_nonzero_f32(v), "bits={bits:#010x} must be rejected");
+        }
+        for val in [1.0f32, -1.0, 0.5, -0.125, f32::MIN_POSITIVE, f32::MAX, f32::MIN] {
+            let v = m.f32(val.to_bits());
+            assert!(m.is_finite_nonzero_f32(v), "val={val} must be accepted");
+        }
+        let iv = m.i32(0x3F80_0000);
+        assert!(!m.is_finite_nonzero_f32(iv));
     }
 }
