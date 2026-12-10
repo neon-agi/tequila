@@ -84,7 +84,15 @@ fn heap_size(kind: Kind) -> u64 {
 }
 
 fn most_for(kind: Kind) -> u64 {
-    MOST.min(heap_size(kind) / 2)
+    if crate::host::host().is_some_and(|h| h.is_uma()) {
+        // Allow full-slab (up to 16 MiB) buffers such as 16 MiB `texevents`/`pieces`
+        // upload arenas and 8-16 MiB RT scratch buffers to stay pooled in `heaps.rs`
+        // instead of falling through to unpooled `CreateCommittedResource` WDDM
+        // paging stalls (81-87 ms `ExecuteCommandLists` spikes seen when capped at 8 MiB).
+        MOST.min(heap_size(kind))
+    } else {
+        MOST.min(heap_size(kind) / 2)
+    }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -276,7 +284,15 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        let max_spares = if crate::host::host().is_some_and(|h| h.is_uma()) { 2 } else { 1 };
+        let other_empty = || {
+            pool.heaps
+                .iter()
+                .enumerate()
+                .filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+                .count()
+                >= max_spares
+        };
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {

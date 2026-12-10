@@ -38,6 +38,9 @@ fn main() {
     // zip); and nothing, read as "source", otherwise. A rebuild picks up a
     // new tag: cargo watches .git/HEAD, not the tags.
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/refs/heads");
+    println!("cargo:rerun-if-changed=../../.git/refs/tags");
+    println!("cargo:rerun-if-changed=../../.git/packed-refs");
     println!("cargo:rerun-if-env-changed=LARP_RELEASE_VERSION");
     let version = std::env::var("LARP_RELEASE_VERSION")
         .ok()
