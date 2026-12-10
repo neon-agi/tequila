@@ -14383,15 +14383,20 @@ impl Host {
     /// Whether committed-heap GPU-read-only buffer objects (`Shadow::uploaded_copy`)
     /// use true UMA zero-copy (`OpenExistingHeapFromAddress`) directly over title
     /// CPU memory (0 duplicate RAM, 0 CPU diff-scan, 0 copy-queue transfers).
-    /// Enabled by default on UMA; set `LARP_UMA_ZEROCOPY_BUFOBJ=0` to disable.
+    /// Disabled by default (opt-in via `LARP_UMA_ZEROCOPY_BUFOBJ=1`): binding
+    /// live title RAM (`0xd00000000`) directly bypasses `bufobj` write-lock
+    /// isolation, allowing the GPU to read half-written CPU data during open
+    /// write locks (e.g., vehicle-collision updates) and triggering GPU page
+    /// faults / black-screen hangs on AMD UMA. `CUSTOM WB L0` + 64B AVX2
+    /// diff-copy provides safe lock-close isolation with 0 copy-queue transfers.
     pub(crate) fn uma_zerocopy_bufobj(&self) -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             if !self.is_uma() {
                 return false;
             }
-            !std::env::var("LARP_UMA_ZEROCOPY_BUFOBJ").ok().is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            std::env::var("LARP_UMA_ZEROCOPY_BUFOBJ").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
             })
         })
     }
