@@ -799,9 +799,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let eager_commit = std::env::var("LARP_PHYSICAL_EAGER_COMMIT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+    let mut handle = if pool || !eager_commit { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !pool && eager_commit && !handle.is_null();
+    if !whole && !pool && handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,

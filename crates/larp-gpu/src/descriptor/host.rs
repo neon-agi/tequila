@@ -3576,22 +3576,27 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?, false)))
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
                     let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    Some((twin, twin_uav(twin, desc.as_ref())?, true))
                 });
+            let mut twin_plane = None;
             let texture = match twin {
-                Some((twin, view)) => {
+                Some((twin, view, is_plane)) => {
                     desc = Some(view);
+                    twin_plane = Some(is_plane);
                     twin
                 }
                 None => texture,
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
+            }
+            if let Some(is_plane) = twin_plane {
+                crate::resource::note_twin_uav_bound(resource, is_plane);
             }
             if let Some(d) = &desc
                 && !in_texture(texture, &view_words(d), 2, true)

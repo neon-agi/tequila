@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -148,6 +148,12 @@ pub(crate) struct Shadow {
     /// Serializes direct CPU writes to this copy when two threads touch the same
     /// buffer concurrently (e.g., `tex_unlock` vs open-lock submit).
     direct_lock: Mutex<()>,
+    /// Last `crate::watch` asking generation completely scanned into `data`
+    /// while no write lock was open (`0` before the first watched update).
+    direct_watch_since: AtomicU64,
+    /// Decommit duplicate CPU `wcheap` pages once `Upload::First` finishes
+    /// copying initial data for a non-ring GPU-owned `taken` buffer on UMA.
+    decommit_after_first: AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1565,10 +1571,70 @@ unsafe fn diff_copy_avx2(dst: &mut [u8], src: &[u8]) -> usize {
     written
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn diff_copy_avx512(dst: &mut [u8], src: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        _mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_mask_storeu_epi8,
+    };
+    let n = dst.len().min(src.len());
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    // Unrolled 128-byte (2 full cache lines) Zen 5 native 512-bit fast path:
+    // hardware byte-masked stores (`vmovdqu8 {k1}`) write only changed bytes
+    // in a single instruction with zero stack spill and open-lock safety.
+    while i + 128 <= n {
+        // SAFETY: `i + 128 <= n`.
+        let sv0 = unsafe { _mm512_loadu_si512(s_ptr.add(i).cast()) };
+        let dv0 = unsafe { _mm512_loadu_si512(d_ptr.add(i).cast()) };
+        let sv1 = unsafe { _mm512_loadu_si512(s_ptr.add(i + 64).cast()) };
+        let dv1 = unsafe { _mm512_loadu_si512(d_ptr.add(i + 64).cast()) };
+        let neq0 = _mm512_cmpneq_epi8_mask(sv0, dv0);
+        let neq1 = _mm512_cmpneq_epi8_mask(sv1, dv1);
+        if (neq0 | neq1) != 0 {
+            if neq0 != 0 {
+                unsafe { _mm512_mask_storeu_epi8(d_ptr.add(i).cast(), neq0, sv0) };
+                written += neq0.count_ones() as usize;
+            }
+            if neq1 != 0 {
+                unsafe { _mm512_mask_storeu_epi8(d_ptr.add(i + 64).cast(), neq1, sv1) };
+                written += neq1.count_ones() as usize;
+            }
+        }
+        i += 128;
+    }
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let sv = unsafe { _mm512_loadu_si512(s_ptr.add(i).cast()) };
+        let dv = unsafe { _mm512_loadu_si512(d_ptr.add(i).cast()) };
+        let neq = _mm512_cmpneq_epi8_mask(sv, dv);
+        if neq != 0 {
+            unsafe { _mm512_mask_storeu_epi8(d_ptr.add(i).cast(), neq, sv) };
+            written += neq.count_ones() as usize;
+        }
+        i += 64;
+    }
+    if i < n {
+        // SAFETY: AVX-512 implies AVX2.
+        written += unsafe { diff_copy_avx2(&mut dst[i..n], &src[i..n]) };
+    }
+    written
+}
+
 fn diff_copy_wb(dst: &mut [u8], src: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        if dst.len().min(src.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        let n = dst.len().min(src.len());
+        if n >= 64
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: runtime AVX-512F + AVX-512BW feature check succeeded above.
+            return unsafe { diff_copy_avx512(dst, src) };
+        }
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
             return unsafe { diff_copy_avx2(dst, src) };
         }
@@ -2212,6 +2278,8 @@ impl Shadow {
             direct_uploaded: false,
             direct_taken: false,
             direct_lock: Mutex::new(()),
+            direct_watch_since: AtomicU64::new(0),
+            decommit_after_first: AtomicBool::new(false),
             readback: None,
             slab: None,
             held: Default::default(),
@@ -3763,6 +3831,9 @@ struct Entry {
     /// Of such a buffer: title memory holds bytes the CPU wrote (initial
     /// data, a write lock closed) that go up to the copy once it is made.
     upload: bool,
+    /// Decommit duplicate CPU `wcheap` pages once the one-time initial upload
+    /// completes (non-ring GPU-owned `taken` buffer with `initial_data`).
+    decommit_after_first: bool,
     /// A buffer object of `crate::bufobj`, in its class or not: while in
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
@@ -3915,8 +3986,9 @@ pub(crate) enum Registered {
     /// Mirrored, as any title memory.
     Mirrored,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
-    /// with whether it has bytes the CPU wrote (initial data).
-    Taken(bool),
+    /// with whether it has bytes the CPU wrote (initial data), and whether its
+    /// duplicate CPU pages should be decommitted once that initial upload runs.
+    Taken { initial_data: bool, decommit_after_first: bool },
     /// A buffer object of `crate::bufobj`.
     Uploaded(Arc<crate::bufobj::Object>),
 }
@@ -3954,7 +4026,7 @@ pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let end = start + len;
     let take = match class {
-        Registered::Taken(data) => Some(data),
+        Registered::Taken { initial_data, .. } => Some(initial_data),
         _ => None,
     };
     let uploaded = matches!(class, Registered::Uploaded(_));
@@ -3996,12 +4068,17 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 stale.extend(gone);
             }
         }
-        let (taken, upload, object) = match class {
-            Registered::Mirrored => (false, false, None),
-            Registered::Taken(data) => (true, data, None),
-            Registered::Uploaded(object) => (false, false, Some(object)),
+        let (taken, upload, decommit_after_first, object) = match class {
+            Registered::Mirrored => (false, false, false, None),
+            Registered::Taken { initial_data, decommit_after_first } => {
+                (true, initial_data, decommit_after_first, None)
+            }
+            Registered::Uploaded(object) => (false, false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert(
+            (start, resource),
+            Entry { end, shadow: None, taken, upload, decommit_after_first, object },
+        ) {
             told = told.max(old.end);
         }
         // The buffer answers for its range from now on (and the one it
@@ -4061,8 +4138,23 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// Fallback (e.g. `wcdemand` pages that may be uncommitted): streams through a
 /// stack-allocated 16 KiB L1-resident chunk buffer instead of retaining a
 /// multi-MB per-thread heap scratch vector.
+fn bufobj_watch_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_UMA_BUFOBJ_WATCH")
+            .ok()
+            .and_then(|v| match v.trim() {
+                "0" | "false" | "off" => Some(false),
+                "1" | "true" | "on" => Some(true),
+                _ => None,
+            })
+            .unwrap_or(true)
+    })
+}
+
 fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
     const CHUNK: usize = 16 << 10;
+    const WATCH_MIN_BYTES: usize = 256 << 10;
     let began = std::time::Instant::now();
     let _guard = shadow.direct_lock.lock().unwrap_or_else(|e| e.into_inner());
     let n = shadow.len as usize;
@@ -4070,11 +4162,45 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
     // SAFETY: `shadow.data` is a live persistent `CUSTOM WRITE_BACK L0`
     // mapping of at least `n` bytes, serialized by `shadow.direct_lock`.
     let dst = unsafe { std::slice::from_raw_parts_mut(shadow.data, n) };
-    let (written, zero_scratch) = if crate::regions::in_committed_heap(start, n) {
+    let (scanned, written, zero_scratch) = if crate::regions::in_committed_heap(start, n) {
         // SAFETY: `in_committed_heap` guarantees `[start, start + n)` is
         // committed `PAGE_READWRITE` title memory for the lifetime of the run.
         let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
-        (diff_copy_wb(dst, src), true)
+        if n >= WATCH_MIN_BYTES
+            && bufobj_watch_skip_enabled()
+            && let Some((now, dirty)) = crate::watch::writes(start, start + n)
+        {
+            let since = shadow.direct_watch_since.load(Ordering::Relaxed);
+            let (scanned, written) = if since == 0 {
+                (n, diff_copy_wb(dst, src))
+            } else {
+                let mut scanned = 0usize;
+                let mut written = 0usize;
+                let end = start + n;
+                for &(page, w) in &dirty {
+                    if w > since {
+                        let p_start = (page * crate::watch::PAGE).max(start);
+                        let p_end = ((page + 1) * crate::watch::PAGE).min(end);
+                        if p_start < p_end {
+                            let off = p_start - start;
+                            let len = p_end - p_start;
+                            written += diff_copy_wb(&mut dst[off..off + len], &src[off..off + len]);
+                            scanned += len;
+                        }
+                    }
+                }
+                (scanned, written)
+            };
+            // Only advance the clean watermark when no write lock is currently
+            // open on the object so any concurrent open-lock writes are always
+            // re-verified on `tex_unlock`.
+            if !object.lock_open() {
+                shadow.direct_watch_since.store(now, Ordering::Relaxed);
+            }
+            (scanned, written, true)
+        } else {
+            (n, diff_copy_wb(dst, src), true)
+        }
     } else {
         let mut buf = [0u8; CHUNK];
         let mut written = 0usize;
@@ -4088,12 +4214,12 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
             written += diff_copy_wb(&mut dst[off..off + step], slice);
             off += step;
         }
-        (written, false)
+        (n, written, false)
     };
     std::sync::atomic::fence(Ordering::Release);
     crate::bufobj::sent(object, crate::bufobj::Sent::Close, dst);
     DIRECT_BUFOBJ_WRITES[0].fetch_add(1, Ordering::Relaxed);
-    DIRECT_BUFOBJ_WRITES[1].fetch_add(n as u64, Ordering::Relaxed);
+    DIRECT_BUFOBJ_WRITES[1].fetch_add(scanned as u64, Ordering::Relaxed);
     DIRECT_BUFOBJ_WRITES[2].fetch_add(written as u64, Ordering::Relaxed);
     if zero_scratch {
         DIRECT_BUFOBJ_WRITES[3].fetch_add(1, Ordering::Relaxed);
@@ -4438,6 +4564,9 @@ fn owned_upload_held(
                 let i = why as usize * 2;
                 OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
                 OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+            }
+            if matches!(why, Upload::First) && shadow.decommit_after_first.swap(false, Ordering::Relaxed) {
+                crate::wcdemand::decommit_owned(shadow.start as usize, shadow.len as usize);
             }
         }
     }
@@ -5089,6 +5218,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 } else if copy.direct_taken {
                     direct_taken_upload(&copy, Upload::First);
                     entry.upload = false;
+                    if entry.decommit_after_first {
+                        entry.decommit_after_first = false;
+                        crate::wcdemand::decommit_owned(copy.start as usize, copy.len as usize);
+                    }
                 }
             }
             if let Some(object) = &copy.uploaded {
@@ -5099,6 +5232,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if first && copy.uploaded.is_none() {
                 entry.upload = false;
+                if entry.decommit_after_first {
+                    entry.decommit_after_first = false;
+                    copy.decommit_after_first.store(true, Ordering::Relaxed);
+                }
             }
             let old = if stale { entry.shadow.take() } else { None };
             if old.is_some() {
@@ -5754,12 +5891,12 @@ mod diff_copy_tests {
 
     #[test]
     fn diff_copy_wb_handles_single_byte_in_every_64b_cacheline_slot() {
-        for pos in 0..96 {
-            let base = vec![0x3Cu8; 160];
+        for pos in 0..160 {
+            let base = vec![0x3Cu8; 320];
             let mut src = base.clone();
             src[pos] = 0xC3;
             let mut dst = base.clone();
-            // Exercise both aligned (offset 0) and unaligned (offset 3) starts.
+            // Exercise both aligned (offset 0) and unaligned (offset 3) starts across 128B AVX-512 + 64B + 32B + tail.
             assert_eq!(diff_copy_wb(&mut dst, &src), 1, "aligned single-byte mismatch at pos={pos}");
             assert_eq!(dst, src);
             let mut dst_unaligned = base.clone();

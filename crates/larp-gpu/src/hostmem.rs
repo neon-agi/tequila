@@ -443,7 +443,20 @@ pub(crate) fn summary_info() {
     let wc = match title_wc_heap_use() {
         Some([used, size, _]) if size > 0 => match crate::wcdemand::committed_bytes() {
             Some((now_b, peak_b)) => {
-                format!("; wcheap {}/{} MB handed out, committed {} MB (peak {} MB)", mb(used), mb(size), mb(now_b), mb(peak_b))
+                let (decom_b, faults) = crate::wcdemand::uma_decommitted_stats();
+                if decom_b > 0 || faults > 0 {
+                    format!(
+                        "; wcheap {}/{} MB handed out, committed {} MB (peak {} MB, uma decommitted {} MB, faults {})",
+                        mb(used),
+                        mb(size),
+                        mb(now_b),
+                        mb(peak_b),
+                        mb(decom_b),
+                        faults,
+                    )
+                } else {
+                    format!("; wcheap {}/{} MB handed out, committed {} MB (peak {} MB)", mb(used), mb(size), mb(now_b), mb(peak_b))
+                }
             }
             None => format!("; wcheap {}/{} MB handed out (committed whole)", mb(used), mb(size)),
         },

@@ -378,6 +378,14 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Precomputed copyable footprints for the stencil plane's `through`
+    /// buffer so `record_twin_copy` allocates zero heap memory and makes zero
+    /// `GetCopyableFootprints` driver calls per barrier.
+    pub(crate) footprints: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
+    /// Whether an unordered-access view was ever actually created on `colour`
+    /// (`[0]`) or `plane` (`[1]`), so `twin_out` skips copying/drawing back
+    /// any plane no shader ever bound for UAV writes.
+    pub(crate) uav_bound: [std::sync::atomic::AtomicBool; 2],
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -385,6 +393,18 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    #[inline]
+    pub(crate) fn colour_uav_bound(&self) -> bool {
+        self.uav_bound[0].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn plane_uav_bound(&self) -> bool {
+        self.uav_bound[1].load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl Drop for Twin {
@@ -440,6 +460,17 @@ pub(crate) fn twin_plane_resource<'a>(
     twin.plane
         .as_ref()
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+}
+
+/// Records that a host UAV descriptor was actually created on `colour`
+/// (`plane == false`) or `plane` (`plane == true`) of `this`.
+pub(crate) fn note_twin_uav_bound(this: This, plane: bool) {
+    if this.is_null() {
+        return;
+    }
+    if let Some((_, Some(t))) = hosted(this, true) {
+        t.uav_bound[usize::from(plane)].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -513,19 +544,20 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
-    let through = if stencil {
+    let (through, footprints) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
         let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
+        // SAFETY: a plain query writing `planes` footprints; the out pointers are ours.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
                 planes,
                 0,
-                None,
+                Some(rows.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut bytes),
@@ -535,9 +567,9 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        Some(buffer)
+        (Some(buffer), rows.into_boxed_slice())
     } else {
-        None
+        (None, Box::default())
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -579,6 +611,8 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
+        footprints,
+        uav_bound: Default::default(),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))

@@ -236,7 +236,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
             CREATING.with(|cell| cell.set(Some(c)));
             crate::copyback::readbacks::created(start, len, coherent);
-            return Registered::Taken(true);
+            return Registered::Taken { initial_data: true, decommit_after_first: false };
         }
     }
     let candidate = c.allocates
@@ -281,7 +281,14 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
         return Registered::Uploaded(object);
     }
-    if taken { Registered::Taken(c.initial_data) } else { Registered::Mirrored }
+    if taken {
+        Registered::Taken {
+            initial_data: c.initial_data,
+            decommit_after_first: !c.ring && c.initial_data,
+        }
+    } else {
+        Registered::Mirrored
+    }
 }
 
 /// At the return of a creation that allocated `resource`'s memory: the
@@ -361,6 +368,9 @@ pub fn create_ended(ok: bool) {
             }
             let _ = len;
         } else if ok {
+            if !c.ring && !c.initial_data {
+                crate::wcdemand::decommit_owned(start, len);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let class = usize::from(c.bind & 0x80 == 0) * 2 + usize::from(c.initial_data);
@@ -691,6 +701,7 @@ pub fn locked(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
+    crate::wcdemand::ensure_committed(lock.ptr, lock.size);
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
     #[cfg(feature = "diagnostics")]
     {

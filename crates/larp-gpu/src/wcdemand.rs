@@ -43,8 +43,11 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Live allocations by address: `(length, bytes_decommitted_early_for_uma)`.
+static LIVE: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+/// Total bytes currently decommitted early on UMA (`decommit_owned` minus
+/// `ensure_committed` and `freeing`), for `hostmem::summary_info`.
+static UMA_DECOMMITTED: AtomicU64 = AtomicU64::new(0);
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
@@ -85,8 +88,120 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, (usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn uma_decommit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_UMA_DECOMMIT_WCHEAP")
+            .ok()
+            .and_then(|v| match v.trim() {
+                "0" | "false" | "off" => Some(false),
+                "1" | "true" | "on" => Some(true),
+                _ => None,
+            })
+            .unwrap_or(true)
+    }) && crate::host::host().is_some_and(|h| h.is_uma())
+}
+
+/// Interior 4 KiB page range `[from, to)` strictly inside `[sub_at, sub_at + sub_len)`
+/// of live allocation `(alloc_at, alloc_len)` that shares no page with adjacent
+/// allocations (`below_end` and `above_start`) or any prefix/suffix outside the sub-range.
+fn unshared_interior_pages(
+    alloc_at: usize,
+    alloc_len: usize,
+    sub_at: usize,
+    sub_len: usize,
+    below_end: usize,
+    above_start: usize,
+) -> (usize, usize) {
+    let sub_end = sub_at.saturating_add(sub_len);
+    let alloc_end = alloc_at.saturating_add(alloc_len);
+    if sub_at < alloc_at || sub_end > alloc_end || sub_at >= sub_end {
+        return (0, 0);
+    }
+    let keep_below = below_end.max(if sub_at > alloc_at { sub_at } else { 0 });
+    let keep_above = above_start.min(if sub_end < alloc_end { sub_end } else { usize::MAX });
+    let from = (sub_at & !(PAGE - 1)).max(keep_below.next_multiple_of(PAGE));
+    let to = sub_end.next_multiple_of(PAGE).min(keep_above & !(PAGE - 1));
+    if from < to { (from, to) } else { (0, 0) }
+}
+
+/// Decommits duplicate CPU `wcheap` pages for a GPU-owned (`regions::take`)
+/// non-ring allocation `[at, at + len)` on UMA hosts once any one-time initial
+/// data has been uploaded to the D3D12 buffer. Boundary pages shared with
+/// neighboring allocations stay committed, `ensure_committed` re-commits before
+/// any later CPU lock, and the `outside` VEH remains active as a safety net.
+pub fn decommit_owned(at: usize, len: usize) -> usize {
+    if at == 0 || len < PAGE || !uma_decommit_enabled() || !in_range(at) {
+        return 0;
+    }
+    let mut live = live();
+    let Some((&alloc_at, &(alloc_len, already))) = live.range(..=at).next_back() else {
+        return 0;
+    };
+    if already != 0 || at.saturating_add(len) > alloc_at.saturating_add(alloc_len) {
+        return 0;
+    }
+    let below = live.range(..alloc_at).next_back().map_or(0, |(&a, &(n, _))| a + n);
+    let above = live.range((alloc_at + 1)..).next().map_or(usize::MAX, |(&a, _)| a);
+    let (from, to) = unshared_interior_pages(alloc_at, alloc_len, at, len, below, above);
+    if from >= to {
+        return 0;
+    }
+    let bytes = to - from;
+    let started = std::time::Instant::now();
+    // SAFETY: whole interior pages of a GPU-owned `wcheap` allocation shared by
+    // no neighbor; the reservation remains valid.
+    let ok = unsafe { VirtualFree(from as *mut _, bytes, MEM_DECOMMIT) } != 0;
+    COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+    if !ok {
+        return 0;
+    }
+    if let Some(entry) = live.get_mut(&alloc_at) {
+        entry.1 = bytes;
+    }
+    COUNTS[0].fetch_sub(bytes as u64, Relaxed);
+    UMA_DECOMMITTED.fetch_add(bytes as u64, Relaxed);
+    bytes
+}
+
+/// Ensures `[at, at + len)` is committed in `wcheap` before the CPU writes to a
+/// buffer lock that may have been decommitted early via [`decommit_owned`].
+pub fn ensure_committed(at: usize, len: usize) {
+    if at == 0 || len == 0 || UMA_DECOMMITTED.load(Relaxed) == 0 || !in_range(at) {
+        return;
+    }
+    let mut live = live();
+    let Some((&alloc_at, &(alloc_len, already))) = live.range(..=at).next_back() else {
+        return;
+    };
+    if already == 0 || at >= alloc_at.saturating_add(alloc_len) {
+        return;
+    }
+    let (from, to) = (alloc_at & !(PAGE - 1), (alloc_at + alloc_len).next_multiple_of(PAGE));
+    let started = std::time::Instant::now();
+    // SAFETY: pages of the heap's reservation; committing an already-committed
+    // page is a no-op.
+    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    COUNTS[COMMITS].fetch_add(1, Relaxed);
+    if !done.is_null() {
+        if let Some(entry) = live.get_mut(&alloc_at) {
+            entry.1 = 0;
+        }
+        let now = COUNTS[0].fetch_add(already as u64, Relaxed) + already as u64;
+        COUNTS[1].fetch_max(now, Relaxed);
+        UMA_DECOMMITTED.fetch_sub(already as u64, Relaxed);
+    }
+}
+
+/// Current UMA early-decommitted `wcheap` bytes and unexpected VEH page faults.
+pub(crate) fn uma_decommitted_stats() -> (u64, u64) {
+    (UMA_DECOMMITTED.load(Relaxed), COUNTS[2].load(Relaxed))
 }
 
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
@@ -98,7 +213,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
+    live.insert(at, (len, 0));
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
@@ -122,17 +237,21 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some((len, already_decommitted)) = live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let below = live.range(..at).next_back().map_or(0, |(&a, &(n, _))| a + n);
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
     // What the commit counted and this does not give back stays counted
     // with the neighbours that share it: the figure is pages, not bytes
     // asked for, and a page two allocations share was counted by each.
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
+    let counted = ((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))).saturating_sub(already_decommitted);
+    COUNTS[0].fetch_sub(counted as u64, Relaxed);
+    if already_decommitted > 0 {
+        UMA_DECOMMITTED.fetch_sub(already_decommitted as u64, Relaxed);
+    }
     if from < to {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
@@ -212,4 +331,33 @@ fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(outside));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PAGE, unshared_interior_pages};
+
+    #[test]
+    fn unshared_interior_pages_preserves_neighbor_and_header_boundaries() {
+        // Exact page-aligned 64 KiB allocation with distant neighbors: whole range decommits.
+        assert_eq!(
+            unshared_interior_pages(0x10_000, 0x10_000, 0x10_000, 0x10_000, 0x08_000, 0x30_000),
+            (0x10_000, 0x20_000)
+        );
+        // Neighbors sharing both boundary 4 KiB pages: first and last pages stay committed.
+        assert_eq!(
+            unshared_interior_pages(0x10_800, 0x4_000, 0x10_800, 0x4_000, 0x10_800, 0x14_800),
+            (0x11_000, 0x14_000)
+        );
+        // Sub-range inside larger allocation preserves prefix and suffix pages of the same allocation.
+        assert_eq!(
+            unshared_interior_pages(0x10_000, 0x10_000, 0x11_200, 0x6_000, 0, usize::MAX),
+            (0x12_000, 0x17_000)
+        );
+        // Tiny sub-page allocation touching neighbors decommits nothing.
+        assert_eq!(
+            unshared_interior_pages(0x10_100, PAGE / 2, 0x10_100, PAGE / 2, 0x10_100, 0x10_900),
+            (0, 0)
+        );
+    }
 }
