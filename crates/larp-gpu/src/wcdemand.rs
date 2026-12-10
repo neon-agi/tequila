@@ -144,6 +144,15 @@ pub fn freeing(allocator: usize, at: usize) {
     }
 }
 
+/// Read-only `(now_committed, peak_committed)` bytes for `hostmem::summary_info`
+/// without resetting the per-frame counters consumed by [`figures`].
+pub(crate) fn committed_bytes() -> Option<(u64, u64)> {
+    if RANGE[0].load(Relaxed) == 0 {
+        return None;
+    }
+    Some((COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed)))
+}
+
 /// Bytes of the heap committed for live allocations now and at most (a
 /// page two allocations share counted for each), pages the handler
 /// committed for an access outside a live allocation, and commits the host

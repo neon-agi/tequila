@@ -364,7 +364,7 @@ impl Memory {
                         self.fill(
                             at / PAGE,
                             CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
+                            (shadow.offset(at) - section.map_or(0, |s| s.0)) as u32,
                         );
                         pages.push((at / PAGE) as u32);
                     }

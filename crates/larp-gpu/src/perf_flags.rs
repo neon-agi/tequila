@@ -67,6 +67,16 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_coalesce_exec() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COALESCE_EXEC",
+        "coalesce graphics texture/mip pre-lists into main ExecuteCommandLists",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

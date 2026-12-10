@@ -1892,3 +1892,98 @@ void main(uint3 tid : SV_DispatchThreadID) {
     drop(wb_buf);
     drop(wb_heap);
 }
+
+/// A10: Verify cached `OpenExistingHeapFromAddress` with two overlapping placed
+/// `bufobj`-style buffers at non-64 KiB `head` offsets (`0x100` and `0x500`)
+/// inside the same 64 KiB page of a committed `VirtualAlloc` heap, mutated on
+/// CPU across multiple rounds and read by the GPU with zero copies.
+#[test]
+fn a10_bufobj_suboffset_overlapping_zerocopy() {
+    let mut gpu = GpuHarness::new();
+    let alloc = VirtualBuf::new(1 << 20, false); // 1 MiB committed VirtualAlloc
+    let dst = VirtualBuf::new(64 << 10, false);
+
+    let heap: ID3D12Heap = unsafe {
+        gpu.device
+            .OpenExistingHeapFromAddress(alloc.ptr as *const c_void)
+            .expect("OpenExistingHeapFromAddress failed")
+    };
+    let dst_heap: ID3D12Heap = unsafe {
+        gpu.device
+            .OpenExistingHeapFromAddress(dst.ptr as *const c_void)
+            .expect("OpenExistingHeapFromAddress dst failed")
+    };
+
+    let aligned_offset = 64u64 << 10;
+    let placed_size = 64u64 << 10;
+    let heap_flags = unsafe { heap.GetDesc().Flags };
+    let mut res_flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (heap_flags.0 & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0) != 0 {
+        res_flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 65536,
+        Width: placed_size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: res_flags,
+        ..Default::default()
+    };
+    let mut buf_a: Option<ID3D12Resource> = None;
+    let mut buf_b: Option<ID3D12Resource> = None;
+    let mut dst_buf: Option<ID3D12Resource> = None;
+    unsafe {
+        gpu.device
+            .CreatePlacedResource(&heap, aligned_offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf_a)
+            .expect("place buf_a");
+        gpu.device
+            .CreatePlacedResource(&heap, aligned_offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf_b)
+            .expect("place buf_b");
+        gpu.device
+            .CreatePlacedResource(&dst_heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut dst_buf)
+            .expect("place dst_buf");
+    }
+    let buf_a = buf_a.unwrap();
+    let buf_b = buf_b.unwrap();
+    let dst_buf = dst_buf.unwrap();
+
+    let head_a = 0x100usize; // 256 bytes (not 64 KiB aligned!)
+    let head_b = 0x500usize; // 1280 bytes (same 64 KiB page as buf_a!)
+    let len_bytes = 512usize; // 128 dwords each
+
+    for round in 0u32..3 {
+        let base_a = aligned_offset as usize + head_a;
+        let base_b = aligned_offset as usize + head_b;
+        let slice_a = unsafe { std::slice::from_raw_parts_mut(alloc.ptr.add(base_a) as *mut u32, len_bytes / 4) };
+        let slice_b = unsafe { std::slice::from_raw_parts_mut(alloc.ptr.add(base_b) as *mut u32, len_bytes / 4) };
+        for i in 0..(len_bytes / 4) {
+            slice_a[i] = 0xA000_0000u32.wrapping_add(round << 16).wrapping_add(i as u32);
+            slice_b[i] = 0xB000_0000u32.wrapping_add(round << 16).wrapping_add(i as u32);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        gpu.reset();
+        unsafe {
+            gpu.list.CopyBufferRegion(&dst_buf, 0, &buf_a, head_a as u64, len_bytes as u64);
+            gpu.list.CopyBufferRegion(&dst_buf, len_bytes as u64, &buf_b, head_b as u64, len_bytes as u64);
+        }
+        gpu.execute_and_wait();
+
+        let out = dst.as_u32_slice();
+        let mut mismatches = 0usize;
+        for i in 0..(len_bytes / 4) {
+            if out[i] != 0xA000_0000u32.wrapping_add(round << 16).wrapping_add(i as u32) {
+                mismatches += 1;
+            }
+            if out[len_bytes / 4 + i] != 0xB000_0000u32.wrapping_add(round << 16).wrapping_add(i as u32) {
+                mismatches += 1;
+            }
+        }
+        println!("[A10] Round {round} overlapping sub-64KiB zero-copy bufobj (head 0x100 & 0x500): mismatches={mismatches}");
+        assert_eq!(mismatches, 0, "A10 round {round} failed with {mismatches} mismatches");
+    }
+}

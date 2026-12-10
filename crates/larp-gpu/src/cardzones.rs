@@ -420,6 +420,23 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
+/// Like [`layer`], for a graphics-queue pre-list (`object_send`, `mips_send`,
+/// `texture_drain`) coalesced at the front of the submission's own
+/// `ExecuteCommandLists` batch: sorted before run 0 (`at = Some(0)`) and landed
+/// with the submission's shared `sent` timestamp (`ahead = false`).
+pub(crate) fn layer_coalesced(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    layer(list, false, name);
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(l) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.at.is_none()) {
+            l.at = Some(0);
+        }
+    });
+}
+
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {

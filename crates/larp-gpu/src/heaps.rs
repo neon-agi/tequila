@@ -72,7 +72,10 @@ const STEP: u64 = 64 << 10;
 fn heap_size(kind: Kind) -> u64 {
     if crate::host::host().is_some_and(|h| h.is_uma()) {
         match kind {
-            Kind::Card | Kind::Upload => 64 << 20,
+            // 32 MiB Card/Upload slabs (most_for = 16 MiB) halve fragmented idle
+            // slab slack and spare-heap footprint on 32 GB UMA while still packing
+            // 4 MiB geometry chunks and 16 MiB upload arenas with zero kernel churn.
+            Kind::Card | Kind::Upload => 32 << 20,
             Kind::ReadBack | Kind::Shared => 16 << 20,
         }
     } else {

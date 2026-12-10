@@ -105,10 +105,15 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
+/// Upload memory is cut from buffers of this size (`16 MiB` on UMA so it packs
+/// inside `32 MiB` `heaps::Kind::Upload` slabs without committed-alloc fallback).
 const ARENA: u64 = 32 << 20;
+const ARENA_UMA: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+
+fn arena_bytes() -> u64 {
+    if crate::host::host().is_some_and(|h| h.is_uma()) { ARENA_UMA } else { ARENA }
+}
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -1033,7 +1038,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_bytes())?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
@@ -1055,7 +1060,7 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > arena_bytes()) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),

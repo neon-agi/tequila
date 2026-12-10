@@ -401,6 +401,68 @@ pub(crate) fn second() {
     line(groups, passed);
 }
 
+/// Concise per-pool GPU/UMA memory breakdown logged at `INFO` beside
+/// `shadow::memory_line()` (once every 60 s, zero per-frame cost) so release
+/// `play.log` runs show exact MB per pool (`Streamed`, `Textures`, `Copies`,
+/// `Geometry`, `RayTracing`, `FedHeap`, `Upload`, etc.) alongside DXGI L1/L0.
+pub(crate) fn summary_info() {
+    let mb = |b: u64| b >> 20;
+    let a = now();
+    let kept = crate::mips::kept_bytes();
+    let list = |place: Place| {
+        let items: Vec<String> = a
+            .largest(place)
+            .iter()
+            .filter(|&&(_, b)| mb(b) > 0)
+            .map(|&(p, b)| {
+                if p == Pool::Streamed {
+                    format!("{} {} MB (kept mips {} MB)", p.name(), mb(b), mb(kept))
+                } else {
+                    format!("{} {} MB", p.name(), mb(b))
+                }
+            })
+            .collect();
+        if items.is_empty() { "0 MB".to_owned() } else { items.join(", ") }
+    };
+    let card = a.total(Place::Card);
+    let pc = a.total(Place::Pc);
+    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    let dxgi = groups.map_or_else(
+        || "dxgi n/a".to_owned(),
+        |[own, shared]| {
+            format!(
+                "dxgi L1 {}/{} MB, L0 {}/{} MB (untracked L1 {} MB)",
+                mb(own[1]),
+                mb(own[0]),
+                mb(shared[1]),
+                mb(shared[0]),
+                (own[1] as i64 - card as i64) / (1 << 20),
+            )
+        },
+    );
+    let wc = match title_wc_heap_use() {
+        Some([used, size, _]) if size > 0 => match crate::wcdemand::committed_bytes() {
+            Some((now_b, peak_b)) => {
+                format!("; wcheap {}/{} MB handed out, committed {} MB (peak {} MB)", mb(used), mb(size), mb(now_b), mb(peak_b))
+            }
+            None => format!("; wcheap {}/{} MB handed out (committed whole)", mb(used), mb(size)),
+        },
+        _ => String::new(),
+    };
+    tracing::info!(
+        "  gpu pools (MB): card {} MB [{}] (free {} MB, streamed free {} MB); pc {} MB [{}] (free {} MB); {}{}",
+        mb(card),
+        list(Place::Card),
+        mb(a.free[0]),
+        mb(a.streamed_free),
+        mb(pc),
+        list(Place::Pc),
+        mb(a.free[1]),
+        dxgi,
+        wc,
+    );
+}
+
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
