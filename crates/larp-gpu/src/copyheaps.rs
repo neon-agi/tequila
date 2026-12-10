@@ -82,6 +82,10 @@ struct Filling {
 }
 
 static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
+/// Separate `GPU_UPLOAD` packing slab for small CPU-written `taken` copies on UMA.
+static FILLING_GPU_UPLOAD: Mutex<Option<Filling>> = Mutex::new(None);
+/// Separate `CUSTOM WRITE_BACK L0` packing slab for small CPU-written `bufobj` copies on UMA.
+static FILLING_WB_L0: Mutex<Option<Filling>> = Mutex::new(None);
 
 /// Copies placed in heaps here, heaps made, and copies made committed for a
 /// place refused.
@@ -116,6 +120,24 @@ fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
     Some((heap, offset))
 }
 
+/// Like [`place`], backed by `D3D12_HEAP_TYPE_GPU_UPLOAD` for small CPU-written
+/// `bufobj` copies on UMA hosts.
+fn place_gpu_upload(size: u64) -> Option<(ID3D12Heap, u64)> {
+    let mut filling = FILLING_GPU_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = filling.as_mut()
+        && let Some(offset) = f.cutter.cut(size)
+    {
+        return Some((f.heap.clone(), offset));
+    }
+    let heap = crate::host::host()?.buffer_gpu_upload_heap(Pool::Copies, SLAB)?;
+    crate::host::name(&heap, || "small GPU_UPLOAD host copies, a heap of them".to_owned());
+    HEAPS.fetch_add(1, Relaxed);
+    let mut cutter = Cutter::default();
+    let offset = cutter.cut(size)?;
+    *filling = Some(Filling { heap: heap.clone(), cutter });
+    Some((heap, offset))
+}
+
 /// The buffer of a copy of `size` bytes, placed by `make` in a heap shared
 /// with other copies at the offset given, where copies are packed
 /// (`crate::cardmem::pack_copies`) and it is small enough. `None` where it
@@ -125,6 +147,60 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
         return None;
     }
     let placed = place(size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    match placed {
+        Some(_) => PLACED.fetch_add(1, Relaxed),
+        None => REFUSED.fetch_add(1, Relaxed),
+    };
+    placed
+}
+
+/// Like [`buffer`], placing small `bufobj` copies into a shared `GPU_UPLOAD`
+/// heap on UMA hosts so they can be persistently CPU-mapped without wasting
+/// 256 KiB per 64 KiB buffer on AMD drivers.
+pub(crate) fn buffer_gpu_upload(
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    if !packed(size) || !crate::cardmem::pack_copies() {
+        return None;
+    }
+    let placed = place_gpu_upload(size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    match placed {
+        Some(_) => PLACED.fetch_add(1, Relaxed),
+        None => REFUSED.fetch_add(1, Relaxed),
+    };
+    placed
+}
+
+/// Like [`place`], backed by `CUSTOM WRITE_BACK L0` for small CPU-written
+/// `bufobj` copies on UMA hosts.
+fn place_wb_l0(size: u64) -> Option<(ID3D12Heap, u64)> {
+    let mut filling = FILLING_WB_L0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = filling.as_mut()
+        && let Some(offset) = f.cutter.cut(size)
+    {
+        return Some((f.heap.clone(), offset));
+    }
+    let heap = crate::host::host()?.buffer_wb_l0_heap(Pool::Copies, SLAB)?;
+    crate::host::name(&heap, || "small WB L0 host copies, a heap of them".to_owned());
+    HEAPS.fetch_add(1, Relaxed);
+    let mut cutter = Cutter::default();
+    let offset = cutter.cut(size)?;
+    *filling = Some(Filling { heap: heap.clone(), cutter });
+    Some((heap, offset))
+}
+
+/// Like [`buffer`], placing small `bufobj` copies into a shared `CUSTOM
+/// WRITE_BACK L0` heap on UMA hosts so they can be persistently CPU-mapped
+/// for fast AVX2 diff-copy without wasting 256 KiB per 64 KiB buffer on AMD.
+pub(crate) fn buffer_wb_l0(
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    if !packed(size) || !crate::cardmem::pack_copies() {
+        return None;
+    }
+    let placed = place_wb_l0(size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
     match placed {
         Some(_) => PLACED.fetch_add(1, Relaxed),
         None => REFUSED.fetch_add(1, Relaxed),
