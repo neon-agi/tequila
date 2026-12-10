@@ -569,23 +569,44 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    tracing::debug!(
-        "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
-        h.0,
-        h.1,
-        o.0,
-        o.1,
-        t.0,
-        t.1,
-        w.0,
-        w.1,
-        n(c[COPY_LIST_COUNT]),
-        n(c[COPY_SIGNAL_COUNT]),
-        n(waits[0]),
-        n(waits[1]),
-    );
+    if crate::cardzones::times() {
+        tracing::info!(
+            "the copy queue per frame (LARP_CARD_TIMES): copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
+             ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
+             signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+            h.0,
+            h.1,
+            o.0,
+            o.1,
+            t.0,
+            t.1,
+            w.0,
+            w.1,
+            n(c[COPY_LIST_COUNT]),
+            n(c[COPY_SIGNAL_COUNT]),
+            n(waits[0]),
+            n(waits[1]),
+        );
+        crate::shadow::uma_direct_line(frames);
+    } else {
+        tracing::debug!(
+            "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
+             ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
+             signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+            h.0,
+            h.1,
+            o.0,
+            o.1,
+            t.0,
+            t.1,
+            w.0,
+            w.1,
+            n(c[COPY_LIST_COUNT]),
+            n(c[COPY_SIGNAL_COUNT]),
+            n(waits[0]),
+            n(waits[1]),
+        );
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -14258,6 +14279,69 @@ impl Host {
             })
     }
 
+    /// Whether the fed graphics heap (`crate::heapfeed`) uses a CPU-mapped
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` heap on UMA hosts to eliminate staging
+    /// arenas and per-submission copy-queue stalls. Default ON on UMA when
+    /// `GPUUploadHeapSupported`; set `LARP_UMA_DIRECT_HEAP=0` to disable.
+    pub(crate) fn uma_direct_heap(&self) -> bool {
+        static WANT: OnceLock<bool> = OnceLock::new();
+        self.uma
+            && self.gpu_upload_supported()
+            && *WANT.get_or_init(|| {
+                std::env::var("LARP_UMA_DIRECT_HEAP")
+                    .map(|v| !matches!(v.trim(), "0" | "off" | "false" | "no"))
+                    .unwrap_or(true)
+            })
+    }
+
+    /// Whether GPU-read-only buffer objects (`Shadow::uploaded_copy`) use
+    /// persistently CPU-mapped `CUSTOM WRITE_BACK L0` buffers on UMA hosts so
+    /// initial uploads and updates (`object_written` / open-lock rings) write
+    /// changed bytes directly without staging or copy-queue DMA. Default ON on
+    /// UMA; set `LARP_UMA_DIRECT_BUFOBJ=0` to disable.
+    pub(crate) fn uma_direct_bufobj(&self) -> bool {
+        static WANT: OnceLock<bool> = OnceLock::new();
+        self.uma
+            && *WANT.get_or_init(|| {
+                std::env::var("LARP_UMA_DIRECT_BUFOBJ")
+                    .map(|v| !matches!(v.trim(), "0" | "off" | "false" | "no"))
+                    .unwrap_or(true)
+            })
+    }
+
+    /// Whether non-readback taken ring buffers (`Shadow::owned_copy` with
+    /// `taken == true && readback.is_none()`) use persistently CPU-mapped
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` buffers on UMA hosts so `taken_written()`
+    /// writes directly without staging or copy-queue DMA. Default ON on UMA
+    /// when `GPUUploadHeapSupported`; set `LARP_UMA_DIRECT_TAKEN=0` to disable.
+    pub(crate) fn uma_direct_taken(&self) -> bool {
+        static WANT: OnceLock<bool> = OnceLock::new();
+        self.uma
+            && self.gpu_upload_supported()
+            && *WANT.get_or_init(|| {
+                std::env::var("LARP_UMA_DIRECT_TAKEN")
+                    .map(|v| !matches!(v.trim(), "0" | "off" | "false" | "no"))
+                    .unwrap_or(true)
+            })
+    }
+
+    /// Whether the adapter supports `D3D12_HEAP_TYPE_GPU_UPLOAD` (cached).
+    pub(crate) fn gpu_upload_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
     /// Inspects whether `[start, start + size)` sits inside a fully-committed
     /// `VirtualAlloc`/`MapViewOfFile` allocation eligible for `OpenExistingHeapFromAddress`.
     /// Returns `Ok((alloc_base, offset_in_alloc, total_alloc_bytes, is_mapped))` or `Err(reason)`.
@@ -14562,20 +14646,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+        if !self.gpu_upload_supported() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -14727,6 +14798,67 @@ impl Host {
         }
     }
 
+    /// Like [`Host::owned_title_buffer`] (committed via `CreateCommittedResource3`
+    /// with `D3D12_BARRIER_LAYOUT_UNDEFINED` for Enhanced Barriers compliance),
+    /// backed by `D3D12_HEAP_TYPE_GPU_UPLOAD` and persistently CPU-mapped so UMA
+    /// `taken_written` ring uploads skip staging and `copy_queue`.
+    #[track_caller]
+    pub(crate) fn owned_title_gpu_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.gpu_upload_supported() {
+            return None;
+        }
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        crate::made::at("card buffer (GPU_UPLOAD)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain committed GPU_UPLOAD buffer with Enhanced Barriers UNDEFINED layout.
+        let made = unsafe {
+            device
+                .CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        match made {
+            Ok(()) if !data.is_null() => {
+                let buffer = buffer?;
+                crate::hostmem::committed(Pool::Copies, &heap, &buffer);
+                crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Elevated);
+                note_buffer("unordered access (UMA GPU_UPLOAD)", &buffer, size);
+                Some((buffer, data.cast()))
+            }
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no GPU_UPLOAD title buffer");
+                None
+            }
+        }
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its
     /// own in the card's memory, `lead + size` bytes, running to its end,
@@ -14764,6 +14896,130 @@ impl Host {
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
+    }
+
+    /// Like [`Host::uav_buffer_in_heap`], but backed by a `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// heap with the main UAV buffer persistently CPU-mapped (write-combined) so UMA
+    /// hosts can write updates directly without staging arenas or copy-queue waits.
+    /// `Shadow::on_element` continues to place aliased views in the returned heap.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !self.gpu_upload_supported() {
+            return None;
+        }
+        crate::made::at("card buffer (GPU_UPLOAD)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: no GPU_UPLOAD heap for direct-mapped fed heap");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: `buffer` is placed in a live `GPU_UPLOAD` heap; persistent CPU map.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: could not map GPU_UPLOAD fed heap buffer");
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        note_buffer("unordered access, GPU_UPLOAD over a heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
+    /// A buffer-only `D3D12_HEAP_TYPE_GPU_UPLOAD` heap of `bytes` (zeroed when
+    /// made), used by `crate::copyheaps` to pack small CPU-written GPU-read-only
+    /// `bufobj` copies on UMA hosts.
+    #[track_caller]
+    pub(crate) fn buffer_gpu_upload_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        if !self.gpu_upload_supported() {
+            return None;
+        }
+        crate::made::at("card heap (GPU_UPLOAD)", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(error = ?made.err(), bytes, "host buffers: no GPU_UPLOAD heap for packed copies");
+                None
+            }
+        }
+    }
+
+    /// A buffer-only `CUSTOM WRITE_BACK L0` heap of `bytes` (zeroed when made),
+    /// used by `crate::copyheaps` to pack small CPU-written `bufobj` copies on
+    /// UMA hosts so AVX2 diff-copy reads cached CPU memory at full speed while
+    /// shaders read at native LPDDR5X/MALL speed.
+    #[track_caller]
+    pub(crate) fn buffer_wb_l0_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        crate::made::at("card heap (WB L0)", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(error = ?made.err(), bytes, "host buffers: no WB L0 heap for packed copies");
+                None
+            }
+        }
     }
 
     /// A buffer-only heap of `bytes` in the card's memory (`DEFAULT`), zeroed

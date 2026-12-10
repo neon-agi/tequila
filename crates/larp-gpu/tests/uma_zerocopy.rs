@@ -17,7 +17,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1,
+    IDXGIAdapter3, IDXGIFactory6,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
@@ -62,6 +64,7 @@ impl Drop for VirtualBuf {
 }
 
 struct GpuHarness {
+    adapter: IDXGIAdapter3,
     device: ID3D12Device3,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -133,7 +136,8 @@ impl GpuHarness {
 
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");
-            Self { device, queue, allocator, list, fence, fence_val: 0, event }
+            let adapter3: IDXGIAdapter3 = adapter.cast().expect("IDXGIAdapter3");
+            Self { adapter: adapter3, device, queue, allocator, list, fence, fence_val: 0, event }
         }
     }
 
@@ -1022,4 +1026,869 @@ void main(uint3 tid : SV_DispatchThreadID) {
     drop(dst_buf);
     drop(src_heap);
     drop(dst_heap);
+}
+
+#[test]
+#[ignore = "AMD Adrenalin 26.11 rejects UpdateTileMappings with OpenExistingHeapFromAddress cross-adapter heaps (0x887A0005)"]
+fn a6_reserved_buffer_over_existing_heaps() {
+    let mut gpu = GpuHarness::new();
+    let half = 256usize << 10; // 256 KiB = 4 tiles of 64 KiB
+    let total = half * 2; // 512 KiB = 8 tiles
+
+    // Simulate two separate VirtualAlloc / MapViewOfFile3 scatter-gather views (like XMemMapPhysicalPages!)
+    let mut blk0 = VirtualBuf::new(half, false);
+    let mut blk1 = VirtualBuf::new(half, false);
+    for (i, slot) in blk0.as_u32_slice_mut().iter_mut().enumerate() {
+        *slot = 0x1000_0000u32.wrapping_add(i as u32);
+    }
+    for (i, slot) in blk1.as_u32_slice_mut().iter_mut().enumerate() {
+        *slot = 0x2000_0000u32.wrapping_add(i as u32);
+    }
+
+    let heap0 = gpu.open_heap(&blk0).expect("open heap0");
+    let heap1 = gpu.open_heap(&blk1).expect("open heap1");
+
+    // Try CreateReservedResource with ALLOW_UNORDERED_ACCESS (and also test with/without CROSS_ADAPTER)
+    for cross in [false, true] {
+        let mut flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if cross {
+            flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: if cross { 65536 } else { 0 },
+            Width: total as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut reserved: Option<ID3D12Resource> = None;
+        let rc = unsafe {
+            gpu.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+        };
+        println!("[A6] CreateReservedResource(cross={cross}): {rc:?}");
+        let Ok(()) = rc else { continue };
+        let reserved = reserved.unwrap();
+
+        // Map tiles 0..4 -> heap0, tiles 4..8 -> heap1
+        let tiles_per_half = (half / 65536) as u32;
+        let coord0 = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: 0 };
+        let coord1 = D3D12_TILED_RESOURCE_COORDINATE { X: tiles_per_half, Y: 0, Z: 0, Subresource: 0 };
+        let region = D3D12_TILE_REGION_SIZE {
+            NumTiles: tiles_per_half,
+            UseBox: false.into(),
+            Width: tiles_per_half,
+            Height: 1,
+            Depth: 1,
+        };
+        let range_flags = D3D12_TILE_RANGE_FLAG_NONE;
+        let heap_offset = 0u32;
+        unsafe {
+            gpu.queue.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(&coord0),
+                Some(&region),
+                &heap0,
+                1,
+                Some(&range_flags),
+                Some(&heap_offset),
+                Some(&tiles_per_half),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+            gpu.queue.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(&coord1),
+                Some(&region),
+                &heap1,
+                1,
+                Some(&range_flags),
+                Some(&heap_offset),
+                Some(&tiles_per_half),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+
+        // Read back the whole 512 KiB reserved buffer via CopyBufferRegion into a zero-copy dst buffer!
+        let mut out = VirtualBuf::new(total, false);
+        out.as_u32_slice_mut().fill(0xDEAD_BEEF);
+        let out_heap = gpu.open_heap(&out).expect("open out heap");
+        let out_buf = gpu.place_buffer(&out_heap, total as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).expect("place out");
+
+        gpu.reset();
+        unsafe {
+            gpu.list.CopyBufferRegion(&out_buf, 0, &reserved, 0, total as u64);
+        }
+        gpu.execute_and_wait();
+
+        let dwords_half = half / 4;
+        let mut mm0 = 0usize;
+        let mut mm1 = 0usize;
+        for i in 0..dwords_half {
+            if out.as_u32_slice()[i] != 0x1000_0000u32.wrapping_add(i as u32) {
+                mm0 += 1;
+            }
+            if out.as_u32_slice()[dwords_half + i] != 0x2000_0000u32.wrapping_add(i as u32) {
+                mm1 += 1;
+            }
+        }
+        println!("[A6] CopyBufferRegion from ReservedResource(cross={cross}) over 2 OpenExistingHeaps: mm0={mm0}, mm1={mm1}");
+
+        // Now test GPU writing back into the reserved buffer across the boundary!
+        let mut pat = VirtualBuf::new(total, false);
+        for (i, slot) in pat.as_u32_slice_mut().iter_mut().enumerate() {
+            *slot = 0x55AA_0000u32.wrapping_add(i as u32);
+        }
+        let pat_heap = gpu.open_heap(&pat).expect("open pat heap");
+        let pat_buf = gpu.place_buffer(&pat_heap, total as u64, D3D12_RESOURCE_FLAG_NONE).expect("place pat");
+
+        gpu.reset();
+        unsafe {
+            gpu.list.CopyBufferRegion(&reserved, 0, &pat_buf, 0, total as u64);
+        }
+        gpu.execute_and_wait();
+
+        let mut wmm0 = 0usize;
+        let mut wmm1 = 0usize;
+        for i in 0..dwords_half {
+            if blk0.as_u32_slice()[i] != 0x55AA_0000u32.wrapping_add(i as u32) {
+                wmm0 += 1;
+            }
+            if blk1.as_u32_slice()[i] != 0x55AA_0000u32.wrapping_add((dwords_half + i) as u32) {
+                wmm1 += 1;
+            }
+        }
+        println!("[A6] CopyBufferRegion TO ReservedResource(cross={cross}) -> CPU sees GPU writes: wmm0={wmm0}, wmm1={wmm1}");
+
+        // Unmap tiles cleanly before drop
+        let null_flag = D3D12_TILE_RANGE_FLAG_NULL;
+        let all_tiles = tiles_per_half * 2;
+        let full_region = D3D12_TILE_REGION_SIZE {
+            NumTiles: all_tiles,
+            UseBox: false.into(),
+            Width: all_tiles,
+            Height: 1,
+            Depth: 1,
+        };
+        unsafe {
+            gpu.queue.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(&coord0),
+                Some(&full_region),
+                None,
+                1,
+                Some(&null_flag),
+                None,
+                Some(&all_tiles),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        gpu.reset();
+        gpu.execute_and_wait();
+
+        // Restore blk0/blk1 for next iteration
+        for (i, slot) in blk0.as_u32_slice_mut().iter_mut().enumerate() {
+            *slot = 0x1000_0000u32.wrapping_add(i as u32);
+        }
+        for (i, slot) in blk1.as_u32_slice_mut().iter_mut().enumerate() {
+            *slot = 0x2000_0000u32.wrapping_add(i as u32);
+        }
+        drop(pat_buf);
+        drop(pat_heap);
+        drop(out_buf);
+        drop(out_heap);
+        drop(reserved);
+    }
+    drop(heap0);
+    drop(heap1);
+}
+
+#[test]
+fn a7_gpu_upload_and_l0_writeback_bench() {
+    let mut gpu = GpuHarness::new();
+    let len = 64u64 << 20; // 64 MiB
+
+    let query_vmem = |adapter: &IDXGIAdapter3| -> (u64, u64) {
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            let _ = adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local);
+            let _ = adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local);
+        }
+        (local.CurrentUsage, non_local.CurrentUsage)
+    };
+
+    let mut opt16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    unsafe {
+        let _ = gpu.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut opt16).cast(),
+            size_of_val(&opt16) as u32,
+        );
+    }
+    println!("[A7] GPUUploadHeapSupported={}", opt16.GPUUploadHeapSupported.as_bool());
+
+    // Test CreateHeap(GPU_UPLOAD) + CreatePlacedResource(UAV) + Map()
+    let gpu_up_heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: len + (128 << 10),
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let (l0_a, nl0_a) = query_vmem(&gpu.adapter);
+    let mut gu_heap: Option<ID3D12Heap> = None;
+    let gu_rc = unsafe { gpu.device.CreateHeap(&gpu_up_heap_desc, &mut gu_heap) };
+    let (l0_b, nl0_b) = query_vmem(&gpu.adapter);
+    println!(
+        "[A7] CreateHeap(GPU_UPLOAD, 64 MiB): {gu_rc:?}, delta LOCAL={} MB, NON_LOCAL={} MB",
+        (l0_b as i64 - l0_a as i64) >> 20,
+        (nl0_b as i64 - nl0_a as i64) >> 20
+    );
+
+    let gu_buf = if let Some(ref h) = gu_heap {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut b: Option<ID3D12Resource> = None;
+        let rc = unsafe { gpu.device.CreatePlacedResource(h, 128 << 10, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b) };
+        println!("[A7] CreatePlacedResource(GPU_UPLOAD + UAV, offset=128KiB): {rc:?}");
+        if let Some(ref res) = b {
+            let mut p: *mut c_void = ptr::null_mut();
+            let mrc = unsafe { res.Map(0, None, Some(&mut p)) };
+            println!("[A7] GPU_UPLOAD placed UAV Map(): {mrc:?}, ptr={p:?}");
+            if mrc.is_ok() && !p.is_null() {
+                let src_mem = vec![0xA5u8; len as usize];
+                let t0 = Instant::now();
+                unsafe { ptr::copy_nonoverlapping(src_mem.as_ptr(), p as *mut u8, len as usize) };
+                let dt = t0.elapsed();
+                println!("[A7] CPU memcpy 64 MiB -> GPU_UPLOAD: {:.2} ms ({:.1} GB/s)", dt.as_secs_f64() * 1000.0, (64.0 / 1024.0) / dt.as_secs_f64());
+            }
+        }
+        b
+    } else {
+        None
+    };
+
+    // Test CreateHeap(CUSTOM WRITE_BACK L0) + CreatePlacedResource(UAV) + Map()
+    let wb_heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: len + (128 << 10),
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let (l1_a, nl1_a) = query_vmem(&gpu.adapter);
+    let mut wb_heap: Option<ID3D12Heap> = None;
+    let wb_rc = unsafe { gpu.device.CreateHeap(&wb_heap_desc, &mut wb_heap) };
+    let (l1_b, nl1_b) = query_vmem(&gpu.adapter);
+    println!(
+        "[A7] CreateHeap(CUSTOM WRITE_BACK L0, 64 MiB): {wb_rc:?}, delta LOCAL={} MB, NON_LOCAL={} MB",
+        (l1_b as i64 - l1_a as i64) >> 20,
+        (nl1_b as i64 - nl1_a as i64) >> 20
+    );
+    let wb_buf = if let Some(ref h) = wb_heap {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut b: Option<ID3D12Resource> = None;
+        let rc = unsafe { gpu.device.CreatePlacedResource(h, 128 << 10, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b) };
+        println!("[A7] CreatePlacedResource(CUSTOM WB L0 + UAV, offset=128KiB): {rc:?}");
+        if let Some(ref res) = b {
+            let mut p: *mut c_void = ptr::null_mut();
+            let mrc = unsafe { res.Map(0, None, Some(&mut p)) };
+            println!("[A7] CUSTOM WB L0 placed UAV Map(): {mrc:?}, ptr={p:?}");
+            if mrc.is_ok() && !p.is_null() {
+                let src_mem = vec![0x5Au8; len as usize];
+                let t0 = Instant::now();
+                unsafe { ptr::copy_nonoverlapping(src_mem.as_ptr(), p as *mut u8, len as usize) };
+                let dt = t0.elapsed();
+                println!("[A7] CPU memcpy 64 MiB -> CUSTOM WB L0: {:.2} ms ({:.1} GB/s)", dt.as_secs_f64() * 1000.0, (64.0 / 1024.0) / dt.as_secs_f64());
+            }
+        }
+        b
+    } else {
+        None
+    };
+
+    // Benchmark GPU shader read bandwidth across DEFAULT, GPU_UPLOAD, CUSTOM WB L0
+    let (l2_a, nl2_a) = query_vmem(&gpu.adapter);
+    let def_buf = gpu.create_committed_buffer(D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).expect("def");
+    let (l2_b, nl2_b) = query_vmem(&gpu.adapter);
+    println!(
+        "[A7] Committed(DEFAULT, 64 MiB): delta LOCAL={} MB, NON_LOCAL={} MB",
+        (l2_b as i64 - l2_a as i64) >> 20,
+        (nl2_b as i64 - nl2_a as i64) >> 20
+    );
+
+    let out_len = 64u64 << 10;
+    let out_buf = gpu.create_committed_buffer(D3D12_HEAP_TYPE_DEFAULT, out_len, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).expect("out");
+
+    let hlsl = r#"
+ByteAddressBuffer Src : register(t0);
+RWByteAddressBuffer Out : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint base = tid.x * 16;
+    uint acc = 0;
+    for (uint i = 0; i < 64; i++) {
+        uint4 v = Src.Load4(base + i * 1048576);
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (tid.x < 16384) Out.Store(tid.x * 4, acc);
+}
+"#;
+    let mut cs_blob = None;
+    unsafe {
+        D3DCompile(hlsl.as_ptr() as *const c_void, hlsl.len(), None, None, None, windows::core::s!("main"), windows::core::s!("cs_5_0"), 0, 0, &mut cs_blob, None).expect("compile");
+    }
+    let cs_blob = cs_blob.unwrap();
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 },
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 1 },
+    ];
+    let param = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &param, ..Default::default() };
+    let mut rs_blob = None;
+    unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None).expect("rs"); }
+    let rs_blob = rs_blob.unwrap();
+    let root_sig: ID3D12RootSignature = unsafe {
+        gpu.device.CreateRootSignature(0, std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize())).expect("CreateRS")
+    };
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: unsafe { cs_blob.GetBufferPointer() }, BytecodeLength: unsafe { cs_blob.GetBufferSize() } },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { gpu.device.CreateComputePipelineState(&pso_desc).expect("pso") };
+    std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+    let desc_heap: ID3D12DescriptorHeap = unsafe {
+        gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 6,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        }).expect("dh")
+    };
+    let inc = unsafe { gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let cpu0 = unsafe { desc_heap.GetCPUDescriptorHandleForHeapStart() };
+    let gpu0 = unsafe { desc_heap.GetGPUDescriptorHandleForHeapStart() };
+
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (len / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    };
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (out_len / 4) as u32, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+        },
+    };
+
+    let bench_buf = |gpu: &mut GpuHarness, slot: usize, res: &ID3D12Resource, label: &str| {
+        unsafe {
+            gpu.device.CreateShaderResourceView(res, Some(&srv_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + slot * inc });
+            gpu.device.CreateUnorderedAccessView(&out_buf, None, Some(&uav_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + (slot + 1) * inc });
+        }
+        let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + (slot * inc) as u64 };
+        // Warmup
+        gpu.reset();
+        unsafe {
+            gpu.list.SetComputeRootSignature(&root_sig);
+            gpu.list.SetPipelineState(&pso);
+            gpu.list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+            gpu.list.SetComputeRootDescriptorTable(0, handle);
+            gpu.list.Dispatch(1024, 1, 1);
+        }
+        gpu.execute_and_wait();
+
+        let dispatches = 32u32;
+        let t0 = Instant::now();
+        gpu.reset();
+        unsafe {
+            gpu.list.SetComputeRootSignature(&root_sig);
+            gpu.list.SetPipelineState(&pso);
+            gpu.list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+            gpu.list.SetComputeRootDescriptorTable(0, handle);
+            for _ in 0..dispatches {
+                gpu.list.Dispatch(1024, 1, 1);
+            }
+        }
+        gpu.execute_and_wait();
+        let secs = t0.elapsed().as_secs_f64();
+        let gbs = (len as f64 * dispatches as f64) / (1024.0 * 1024.0 * 1024.0) / secs;
+        println!("[A7] GPU shader read ({label}): {:.3} ms/dispatch ({gbs:.1} GB/s)", secs * 1000.0 / dispatches as f64);
+    };
+
+    bench_buf(&mut gpu, 0, &def_buf, "DEFAULT (L1)");
+    if let Some(ref b) = gu_buf {
+        bench_buf(&mut gpu, 2, b, "GPU_UPLOAD placed UAV");
+    }
+    if let Some(ref b) = wb_buf {
+        bench_buf(&mut gpu, 4, b, "CUSTOM WRITE_BACK L0 placed UAV");
+    }
+
+    drop(gu_buf);
+    drop(gu_heap);
+    drop(wb_buf);
+    drop(wb_heap);
+}
+
+#[test]
+fn a8_gpu_upload_coherency_and_uav_bench() {
+    let mut gpu = GpuHarness::new();
+    let lead = 128u64 << 10; // 128 KiB (matches shadow.rs LEAD)
+    let len = 16u64 << 20; // 16 MiB (4,194,304 dwords)
+    let count = (len / 4) as u32;
+
+    // 1. Create GPU_UPLOAD heap with room for LEAD + 2 regions:
+    //    [0..8MiB] = CPU-written SRV region, [8MiB..16MiB] = GPU-written UAV region (like cards_own!)
+    let gu_heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: lead + len,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut gu_heap: Option<ID3D12Heap> = None;
+    unsafe { gpu.device.CreateHeap(&gu_heap_desc, &mut gu_heap).expect("CreateHeap GPU_UPLOAD") };
+    let gu_heap = gu_heap.unwrap();
+
+    let place_uav = |device: &ID3D12Device3, heap: &ID3D12Heap, offset: u64, width: u64| -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).expect("CreatePlacedResource") };
+        r.unwrap()
+    };
+
+    // Main fed buffer at LEAD, and an `on_element` alias at LEAD - 64KiB (exactly like Shadow::on_element!)
+    let gu_main = place_uav(&gpu.device, &gu_heap, lead, len);
+    let gu_alias = place_uav(&gpu.device, &gu_heap, lead - (64 << 10), len + (64 << 10));
+
+    let mut mapped_ptr: *mut c_void = ptr::null_mut();
+    unsafe { gu_main.Map(0, None, Some(&mut mapped_ptr)).expect("Map gu_main") };
+    let mapped = mapped_ptr as *mut u32;
+
+    // Compile shader: reads from Src (t0) at offset + Alias (t1) at offset+64KiB, writes (a ^ b) to Out (u0) at offset
+    let hlsl = r#"
+ByteAddressBuffer Main : register(t0);
+ByteAddressBuffer Alias : register(t1);
+RWByteAddressBuffer Out : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    uint off = i * 4;
+    uint a = Main.Load(off);
+    uint b = Alias.Load(off + 65536);
+    Out.Store(off, (a == b) ? (a ^ 0x5A5A5A5A) : 0xBAD00000);
+}
+"#;
+    let mut cs_blob = None;
+    unsafe {
+        D3DCompile(hlsl.as_ptr() as *const c_void, hlsl.len(), None, None, None, windows::core::s!("main"), windows::core::s!("cs_5_0"), 0, 0, &mut cs_blob, None).expect("compile");
+    }
+    let cs_blob = cs_blob.unwrap();
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 2, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 },
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 2 },
+    ];
+    let param = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &param, ..Default::default() };
+    let mut rs_blob = None;
+    unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None).expect("rs"); }
+    let rs_blob = rs_blob.unwrap();
+    let root_sig: ID3D12RootSignature = unsafe {
+        gpu.device.CreateRootSignature(0, std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize())).expect("CreateRS")
+    };
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: unsafe { cs_blob.GetBufferPointer() }, BytecodeLength: unsafe { cs_blob.GetBufferSize() } },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { gpu.device.CreateComputePipelineState(&pso_desc).expect("pso") };
+    std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+    let desc_heap: ID3D12DescriptorHeap = unsafe {
+        gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 9,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        }).expect("dh")
+    };
+    let inc = unsafe { gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let cpu0 = unsafe { desc_heap.GetCPUDescriptorHandleForHeapStart() };
+    let gpu0 = unsafe { desc_heap.GetGPUDescriptorHandleForHeapStart() };
+
+    let half_dwords = count / 2; // 2M dwords = 8 MiB
+    let srv_main = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: half_dwords, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    };
+    let srv_alias = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: half_dwords + 16384, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    };
+    let uav_out = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV { FirstElement: half_dwords as u64, NumElements: half_dwords, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+        },
+    };
+
+    // Readback buffer so we verify GPU UAV output without slow CPU read from WC GPU_UPLOAD
+    let rb = gpu.create_committed_buffer(D3D12_HEAP_TYPE_READBACK, len / 2, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE).expect("rb");
+    let mut rb_ptr: *mut c_void = ptr::null_mut();
+    unsafe { rb.Map(0, None, Some(&mut rb_ptr)).expect("map rb") };
+    let rb_slice = unsafe { std::slice::from_raw_parts(rb_ptr as *const u32, half_dwords as usize) };
+
+    unsafe {
+        gpu.device.CreateShaderResourceView(&gu_main, Some(&srv_main), cpu0);
+        gpu.device.CreateShaderResourceView(&gu_alias, Some(&srv_alias), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + inc });
+        gpu.device.CreateUnorderedAccessView(&gu_main, None, Some(&uav_out), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + 2 * inc });
+    }
+
+    // Back-to-back coherency rounds: CPU writes directly into persistently mapped GPU_UPLOAD, GPU reads via main AND alias, writes UAV to second half of SAME GPU_UPLOAD buffer!
+    for round in 0u32..3 {
+        let seed = 0x1111_0000u32.wrapping_mul(round + 1);
+        let src_vec: Vec<u32> = (0..half_dwords).map(|i| seed.wrapping_add(i)).collect();
+        unsafe { ptr::copy_nonoverlapping(src_vec.as_ptr(), mapped, half_dwords as usize) };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        gpu.reset();
+        unsafe {
+            gpu.list.SetComputeRootSignature(&root_sig);
+            gpu.list.SetPipelineState(&pso);
+            gpu.list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+            gpu.list.SetComputeRootDescriptorTable(0, gpu0);
+            gpu.list.Dispatch(half_dwords / 64, 1, 1);
+            let uav_bar = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            gpu.list.ResourceBarrier(&[uav_bar]);
+            gpu.list.CopyBufferRegion(&rb, 0, &gu_main, len / 2, len / 2);
+        }
+        gpu.execute_and_wait();
+
+        let mismatches = rb_slice
+            .iter()
+            .enumerate()
+            .filter(|&(i, &v)| v != (seed.wrapping_add(i as u32) ^ 0x5A5A_5A5A))
+            .count();
+        println!("[A8] Round {round} GPU_UPLOAD persistent-map + on_element alias + UAV write: mismatches={mismatches}");
+        assert_eq!(mismatches, 0, "Round {round} had {mismatches} mismatches!");
+    }
+
+    // Now benchmark GPU UAV read+write bandwidth: DEFAULT vs GPU_UPLOAD vs CUSTOM WRITE_BACK L0 (8 MiB read + 8 MiB write x 64 dispatches = 1 GiB R+W)
+    let def_buf = gpu.create_committed_buffer(D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).expect("def");
+    let wb_heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: len,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut wb_heap: Option<ID3D12Heap> = None;
+    unsafe { gpu.device.CreateHeap(&wb_heap_desc, &mut wb_heap).expect("wb heap") };
+    let wb_heap = wb_heap.unwrap();
+    let wb_buf = place_uav(&gpu.device, &wb_heap, 0, len);
+
+    let bench_rw = |gpu: &mut GpuHarness, slot: usize, res: &ID3D12Resource, label: &str| {
+        unsafe {
+            gpu.device.CreateShaderResourceView(res, Some(&srv_main), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + slot * inc });
+            gpu.device.CreateShaderResourceView(res, Some(&srv_main), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + (slot + 1) * inc });
+            gpu.device.CreateUnorderedAccessView(res, None, Some(&uav_out), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + (slot + 2) * inc });
+        }
+        let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + (slot * inc) as u64 };
+        gpu.reset();
+        unsafe {
+            gpu.list.SetComputeRootSignature(&root_sig);
+            gpu.list.SetPipelineState(&pso);
+            gpu.list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+            gpu.list.SetComputeRootDescriptorTable(0, handle);
+            gpu.list.Dispatch(half_dwords / 64, 1, 1);
+        }
+        gpu.execute_and_wait();
+
+        let dispatches = 64u32;
+        let t0 = Instant::now();
+        gpu.reset();
+        unsafe {
+            gpu.list.SetComputeRootSignature(&root_sig);
+            gpu.list.SetPipelineState(&pso);
+            gpu.list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+            gpu.list.SetComputeRootDescriptorTable(0, handle);
+            for _ in 0..dispatches {
+                gpu.list.Dispatch(half_dwords / 64, 1, 1);
+            }
+        }
+        gpu.execute_and_wait();
+        let secs = t0.elapsed().as_secs_f64();
+        let total_gb = (len as f64 * dispatches as f64) / (1024.0 * 1024.0 * 1024.0); // 8 MiB read + 8 MiB write = 16 MiB traffic/dispatch
+        println!("[A8] GPU SRV->UAV bandwidth ({label}): {:.3} ms/dispatch ({:.1} GB/s)", secs * 1000.0 / dispatches as f64, total_gb / secs);
+    };
+
+    bench_rw(&mut gpu, 3, &def_buf, "DEFAULT (L1)");
+    bench_rw(&mut gpu, 0, &gu_main, "GPU_UPLOAD placed UAV");
+    bench_rw(&mut gpu, 6, &wb_buf, "CUSTOM WB L0 placed UAV");
+
+    // Verify COPY queue CopyBufferRegion from UPLOAD -> GPU_UPLOAD placed UAV works cleanly!
+    let copy_queue: ID3D12CommandQueue = unsafe {
+        gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }).expect("copy_queue")
+    };
+    let copy_alloc: ID3D12CommandAllocator = unsafe { gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).expect("copy_alloc") };
+    let copy_list: ID3D12GraphicsCommandList = unsafe { gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &copy_alloc, None).expect("copy_list") };
+    let up_buf = gpu.create_committed_buffer(D3D12_HEAP_TYPE_UPLOAD, 65536, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE).expect("up");
+    let mut up_p: *mut c_void = ptr::null_mut();
+    unsafe {
+        up_buf.Map(0, None, Some(&mut up_p)).expect("map up");
+        std::slice::from_raw_parts_mut(up_p as *mut u32, 16384).fill(0xCAFE_BABE);
+        copy_list.CopyBufferRegion(&gu_main, 0, &up_buf, 0, 65536);
+        copy_list.Close().expect("copy close");
+        copy_queue.ExecuteCommandLists(&[Some(copy_list.cast().unwrap())]);
+        gpu.fence_val += 1;
+        copy_queue.Signal(&gpu.fence, gpu.fence_val).expect("copy signal");
+        if gpu.fence.GetCompletedValue() < gpu.fence_val {
+            gpu.fence.SetEventOnCompletion(gpu.fence_val, gpu.event).expect("copy event");
+            WaitForSingleObject(gpu.event, INFINITE);
+        }
+    }
+    gpu.reset();
+    unsafe { gpu.list.CopyBufferRegion(&rb, 0, &gu_main, 0, 65536); }
+    gpu.execute_and_wait();
+    let copy_mm = rb_slice[..16384].iter().filter(|&&v| v != 0xCAFE_BABE).count();
+    println!("[A8] COPY queue UPLOAD -> GPU_UPLOAD placed UAV CopyBufferRegion: mismatches={copy_mm}");
+    assert_eq!(copy_mm, 0, "COPY queue -> GPU_UPLOAD failed!");
+
+    drop(wb_buf);
+    drop(wb_heap);
+    drop(gu_alias);
+    drop(gu_main);
+    drop(gu_heap);
+}
+
+#[test]
+fn a9_custom_wb_l0_coherency_and_diff_copy() {
+    let mut gpu = GpuHarness::new();
+    let len = 8u64 << 20; // 8 MiB (4 MiB SRV + 4 MiB UAV)
+    let half = (len / 2) as usize;
+    let half_dwords = half / 4;
+
+    let wb_heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: len,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut wb_heap: Option<ID3D12Heap> = None;
+    unsafe { gpu.device.CreateHeap(&wb_heap_desc, &mut wb_heap).expect("CreateHeap CUSTOM WB L0") };
+    let wb_heap = wb_heap.unwrap();
+
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut wb_buf: Option<ID3D12Resource> = None;
+    unsafe {
+        gpu.device
+            .CreatePlacedResource(&wb_heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut wb_buf)
+            .expect("CreatePlacedResource WB L0");
+    }
+    let wb_buf = wb_buf.unwrap();
+    let mut mapped_ptr: *mut c_void = ptr::null_mut();
+    unsafe { wb_buf.Map(0, None, Some(&mut mapped_ptr)).expect("Map WB L0") };
+    let mapped_u32 = unsafe { std::slice::from_raw_parts_mut(mapped_ptr as *mut u32, half_dwords) };
+
+    let hlsl = r#"
+ByteAddressBuffer Src : register(t0);
+RWByteAddressBuffer Out : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint off = tid.x * 4;
+    uint a = Src.Load(off);
+    Out.Store(off, a ^ 0xA5A55A5A);
+}
+"#;
+    let mut cs_blob = None;
+    unsafe {
+        D3DCompile(hlsl.as_ptr() as *const c_void, hlsl.len(), None, None, None, windows::core::s!("main"), windows::core::s!("cs_5_0"), 0, 0, &mut cs_blob, None).expect("compile");
+    }
+    let cs_blob = cs_blob.unwrap();
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 },
+        D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 1 },
+    ];
+    let param = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &param, ..Default::default() };
+    let mut rs_blob = None;
+    unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None).expect("rs"); }
+    let rs_blob = rs_blob.unwrap();
+    let root_sig: ID3D12RootSignature = unsafe {
+        gpu.device.CreateRootSignature(0, std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize())).expect("CreateRS")
+    };
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: unsafe { cs_blob.GetBufferPointer() }, BytecodeLength: unsafe { cs_blob.GetBufferSize() } },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { gpu.device.CreateComputePipelineState(&pso_desc).expect("pso") };
+    std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+    let desc_heap: ID3D12DescriptorHeap = unsafe {
+        gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        }).expect("dh")
+    };
+    let inc = unsafe { gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let cpu0 = unsafe { desc_heap.GetCPUDescriptorHandleForHeapStart() };
+    let gpu0 = unsafe { desc_heap.GetGPUDescriptorHandleForHeapStart() };
+
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: half_dwords as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    };
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV { FirstElement: half_dwords as u64, NumElements: half_dwords as u32, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+        },
+    };
+    unsafe {
+        gpu.device.CreateShaderResourceView(&wb_buf, Some(&srv_desc), cpu0);
+        gpu.device.CreateUnorderedAccessView(&wb_buf, None, Some(&uav_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + inc });
+    }
+
+    let mut title = vec![0u32; half_dwords];
+    let out_u32 = unsafe { std::slice::from_raw_parts((mapped_ptr as *const u32).add(half_dwords), half_dwords) };
+
+    for round in 0u32..3 {
+        // Warm CPU caches by reading mapped_u32, then mutate only a 25% slice on rounds 1 & 2!
+        let start = if round == 0 { 0 } else { (round as usize * half_dwords / 4) % half_dwords };
+        let end = if round == 0 { half_dwords } else { (start + half_dwords / 4).min(half_dwords) };
+        let seed = 0x3333_0000u32.wrapping_mul(round + 1);
+        for i in start..end {
+            title[i] = seed.wrapping_add(i as u32);
+        }
+        // Diff-copy ONLY changed 64-byte chunks (simulating open-lock ring!)
+        let t0 = Instant::now();
+        let mut copied_bytes = 0usize;
+        for chunk in 0..(half_dwords / 16) {
+            let off = chunk * 16;
+            if mapped_u32[off..off + 16] != title[off..off + 16] {
+                mapped_u32[off..off + 16].copy_from_slice(&title[off..off + 16]);
+                copied_bytes += 64;
+            }
+        }
+        let dt_diff = t0.elapsed();
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        gpu.reset();
+        unsafe {
+            gpu.list.SetComputeRootSignature(&root_sig);
+            gpu.list.SetPipelineState(&pso);
+            gpu.list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+            gpu.list.SetComputeRootDescriptorTable(0, gpu0);
+            gpu.list.Dispatch((half_dwords / 64) as u32, 1, 1);
+        }
+        gpu.execute_and_wait();
+
+        // Read UAV output DIRECTLY from CUSTOM WRITE_BACK L0 (no readback buffer!)
+        let mismatches = out_u32
+            .iter()
+            .enumerate()
+            .filter(|&(i, &v)| v != (title[i] ^ 0xA5A5_5A5A))
+            .count();
+        println!(
+            "[A9] Round {round} CUSTOM WB L0 diff-copy ({:.2} MB copied in {:.3} ms) -> GPU SRV/UAV -> direct CPU read: mismatches={mismatches}",
+            copied_bytes as f64 / 1e6,
+            dt_diff.as_secs_f64() * 1000.0
+        );
+        assert_eq!(mismatches, 0, "Round {round} CUSTOM WB L0 coherency failed with {mismatches} mismatches!");
+    }
+
+    drop(wb_buf);
+    drop(wb_heap);
 }

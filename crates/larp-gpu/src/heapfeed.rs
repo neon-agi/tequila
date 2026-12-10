@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -205,7 +205,14 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// Non-null when `shadow` is backed by a persistently CPU-mapped UMA
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` heap (`Shadow::direct_data()`): writes copy
+    /// straight into this pointer with zero staging or copy-queue transfers.
+    mapped: *mut u8,
 }
+// SAFETY: `mapped` points to a persistent `GPU_UPLOAD` mapping owned by `shadow`
+// and written only under `FEED`.
+unsafe impl Send for Heap {}
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
 /// queues its copy under it, so the copies are queued in the order the
@@ -277,6 +284,20 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Direct-mapped UMA `GPU_UPLOAD` writes into the fed heap since the last
+/// frame line: count and bytes.
+static DIRECT_WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Lock-free publication of the direct-mapped UMA `GPU_UPLOAD` fed heap
+/// (`DIRECT_MAPPED != 0` once [`fill`] finishes). `CARDS_OWN` is updated once
+/// per frame at `frameheap_flip()` and read-locked concurrently by all worker
+/// threads; `MATERIAL_LOCK` serializes only `Event::Material` (setter vs bind).
+static DIRECT_START: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_END: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_MAPPED: AtomicUsize = AtomicUsize::new(0);
+static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static MATERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -402,7 +423,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if feed.heap.is_some() {
             return false;
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped: std::ptr::null_mut() });
         let _ = FED.set(shadow.clone());
         ZERO_COPY.store(true, Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
@@ -411,6 +432,41 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: ZERO-COPY UMA heap over title memory \
              (OpenExistingHeapFromAddress); 0 MB duplicated, 0 copy-queue transfers"
+        );
+        return true;
+    }
+    let mapped = shadow.direct_data();
+    if !mapped.is_null() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            let mut model = vec![0u8; end - start];
+            take(start, model.as_mut_ptr(), end - start);
+            // SAFETY: `mapped` is a persistent `GPU_UPLOAD` mapping of `end - start` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), mapped, end - start) };
+            feed.model = Some(model);
+        } else {
+            take(start, mapped, end - start);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        take(start, mapped, end - start);
+        crate::shadow::wc_flush();
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped });
+        let initial_cards = feed.cards_own.clone();
+        let _ = FED.set(shadow.clone());
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = initial_cards;
+        DIRECT_START.store(start, Ordering::Relaxed);
+        DIRECT_END.store(end, Ordering::Relaxed);
+        DIRECT_MAPPED.store(mapped as usize, Ordering::Release);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: direct-mapped parallel UMA GPU_UPLOAD heap \
+             (0 staging arenas, 0 copy-queue transfers; set LARP_UMA_DIRECT_HEAP=0 to disable)"
         );
         return true;
     }
@@ -451,7 +507,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped: std::ptr::null_mut() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -502,17 +558,30 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    for_each_outside(from, to, skip, |a, b| out.push((a, b)));
+    out
+}
+
+/// Zero-allocation iterator over `[from, to)` excluding sorted, disjoint `skip`
+/// ranges.
+#[inline]
+fn for_each_outside(from: usize, to: usize, skip: &[(usize, usize)], mut f: impl FnMut(usize, usize)) {
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+    for &(a, b) in skip {
+        if b <= from {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
         if a > at {
-            out.push((at, a));
+            f(at, a);
         }
         at = at.max(b);
     }
     if at < to {
-        out.push((at, to));
+        f(at, to);
     }
-    out
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -539,6 +608,51 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Fast parallel lock-free path for direct-mapped UMA `GPU_UPLOAD` fed heap
+    // (non-diagnostics builds without a CPU check model): all worker threads
+    // write disjoint slices concurrently under a shared `CARDS_OWN` read lock;
+    // only `Event::Material` serializes via `MATERIAL_LOCK` (setter vs bind).
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let mapped = DIRECT_MAPPED.load(Ordering::Acquire);
+        if mapped != 0 {
+            let start = DIRECT_START.load(Ordering::Relaxed);
+            let stop = DIRECT_END.load(Ordering::Relaxed);
+            let (from, to) = (address.max(start), end.min(stop));
+            if from < to {
+                let held = std::time::Instant::now();
+                let _mat = (event == Event::Material).then(|| MATERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+                let cards = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+                let mut kept = 0usize;
+                let mut written_ranges = 0u64;
+                for_each_outside(from, to, &cards, |a, b| {
+                    let n = b - a;
+                    // SAFETY: `a >= start` and `b <= stop`, inside the persistent `GPU_UPLOAD` mapping.
+                    let dst = unsafe { (mapped as *mut u8).add(a - start) };
+                    take(a, dst, n);
+                    kept += n;
+                    written_ranges += 1;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, n as u64);
+                });
+                drop(cards);
+                if kept > 0 {
+                    crate::shadow::wc_flush();
+                    DIRECT_WRITES[0].fetch_add(written_ranges, Ordering::Relaxed);
+                    DIRECT_WRITES[1].fetch_add(kept as u64, Ordering::Relaxed);
+                }
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+                if _mat.is_some() {
+                    count(HELD_US, held.elapsed().as_micros() as u64);
+                }
+            }
+            return;
+        }
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -555,7 +669,52 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, from, to, mapped) = (heap.start, at.max(heap.start), end.min(heap.end), heap.mapped);
+        if !mapped.is_null() {
+            if from < to {
+                let mut kept = 0usize;
+                let mut written_ranges = 0u64;
+                #[cfg(feature = "diagnostics")]
+                let Feed { cards_own, model, follow, .. } = &mut *feed;
+                #[cfg(not(feature = "diagnostics"))]
+                let cards_own = &feed.cards_own;
+                for_each_outside(from, to, cards_own, |a, b| {
+                    let n = b - a;
+                    // SAFETY: `a >= start` and `b <= heap.end`, so `[a - start, b - start)`
+                    // lies inside the persistent `GPU_UPLOAD` mapping of `heap.shadow`.
+                    let dst = unsafe { mapped.add(a - start) };
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(m) = model.as_mut() {
+                        let beside = &mut m[a - start..b - start];
+                        take(a, beside.as_mut_ptr(), n);
+                        // SAFETY: `dst` is mapped `GPU_UPLOAD` memory of `n` bytes, disjoint from `m`.
+                        unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, n) };
+                        follow.stated(a, b, event, m, start);
+                    } else {
+                        take(a, dst, n);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    take(a, dst, n);
+                    kept += n;
+                    written_ranges += 1;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, n as u64);
+                });
+                if kept > 0 {
+                    crate::shadow::wc_flush();
+                    DIRECT_WRITES[0].fetch_add(written_ranges, Ordering::Relaxed);
+                    DIRECT_WRITES[1].fetch_add(kept as u64, Ordering::Relaxed);
+                }
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+            }
+            drop(feed);
+            count(HELD_US, held.elapsed().as_micros() as u64);
+            return;
+        }
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
@@ -631,6 +790,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     feed().cards_own = joined;
 }
 
@@ -1574,6 +1734,16 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    let direct_n = DIRECT_WRITES[0].swap(0, Ordering::Relaxed);
+    let direct_b = DIRECT_WRITES[1].swap(0, Ordering::Relaxed);
+    if direct_n > 0 && crate::cardzones::times() {
+        tracing::info!(
+            "the fed graphics heap direct UMA GPU_UPLOAD writes (LARP_CARD_TIMES), per frame: {:.1} writes ({:.2} MB), material lock {:.0} us, 0 copy-queue transfers",
+            n(direct_n),
+            mb(direct_b),
+            n(c[HELD_US]),
+        );
+    }
     lie_line(frames);
 }
 
@@ -1711,5 +1881,24 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{for_each_outside, outside};
+
+    #[test]
+    fn for_each_outside_handles_empty_partial_and_covering_skips() {
+        assert_eq!(outside(10, 50, &[]), vec![(10, 50)]);
+        assert_eq!(outside(10, 50, &[(0, 10), (50, 80)]), vec![(10, 50)]);
+        assert_eq!(outside(10, 50, &[(0, 20), (30, 40), (45, 60)]), vec![(20, 30), (40, 45)]);
+        assert_eq!(outside(10, 50, &[(5, 55)]), Vec::<(usize, usize)>::new());
+
+        let mut collected = Vec::new();
+        for_each_outside(100, 200, &[(50, 90), (110, 130), (150, 160), (210, 250)], |a, b| {
+            collected.push((a, b));
+        });
+        assert_eq!(collected, vec![(100, 110), (130, 150), (160, 200)]);
     }
 }
