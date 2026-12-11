@@ -53,9 +53,9 @@ Double-clicking **`launch.exe`** starts **Xbox Series X** mode with `-skipToIIS`
 
 ---
 
-## Verified Benchmarks (Ryzen AI Max+ 392 · Radeon 8060S · 32 GB Unified RAM)
+## Verified Benchmarks — FSR 3.1.6 Quality Mode (Ryzen AI Max+ 392 · Radeon 8060S · 32 GB Unified RAM)
 
-All runs measured on Xbox Series X mode, **FSR 3.1.6**, **GI Medium**, curated Strix Halo trims, **`tearing=true` VRR**, **Frame Generation Off** (unless noted), across matched draw-count buckets from `runner\logs\play.log`:
+All runs measured on Xbox Series X mode, **FSR 3.1.6 Quality (`0.667×` render scale)**, **GI Medium**, curated Strix Halo trims, **`tearing=true` VRR**, **Frame Generation Off**, across matched draw-count buckets from `runner\logs\play.log`:
 
 ### 1. PortWatch Lab 4K Quality (`2560×1440 → 3840×2160`, FG Off, 16 GB BIOS UMA `L1`)
 
@@ -68,11 +68,7 @@ All runs measured on Xbox Series X mode, **FSR 3.1.6**, **GI Medium**, curated S
 | **`10,000–11,744` Ultra-Dense** | `18.5 fps` | `16.03 fps` (`124.0 ms` p99, `18.7 ms` prep) | **`18.06 fps` (`19.6` pk, `75.0 ms` p99)** | **`+2.03 fps`**, **`-49.0 ms` p99**, **`-78%` CPU prep** (`0.16 ms/1k` steady!) |
 | **Memory Footprint** | `7.5–9.4 GB` RAM / `11.3 GB` `L1` | `7.55 GB` RAM / `10.9 GB` `L1` | **`7.68–7.93 GB` settled RAM** / **`9.8–11.2 GB` `L1`** | **`100%` inside `16.2 GB` `L1`** (`L0 = 0 MB`, `5+ GB` headroom), `8.5 s` warm boot |
 
-*Additional verified 4K modes (16 GB UMA):* **4K Performance** (`1920×1088 → 3840×2160`): **`26.1–26.8 fps` native** / **`45.4–45.9 fps` with FSR 3.1.6 `2x FG`**. **4K Ultra Performance** (`1280×720 → 3840×2160`): **`31.1–38.2 fps` native**.
-
-### 2. 1440p / 2K Benchmarks (`2560×1440`, `TEQUILA v2.11.3`, FG Off & `2x FG`, 16 GB BIOS UMA `L1`)
-
-#### 1440p FSR Quality (`1712×960 → 2560×1440`, FG Off — Matched Draw Buckets vs `v2.4.1`)
+### 2. 1440p / 2K Quality (`1712×960 → 2560×1440`, FG Off, 16 GB BIOS UMA `L1`)
 
 | Draw Bucket | `v2.4.1` Baseline | **`v2.11.3` (TEQUILA)** | Highlights |
 | :--- | :---: | :---: | :--- |
@@ -83,29 +79,15 @@ All runs measured on Xbox Series X mode, **FSR 3.1.6**, **GI Medium**, curated S
 | **`10,000–11,053` Ultra-Dense** | `27.7–27.8 fps` (`35.3–36.0 ms` med, `42.3–43.3 ms` p99) | **`28.20 fps` (`34.9 ms` med, `39.3 ms` p99)** | **`-3.0 to -4.0 ms` p99**, **`0.40 / 3.00 ms` jitter**, **`1.40 ms` prep** (`0.13 ms/1k`!) |
 | **Memory Footprint** | `10.1–10.9 GB` RAM / `9.02–9.17 GB` `L1` | **`6.52–8.22 GB` settled RAM** / **`9.23–9.59 GB` `dxgi L1`** | **`-2.0 to -3.6 GB` RAM** (`9.01 GB` world-entry pk → `6.52 GB` settled), **`L0 = 0 MB`**, `0` swaps |
 
-*Additional verified 1440p modes (`TEQUILA v2.11.3`):*
-- **1440p FSR Balanced (`1488×832 → 2560×1440`, FG Off):** **`39.51 fps` steady (`42.2` pk, `25.0 ms` med, `30.6 ms` p99, `1.11 / 4.21 ms` jitter)** @ `3k–5.5k` (**`+7.2 fps` / `+22.3%` vs `v2.4.1`'s `32.3 fps`**, **`-13.5 ms` p99**); **`39.35 fps` (`41.7` pk, `28.9 ms` p99)** @ `<3k`.
-- **1440p FSR Ultra Quality (`1968×1104 → 2560×1440`, FG Off):** **`30.49 fps` steady (`33.7` pk, `32.5 ms` med, `37.2 ms` p99, `0.98 / 3.75 ms` jitter)** @ `3k–5.5k`, **`27.60 fps` (`34.6 ms` med, `43.4 ms` p99)** @ `7.3k`, **`24.80 fps`** @ `11.1k` ultra-dense.
-- **1440p FSR Ultra Performance (`848×480 → 2560×1440`, FG Off):** **`44.70 fps` steady (`45.9` pk, `22.2 ms` med, `27.9 ms` p99, `1.05 / 4.55 ms` jitter)** @ `3k–5.5k`.
-- **1440p FSR Quality + FSR 3.1.6 `2x FG` (`1712×960 → 2560×1440`):** **`55+ fps` presented**.
+### 3. 1080p Quality (`1280×720 → 1920×1080`, FG Off, 16 GB BIOS UMA `L1`)
 
-### 3. 1080p Benchmarks (`1920×1080`, `TEQUILA v2.11.3`, FG Off & `2x FG`, 16 GB BIOS UMA `L1`)
-
-#### 1080p FSR Balanced (`1120×624 → 1920×1080`, FG Off — Matched Draw Buckets vs `v2.0.0`)
-
-| Draw Bucket | `v2.0.0` Baseline | **`v2.11.3` (TEQUILA)** | Highlights |
+| Draw Bucket | `amd-4.6` Baseline | **`v2.11.3` (TEQUILA)** | Highlights |
 | :--- | :---: | :---: | :--- |
-| **`<3,000` draws** | — | **`50.97 fps` (`51.9` pk, `21.4 ms` med)** | **`25.6 ms` p99**, **`0.83 / 2.40 ms` jitter**, **`1.17 ms` CPU prep** |
-| **`3,000–5,500` draws** | `35.4 fps` (`44.5` pk, `28.7 ms` med, `35.3 ms` p99) | **`44.51 fps` (`52.5` pk, `22.4 ms` med, `27.1 ms` p99)** | **`+9.1 fps` (`+25.7%`)**, **`-6.3 ms` med**, **`-8.2 ms` p99**, **`-58%` p95 jitter** (`0.98 / 3.33 ms`) |
-| **`5,500–7,500` City Driving** | `32.9 fps` (`37.3` pk, `28.9 ms` med, `38.5 ms` p99) | **`38.87 fps` (`43.3` pk, `25.6 ms` med, `30.4 ms` p99)** | **`+6.0 fps` (`+18.1%`)**, **`-8.1 ms` p99**, **`-47%` p95 jitter** (`1.20 / 3.71 ms`), **`1.81 ms` prep** (`0.28 ms/1k`) |
-| **`7,500–10,000` Dense City** | `33.5 fps` (`31.5 ms` med, `45.6 ms` p99, `2.78 ms` prep) | **`36.38 fps` steady (`40.0` pk, `27.3 ms` med, `31.9 ms` p99)** | **`-13.7 ms` tighter p99**, **`-51%` p95 jitter** (`1.17 / 3.64 ms`), **`1.71 ms` prep** (`0.19 ms/1k`, **`-39%`**) |
-| **`10,000–11,620` Ultra-Dense** | `31.1 fps` @ `10.1k` | **`34.75 fps` steady (`35.9` pk, `27.3 ms` med, `31.8 ms` p99)** | **`+3.65 fps`** at heavier `10.8k–11.6k` draws, **`0.85 / 2.70 ms` jitter**, **`0.15 ms/1k` CPU prep** |
-| **Memory Footprint** | `9.58–10.97 GB` RAM | **`8.19–9.39 GB` RAM** / **`8.54–9.14 GB` `dxgi L1`** | **`923 MB` startup DXIL purged** (`5.45 GB` post-boot resident), **`L0 = 0 MB`**, `0` pagefile swaps |
-
-*Additional verified 1080p modes (`TEQUILA v2.11.3`):*
-- **1080p FSR Quality (`1280×720 → 1920×1080`, FG Off):** **`42.16–42.53 fps` (`47.2` pk, `23.9 ms` med, `31.0 ms` p99)** @ `3k–5.5k`, **`38.07 fps` (`43.4` pk, `31.0 ms` p99)** @ `5.5k–7.5k`, **`33.43 fps` (`37.7` pk, `34.6 ms` p99)** @ `7.5k–10k`, **`30.58 fps`** @ `10k–13.1k`.
-- **1080p FSR Quality + FSR 3.1.6 `2x FG` (`1280×720 → 1920×1080`):** **`74.9–87.1 fps` presented** (`37.4–43.1` base fps @ `3.4k–4.5k` draws, **`11.8–13.5 ms` median, `13.5–15.8 ms` p95, `0` dropped / `0` late frames**).
-- **1080p FSR Ultra Quality (`1472×832 → 1920×1080`, FG Off):** **`39.63 fps` steady (`42.0` pk, `26.1 ms` med, `31.8 ms` p99)** @ `3k–5.5k`, **`30.70 fps` steady (`33.1` pk, `32.0 ms` med, `38.7 ms` p99)** @ `9.1k` dense city.
+| **`3,000–5,500` draws** | `32.4 fps` (`31.1 ms` med, `43.6 ms` p99, `3.60 ms` prep) | **`42.16–42.53 fps` steady (`47.2` pk, `23.9 ms` med, `31.0 ms` p99)** | **`+10.0 fps` (`+30.8%`)**, **`-7.2 ms` med**, **`-12.6 ms` tighter p99**, **`-63%` p95 jitter** (`1.08 / 4.16 ms`) |
+| **`5,500–7,500` City Driving** | `30.8 fps` (`32.9 ms` med, `46.1 ms` p99, `4.04 ms` prep) | **`38.07 fps` steady (`43.4` pk, `26.0 ms` med, `31.0 ms` p99)** | **`+7.3 fps` (`+23.6%`)**, **`-15.1 ms` tighter p99**, **`1.16 / 3.80 ms` jitter**, **`1.95 ms` prep** (`0.29 ms/1k`) |
+| **`7,500–10,000` Dense City** | — | **`33.43 fps` steady (`37.7` pk, `29.4 ms` med, `34.6 ms` p99)** | **Sustained `33+ fps` native**, **`1.33 / 4.50 ms` jitter**, **`2.47 ms` prep** (`0.29 ms/1k`) |
+| **`10,000–13,100` Ultra-Dense** | — | **`30.58 fps` steady (`31.9` pk, `32.6 ms` med, `39.0 ms` p99)** | **Sustained `30+ fps` native @ `11.6k–13.1k` draws**, **`1.50 / 5.40 ms` jitter**, **`0.23 ms/1k` prep** |
+| **Memory Footprint** | `10.5–12.5 GB` RAM / `10.3 GB` VRAM | **`8.19–9.39 GB` RAM** / **`8.54–9.14 GB` `dxgi L1`** | **`-2.3 to -3.1 GB` RAM**, **`923 MB` startup DXIL purged** (`5.45 GB` post-boot resident), **`L0 = 0 MB`** |
 
 ---
 
