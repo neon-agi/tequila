@@ -165,13 +165,16 @@ fn look() -> (Option<Figures>, u64) {
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
         let (system, used) = if h.is_uma() {
-            // On Windows UMA (e.g. 32 GB Strix Halo: 8,014 MB dedicated L1 + 12,107 MB
-            // shared L0), DXGI reports ~19.3 GB under segment 0 (`own_budget`), which
-            // previously let `d3d12ma` accumulate >800 MB of empty `streamed free` blocks
-            // past the physical L1 carveout before `Store::trim` recycled `kept_mips`.
-            // Cap the UMA card budget to `dedicated + shared / 8` (~9.5 GB -> ~8.93 GB
-            // target) so `kept_mips` trims into existing 16 MiB `d3d12ma` blocks early.
-            let uma_cap = h.adapter_memory().saturating_add(h.adapter_shared_memory() / 8);
+            // On Windows UMA, DXGI reports the combined L1+L0 segment budget under
+            // `own_budget` (~19.3 GB on 32 GB Strix Halo). Scale `uma_cap` cleanly across
+            // all BIOS UMA Frame Buffer carveout sizes (4/8/12/16 GB):
+            // - At <= 8 GB carveout (e.g. 8 GB L1 + 24 GB OS RAM), allow up to 12 GiB
+            //   (~11.25 GiB target, bounded by `dedicated + shared / 2`) so 4K (`~10.5-11.3 GB`
+            //   L1) keeps `may_place` and `kept_mips` active instead of spilling to `Place::Pc`.
+            // - At >= 12 GB carveout (e.g. 16 GB dedicated L1 + 16 GB OS RAM), cap directly at
+            //   `dedicated` so 100% of 4K GPU pools stay inside dedicated L1 without eating
+            //   into the remaining 16 GB Windows OS RAM.
+            let uma_cap = uma_budget_cap(h.adapter_memory(), h.adapter_shared_memory());
             let combined = own_budget.saturating_add(shared_budget / 2);
             let budget = if uma_cap > 0 { combined.min(uma_cap) } else { combined };
             (budget, own_used.saturating_add(shared_used))
@@ -324,10 +327,12 @@ pub(crate) fn pack_copies() -> bool {
             *BY_CARD.get_or_init(|| {
                 let host = crate::host::host();
                 let is_amd = host.is_some_and(|h| h.is_amd());
-                let effective = host
-                    .filter(|h| h.is_uma() && h.adapter_memory() > 0)
-                    .map_or(f.budget, |h| f.budget.min(h.adapter_memory()));
-                packs_on(is_amd, crate::host::on_wine(), effective)
+                let is_uma = host.is_some_and(|h| h.is_uma());
+                if is_amd && is_uma && !crate::host::on_wine() {
+                    true
+                } else {
+                    packs_on(is_amd, crate::host::on_wine(), f.budget)
+                }
             })
         }),
     })
@@ -335,6 +340,15 @@ pub(crate) fn pack_copies() -> bool {
 
 fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
     amd && !wine && budget < SHARE_UNDER
+}
+
+fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
+    if dedicated == 0 && shared == 0 {
+        return 0;
+    }
+    dedicated
+        .max(12 << 30)
+        .min(dedicated.saturating_add(shared / 2))
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -441,5 +455,16 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn uma_budget_cap_scales_safely_across_8gb_and_16gb_carveouts() {
+        const MB: u64 = 1 << 20;
+        // 8 GB BIOS carveout on 32 GB Strix Halo (8,014 MB L1 + 12,107 MB shared L0) -> 12,288 MB cap
+        assert_eq!(uma_budget_cap(8014 * MB, 12107 * MB), 12288 * MB);
+        // 16 GB BIOS carveout on 32 GB Strix Halo (16,384 MB L1 + 8,192 MB shared L0) -> 16,384 MB cap (stays inside L1)
+        assert_eq!(uma_budget_cap(16384 * MB, 8192 * MB), 16384 * MB);
+        // 4 GB BIOS carveout on 16 GB APU (4,096 MB L1 + 6,144 MB shared L0) -> bounded to 7,168 MB
+        assert_eq!(uma_budget_cap(4096 * MB, 6144 * MB), 7168 * MB);
     }
 }
