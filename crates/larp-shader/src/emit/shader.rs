@@ -211,6 +211,15 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// row is one the driver cannot know when it compiles the program: NVIDIA
+/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
+/// values for some reads of root constants at a row the code names, in pixel
+/// programs of mesh-shader pipelines (objects drawn black or flashing). The
+/// same rows read at an unknown row are always right.
+pub const USER_ZERO: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -243,6 +252,7 @@ pub(crate) struct Types {
     pub bind: Ty,
     pub cbuf_ret: Ty,
     pub res_ret: Ty,
+    pub res_ret_i32: Ty,
 }
 
 /// What a mesh shader declares beyond its thread-group size.
@@ -321,6 +331,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
+    /// threads through memory across group barriers).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -379,6 +392,7 @@ impl Shader {
         let bind = m.named_struct("dx.types.ResBind", vec![i32, i32, i32, i8]);
         let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32, i32, i32, i32]);
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
+        let res_ret_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32, i32, i32, i32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
@@ -395,6 +409,7 @@ impl Shader {
                 bind,
                 cbuf_ret,
                 res_ret,
+                res_ret_i32,
             },
             pixel,
             inputs: Vec::new(),
@@ -410,6 +425,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -428,20 +444,12 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
+            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
         };
         let counter = if group > 64 {
-            if self.lds_dwords == 0 && self.lds.is_none() {
-                self.lds_dwords = 1;
-                Some((self.lds(), 0, mode))
-            } else {
-                // (a dword of its own beside the program's group memory)
-                let i32t = self.t.i32;
-                let arr = self.m.array(1, i32t);
-                let g = self.m.global("lds_pairs", arr, 3);
-                Some((g, 0, mode))
-            }
+            self.lds_dwords = 1;
+            Some((self.lds(), 0, mode))
         } else {
             None
         };
@@ -474,6 +482,47 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    /// Calls `dx.op.rawBufferLoad.i32` (opcode 139) returning
+    /// `%dx.types.ResRet.i32`. When `proven_in_bounds` is true, the caller has
+    /// statically proved `byte_offset <= 0x7fff_ffc0`, so the Blackwell
+    /// `UMin(0x7fff_ffc0)` clamp is safely omitted.
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.t.res_ret_i32;
+        self.op_inner(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp: bool,
+    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -487,37 +536,53 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        let bounded: Vec<V>;
+        // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
+        // clamp when statically proven in bounds; typed ops (68/69, cap
+        // 0x07ff_ffff) and atomics (78/79) always stay clamped.
+        let clamp = clamp || !matches!(opcode, 139 | 140);
+        let mut bounded_stack = [V::Const(0); 16];
+        let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if clamp => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    if args.len() <= bounded_stack.len() {
+                        bounded_stack[..args.len()].copy_from_slice(args);
+                        bounded_stack[at] = v;
+                        &bounded_stack[..args.len()]
+                    } else {
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded_heap = all;
+                        &bounded_heap[..]
+                    }
                 } else {
                     args
                 }
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
@@ -695,28 +760,39 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program, an
-        // index without the non-uniform mark is read as one value for the wave first, ahead of
-        // the clamps below, so the driver makes the handle from a scalar (a tester's
-        // measurements on an RX 6750 XT: the pixel programs drawn with the indirect mesh draws
-        // that faulted; nothing for a constant). Other programs are left as they are: there such
-        // an index is often a lane's own (a compute program's thread), and the first lane's value
-        // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT,
-        // issue #13); marking those non-uniform instead made AMD's shader compiler crash on an
-        // RX 7800 XT while the pipelines were made.
-        // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
-        // hold different indices without the mark) have every non-constant index marked.
-        let nonuniform = nonuniform
-            || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
-        let index = if super::lower::heap_first_lane()
+        self.heap_handle_with_first_lane(
+            block,
+            index,
+            sampler,
+            nonuniform,
+            props,
+            super::lower::heap_first_lane_enabled(),
+        )
+    }
+
+    fn heap_handle_with_first_lane(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+    ) -> V {
+        // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
+        // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
+        // non-constant, uniform pixel-shader index ahead of the clamp keeps the
+        // handle load scalar and prevents out-of-bounds view-heap page faults.
+        // Limited to pixel shaders so compute shaders keep per-lane values intact
+        // (iceboerg00/larp-amd `5d7f95f`).
+        let index = if first_lane
             && self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))
             && !super::lower::in_lane_pairs()
         {
             self.flags |= flags::WAVE_OPS;
-            let i32t = self.t.i32;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
         } else {
             index
         };
@@ -764,6 +840,8 @@ impl Shader {
         } else {
             props.0
         };
+        // (bit 14: globally coherent)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         self.annotate(block, h, props0, props.1)
     }
 
@@ -1147,11 +1225,16 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        if kind == 0 && super::lower::defer_pixel_discards() {
-            self.m.unify_pixel_discards();
+        // (`LARP_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if kind == 0 && super::defer_pixel_discards() {
+            self.m.unify_pixel_discards();
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1278,6 +1361,166 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
+
+    /// Pure decision table for `LARP_HEAP_FIRST_LANE`: on by default on Windows
+    /// AMD only, off on NVIDIA and under Wine, and explicitly overrideable.
+    #[test]
+    fn heap_first_lane_decision_table() {
+        let cases = [
+            // (is_amd, on_wine, env_override, expected)
+            (true, false, None, true),
+            (true, true, None, false),
+            (false, false, None, false),
+            (false, true, None, false),
+            (true, false, Some(""), true),
+            (true, false, Some("  "), true),
+            (true, false, Some("0"), false),
+            (true, false, Some(" 0 "), false),
+            (true, true, Some("1"), true),
+            (false, false, Some("1"), true),
+            (false, true, Some(" 1 "), true),
+            (false, false, Some("0"), false),
+        ];
+        for (is_amd, on_wine, override_val, expected) in cases {
+            assert_eq!(
+                heap_first_lane_for(is_amd, on_wine, override_val),
+                expected,
+                "is_amd={is_amd} on_wine={on_wine} override={override_val:?}"
+            );
+        }
+    }
+
+    /// `heap_handle_with_first_lane` scalarizes non-constant, uniform
+    /// pixel-shader heap indices with `WAVE_OPS` when enabled, while leaving
+    /// disabled, non-pixel, non-uniform, constant, and lane-paired calls alone.
+    /// Does not touch process-global `HOST_IS_AMD` or environment variables.
+    #[test]
+    fn heap_handle_first_lane_pixel_only() {
+        // 1. Enabled + pixel + dynamic + uniform -> sets WAVE_OPS.
+        let mut ps = Shader::new(true);
+        let entry = ps.entry;
+        let zero = ps.m.i32(0);
+        let dyn_idx = ps.op(entry, "threadId.i32", Attr::ReadNone, ps.t.i32, 93, &[zero]);
+        ps.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        assert_ne!(ps.flags & flags::WAVE_OPS, 0);
+
+        // 2. Disabled + pixel + dynamic + uniform -> never sets WAVE_OPS.
+        let mut ps_off = Shader::new(true);
+        let entry = ps_off.entry;
+        let zero = ps_off.m.i32(0);
+        let dyn_idx = ps_off.op(entry, "threadId.i32", Attr::ReadNone, ps_off.t.i32, 93, &[zero]);
+        ps_off.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), false);
+        assert_eq!(ps_off.flags & flags::WAVE_OPS, 0);
+
+        // 3. Enabled + pixel + non-uniform -> never sets WAVE_OPS.
+        let mut ps_nu = Shader::new(true);
+        let entry = ps_nu.entry;
+        let zero = ps_nu.m.i32(0);
+        let dyn_idx = ps_nu.op(entry, "threadId.i32", Attr::ReadNone, ps_nu.t.i32, 93, &[zero]);
+        ps_nu.heap_handle_with_first_lane(entry, dyn_idx, false, true, (11, 0), true);
+        assert_eq!(ps_nu.flags & flags::WAVE_OPS, 0);
+
+        // 4. Enabled + pixel + constant index -> never sets WAVE_OPS.
+        let mut ps_const = Shader::new(true);
+        let entry = ps_const.entry;
+        let c_idx = ps_const.m.i32(42);
+        ps_const.heap_handle_with_first_lane(entry, c_idx, false, false, (11, 0), true);
+        assert_eq!(ps_const.flags & flags::WAVE_OPS, 0);
+
+        // 5. Enabled + non-pixel (compute/mesh) -> never sets WAVE_OPS.
+        let mut cs = Shader::new(false);
+        let entry = cs.entry;
+        let zero = cs.m.i32(0);
+        let dyn_idx = cs.op(entry, "threadId.i32", Attr::ReadNone, cs.t.i32, 93, &[zero]);
+        cs.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        assert_eq!(cs.flags & flags::WAVE_OPS, 0);
+
+        // 6. Enabled + pixel inside lane-paired execution -> never sets WAVE_OPS.
+        let mut ps_lp = Shader::new(true);
+        let entry = ps_lp.entry;
+        let zero = ps_lp.m.i32(0);
+        let dyn_idx = ps_lp.op(entry, "threadId.i32", Attr::ReadNone, ps_lp.t.i32, 93, &[zero]);
+        with_lane_pairs(|| {
+            ps_lp.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        });
+        assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
+    }
+
+    use crate::emit::bitcode::{Bin, Term};
+
+    fn slow_op(
+        s: &mut Shader,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        let mut params = vec![s.t.i32];
+        params.extend(args.iter().map(|&a| s.m.type_of(a)));
+        let fty = s.m.func_ty(ret, params);
+        s.m.ptr(fty);
+        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let mut all = vec![s.m.i32(opcode)];
+        all.extend(args);
+        s.m.call(block, f, all)
+    }
+
+    fn build_shader(use_fast: bool) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let undef = s.m.undef(s.t.i32);
+        let four = s.m.i32(4);
+        let mask = s.m.i8(15);
+        let i32t = s.t.i32;
+        let res_ret = s.t.res_ret;
+        let voidt = s.t.void;
+        let mut acc = zero;
+        for step in 0..16u32 {
+            let off = s.m.i32(step * 4);
+            let loaded = if use_fast {
+                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+            } else {
+                let last = s.m.i32(0x7fff_ffc0);
+                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+            };
+            let v0 = s.m.extract(b, loaded, 0);
+            let sum = if use_fast {
+                s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            } else {
+                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            };
+            acc = s.m.bin(b, Bin::Add, sum, one);
+        }
+        let store_off = s.m.i32(64);
+        if use_fast {
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+        } else {
+            let last = s.m.i32(0x7fff_ffc0);
+            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn shader_op_fast_path_matches_slow_path_bit_exact() {
+        assert_eq!(build_shader(true), build_shader(false));
     }
 }
 
