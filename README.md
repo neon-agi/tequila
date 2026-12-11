@@ -6,20 +6,20 @@ Built on top of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`amd-4.6
 
 > **Disclaimer:** **This repository, its installer, and its releases contain zero game files, game code, or copyrighted assets.** You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`) and is not affiliated with or endorsed by any game developer or publisher.
 
-**[Download TEQUILA Release](https://github.com/neon-agi/tequila/releases)** — includes the native **`TEQUILA-Setup.exe`** installer, zero-dependency **`launch.exe`**, **`runner\bin\larp.exe`** (`znver5`), 88 compiled SM 6.6 RDNA 3.5 HLSL overrides, and verified 4K / 1440p / 1080p presets.
+**[Download TEQUILA Release](https://github.com/neon-agi/tequila/releases)** — available as a **single standalone installer (`TEQUILA-v2.11.3-Setup.exe`)** or a **portable ZIP archive (`TEQUILA-v2.11.3-portable-windows-amd.zip`)**, bundling zero-dependency **`launch.exe`**, **`runner\bin\larp.exe`** (`znver5`), 88 compiled SM 6.6 RDNA 3.5 HLSL overrides, and verified 4K / 1440p / 1080p presets.
 
 ---
 
-## Quick Start (`TEQUILA-Setup.exe`)
+## Quick Start
 
 ### Requirements
 - **OS:** Windows 11 x64
 - **Hardware:** AMD Strix Halo APU (Ryzen AI Max / Max+ with Radeon 8060S / 8050S, 32 GB+ unified RAM) or AMD RDNA 3 / 3.5 / 4 GPU
 - **Driver:** AMD Software: Adrenalin Edition **26.11+**
 
-### Guided Install (Recommended)
-1. Download and extract **`TEQUILA-v2.11.3-windows-amd.zip`** from [Releases](https://github.com/neon-agi/tequila/releases).
-2. Double-click **`TEQUILA-Setup.exe`** (native zero-dependency Windows GUI wizard):
+### Option 1: Standalone Installer (`TEQUILA-v2.11.3-Setup.exe`) — Recommended
+1. Download **`TEQUILA-v2.11.3-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases) (single self-contained executable — no ZIP extraction required).
+2. Double-click **`TEQUILA-v2.11.3-Setup.exe`**:
    - **Auto-detects your GPU, L1/L0 VRAM, and Strix Halo UMA carveout** via DXGI and recommends the optimal preset.
    - **Links your existing game folder without copying 100+ GB** (writes the path to `runner\game_dir.txt`, or automatically uses `game\game_scarlett_master.exe` if placed inside the install folder).
    - **Selects a verified preset:** `4K Quality (PortWatch Lab)`, `1440p Quality`, `1440p Performance`, `1080p Quality`, `1080p Balanced`, or `Keep Existing settings.ini` (for upgrades).
@@ -28,13 +28,21 @@ Built on top of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`amd-4.6
 3. Launch via **`launch.exe`** (or your **TEQUILA** shortcut).
    - **First launch:** Shaders and pipelines compile once for your GPU (~10–25 min; progress is displayed on screen). Every launch afterward boots in **`~8.5 seconds`** (`107,594` warm pipelines).
 
+### Option 2: Portable ZIP (`TEQUILA-v2.11.3-portable-windows-amd.zip`) — Manual / Power Users
+1. Download and **extract all files** from **`TEQUILA-v2.11.3-portable-windows-amd.zip`** to a folder of your choice (e.g. `D:\Games\TEQUILA\`).
+2. Point TEQUILA at your game files using either method:
+   - **Zero-copy link:** Create `runner\game_dir.txt` containing the full path to your folder holding `game_scarlett_master.exe` (e.g. `D:\Games\MyTitle\game`).
+   - **Local folder:** Place your game files inside `game\` so `game\game_scarlett_master.exe` exists.
+3. *(Optional)* Copy one of the verified presets from `presets\settings-*.ini` to `runner\data\7952987A\settings.ini` (e.g. `presets\settings-4k-quality-portwatch.ini` or `presets\settings-1440p-quality.ini`).
+4. Double-click **`launch.exe`** to play. *(When upgrading a portable install, overwrite `launch.exe` and `runner\bin\` only — keep your `runner\cache\`, `runner\data\`, and `runner\options.ini` intact.)*
+
 ### Unattended CLI Install (Power Users)
 ```powershell
 # Probe hardware & recommended preset
-.\TEQUILA-Setup.exe --probe
+.\TEQUILA-v2.11.3-Setup.exe --probe
 
 # Install with zero-copy game link & 4K Quality PortWatch preset
-.\TEQUILA-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyTitle\game" --preset 4k-quality
+.\TEQUILA-v2.11.3-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyTitle\game" --preset 4k-quality
 ```
 
 ### Launcher Flags (`launch.exe`)
@@ -154,7 +162,7 @@ Copy-Item target\shader-replace\* ..\runner\bin\shader-replace\ -Recurse -Force
 rustc --edition 2024 -C opt-level=3 -C target-cpu=znver5 -C strip=symbols -D warnings launcher\main.rs -o ..\launch.exe
 rustc --edition 2024 -C opt-level=3 -C strip=symbols -D warnings installer\main.rs -o ..\TEQUILA-Setup.exe
 
-# 3. Package clean distributable ZIP (zero game files, saves, logs, or caches)
+# 3. Package standalone TEQUILA-<ver>-Setup.exe, portable ZIP, and SHA-256 checksums
 powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v2.11.3
 ```
 

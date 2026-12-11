@@ -14,9 +14,12 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString, c_void};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
@@ -60,6 +63,10 @@ const BS_GROUPBOX: u32 = 0x0000_0007;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_MULTILINE: u32 = 0x0004;
 const ES_READONLY: u32 = 0x0800;
+const SS_NOPREFIX: u32 = 0x0080;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const EMBEDDED_MAGIC: &[u8; 8] = b"TQLAPKG1";
+const EMBEDDED_FOOTER_LEN: u64 = 24;
 
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
@@ -571,6 +578,111 @@ fn resolve_source_file(source_root: &Path, rel: &str) -> Option<PathBuf> {
     None
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EmbeddedPayload {
+    offset: u64,
+    len: u64,
+}
+
+fn detect_embedded_payload() -> Option<EmbeddedPayload> {
+    let exe = env::current_exe().ok()?;
+    let mut f = File::open(&exe).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len < EMBEDDED_FOOTER_LEN + 4 {
+        return None;
+    }
+    f.seek(SeekFrom::End(-(EMBEDDED_FOOTER_LEN as i64))).ok()?;
+    let mut footer = [0u8; 24];
+    f.read_exact(&mut footer).ok()?;
+    if &footer[0..8] != EMBEDDED_MAGIC {
+        return None;
+    }
+    let offset = u64::from_le_bytes(footer[8..16].try_into().ok()?);
+    let len = u64::from_le_bytes(footer[16..24].try_into().ok()?);
+    if len < 22 || offset.checked_add(len)?.checked_add(EMBEDDED_FOOTER_LEN)? != file_len {
+        return None;
+    }
+    // Verify ZIP local-file-header magic ("PK\x03\x04") at payload offset.
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut sig = [0u8; 4];
+    f.read_exact(&mut sig).ok()?;
+    if &sig != b"PK\x03\x04" {
+        return None;
+    }
+    Some(EmbeddedPayload { offset, len })
+}
+
+struct TempStageGuard {
+    dir: PathBuf,
+}
+
+impl Drop for TempStageGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn extract_embedded_payload(payload: EmbeddedPayload) -> Result<(TempStageGuard, PathBuf), String> {
+    let exe = env::current_exe().map_err(|e| format!("Failed to locate installer executable: {e}"))?;
+    let temp_root = env::temp_dir().join(format!("tequila-setup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_root);
+    let stage_dir = temp_root.join("stage");
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("Failed to create temporary staging directory: {e}"))?;
+    let guard = TempStageGuard { dir: temp_root.clone() };
+
+    let zip_path = temp_root.join("payload.zip");
+    {
+        let mut src = File::open(&exe)
+            .map_err(|e| format!("Failed to open standalone installer for extraction: {e}"))?;
+        src.seek(SeekFrom::Start(payload.offset))
+            .map_err(|e| format!("Failed to seek to embedded payload: {e}"))?;
+        let mut dst = File::create(&zip_path)
+            .map_err(|e| format!("Failed to create temporary payload archive: {e}"))?;
+        let mut remaining = payload.len;
+        let mut buf = vec![0u8; 256 * 1024];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = src
+                .read(&mut buf[..to_read])
+                .map_err(|e| format!("Failed reading embedded payload: {e}"))?;
+            if n == 0 {
+                return Err("Unexpected EOF while reading embedded TEQUILA payload.".to_owned());
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| format!("Failed writing temporary payload archive: {e}"))?;
+            remaining -= n as u64;
+        }
+    }
+
+    // Use Windows built-in tar.exe (bsdtar, present on all Windows 10 1803+ / Windows 11) with CREATE_NO_WINDOW.
+    let tar_exe = env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("tar.exe"));
+
+    let status = Command::new(&tar_exe)
+        .arg("-xf")
+        .arg(&zip_path)
+        .arg("-C")
+        .arg(&stage_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to invoke built-in archive extractor ({}): {e}", tar_exe.display()))?;
+
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        return Err(format!(
+            "Failed to unpack bundled TEQUILA runtime (exit {:?}): {}",
+            status.status.code(),
+            stderr.trim()
+        ));
+    }
+
+    let _ = fs::remove_file(&zip_path);
+    Ok((guard, stage_dir))
+}
+
 fn find_source_root() -> PathBuf {
     let exe_dir = env::current_exe()
         .ok()
@@ -666,9 +778,40 @@ fn known_folder(csidl: i32) -> Option<PathBuf> {
 
 fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
     let mut log = Vec::new();
-    let src_launcher = cfg.source_root.join("launch.exe");
-    let src_bin = cfg.source_root.join("runner").join("bin");
+    let embedded = detect_embedded_payload();
+    let mut _temp_guard: Option<TempStageGuard> = None;
+
+    let effective_source = if let Some(payload) = embedded {
+        let mb = payload.len as f64 / (1024.0 * 1024.0);
+        if cfg.dry_run {
+            log.push(format!("Verified standalone bundled payload ({mb:.2} MB ZIP inside installer)"));
+            return Ok(format!(
+                "{}\r\nDry-run passed: target install folder = {}, preset = {}",
+                log.join("\r\n"),
+                cfg.install_dir.display(),
+                cfg.preset.label()
+            ));
+        }
+        let (guard, stage_dir) = extract_embedded_payload(payload)?;
+        log.push(format!("Unpacked standalone bundled payload ({mb:.2} MB)"));
+        _temp_guard = Some(guard);
+        stage_dir
+    } else {
+        cfg.source_root.clone()
+    };
+
+    let src_launcher = effective_source.join("launch.exe");
+    let src_bin = effective_source.join("runner").join("bin");
     if !src_bin.join("larp.exe").is_file() {
+        let path_str = effective_source.to_string_lossy().to_ascii_lowercase();
+        if path_str.contains("\\temp\\") && path_str.contains(".zip") {
+            return Err(
+                "You ran TEQUILA-Setup.exe directly from inside an unextracted ZIP archive.\n\n\
+                 Please download the standalone TEQUILA-Setup.exe installer from GitHub Releases, \
+                 or extract all files from the ZIP before running."
+                    .to_owned(),
+            );
+        }
         return Err(format!(
             "TEQUILA runtime payload not found beside installer.\nExpected: {}",
             src_bin.join("larp.exe").display()
@@ -697,21 +840,25 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
     copy_dir_recursive(&src_bin, &dst_bin, cfg.dry_run, &mut files_copied)?;
     log.push(format!("Installed runtime payload ({files_copied} files) -> {}", dst_bin.display()));
 
-    if let Some(build_txt) = resolve_source_file(&cfg.source_root, "runner\\BUILD.txt") {
+    if let Some(build_txt) = resolve_source_file(&effective_source, "runner\\BUILD.txt") {
         copy_file_safe(&build_txt, &dst_runner.join("BUILD.txt"), cfg.dry_run)?;
+    }
+    for doc in ["README.md", "CHANGELOG.md", "LICENSE"] {
+        if let Some(src_doc) = resolve_source_file(&effective_source, doc) {
+            copy_file_safe(&src_doc, &cfg.install_dir.join(doc), cfg.dry_run)?;
+        }
     }
 
     // Install options.ini, controls.ini, and bindings.ini if not already present (preserves user tweaks on upgrade).
     for name in ["options.ini", "controls.ini", "bindings.ini"] {
         let dst = dst_runner.join(name);
         if !dst.is_file() {
-            let src = cfg
-                .source_root
+            let src = effective_source
                 .join("runner")
                 .join(name)
                 .is_file()
-                .then(|| cfg.source_root.join("runner").join(name))
-                .or_else(|| resolve_preset_path(&cfg.source_root, name));
+                .then(|| effective_source.join("runner").join(name))
+                .or_else(|| resolve_preset_path(&effective_source, name));
             if let Some(src) = src {
                 copy_file_safe(&src, &dst, cfg.dry_run)?;
                 log.push(format!("Installed default {name}"));
@@ -723,7 +870,7 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
 
     // Apply graphics preset (backing up existing settings.ini if present).
     if let Some(preset_file) = cfg.preset.filename() {
-        if let Some(src_preset) = resolve_preset_path(&cfg.source_root, preset_file) {
+        if let Some(src_preset) = resolve_preset_path(&effective_source, preset_file) {
             let dst_settings = dst_data.join("settings.ini");
             if dst_settings.is_file() && !cfg.dry_run {
                 let backup = dst_data.join("settings.ini.bak");
@@ -951,55 +1098,60 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             unsafe {
                 make_child(
                     hwnd, hinst, "STATIC", "TEQUILA v2.11.3 — AMD Strix Halo Direct-UMA Runtime Setup",
-                    0, 0, 18, 14, 620, 26, 0, ui.font_title,
+                    SS_NOPREFIX, 0, 18, 14, 688, 28, 0, ui.font_title,
                 );
+                let subtitle = if detect_embedded_payload().is_some() {
+                    "Standalone self-contained installer • Preserves existing saves & warm shader cache • No game files included"
+                } else {
+                    "Zero-dependency installer • Preserves existing saves & warm shader cache • No game files included"
+                };
                 make_child(
                     hwnd, hinst, "STATIC",
-                    "Zero-dependency installer • Preserves existing saves & warm shader cache • No game files included",
-                    0, 0, 18, 42, 620, 18, 0, ui.font_regular,
+                    subtitle,
+                    SS_NOPREFIX, 0, 18, 44, 688, 20, 0, ui.font_regular,
                 );
 
                 // Hardware detection group
-                make_child(hwnd, hinst, "BUTTON", "Detected Hardware", BS_GROUPBOX, 0, 16, 68, 628, 72, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, 0, 0, 28, 88, 604, 18, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.uma_advice, 0, 0, 28, 108, 604, 26, 0, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "Detected Hardware", BS_GROUPBOX, 0, 16, 70, 692, 96, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 28, 92, 668, 34, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.uma_advice, SS_NOPREFIX, 0, 28, 126, 668, 34, 0, ui.font_regular);
 
                 // Install destination
-                make_child(hwnd, hinst, "STATIC", "Install Folder (where launch.exe & runner\\ will live):", 0, 0, 18, 152, 520, 18, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", "Install Folder (where launch.exe & runner\\ will live):", SS_NOPREFIX, 0, 18, 178, 688, 20, 0, ui.font_bold);
                 make_child(
                     hwnd, hinst, "EDIT", &default_install.to_string_lossy(),
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                    18, 173, 526, 24, ID_EDIT_INSTALL, ui.font_regular,
+                    18, 200, 588, 26, ID_EDIT_INSTALL, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Browse...",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    552, 172, 92, 26, ID_BTN_BROWSE_INSTALL, ui.font_regular,
+                    614, 199, 94, 28, ID_BTN_BROWSE_INSTALL, ui.font_regular,
                 );
 
                 // Game folder (optional zero-copy link)
                 make_child(
                     hwnd, hinst, "STATIC",
                     "Existing Game Folder (contains game_scarlett_master.exe — linked without copying):",
-                    0, 0, 18, 208, 620, 18, 0, ui.font_bold,
+                    SS_NOPREFIX, 0, 18, 238, 688, 20, 0, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "EDIT", &default_game,
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                    18, 229, 526, 24, ID_EDIT_GAME, ui.font_regular,
+                    18, 260, 588, 26, ID_EDIT_GAME, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Browse...",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    552, 228, 92, 26, ID_BTN_BROWSE_GAME, ui.font_regular,
+                    614, 259, 94, 28, ID_BTN_BROWSE_GAME, ui.font_regular,
                 );
 
                 // Preset selector
-                make_child(hwnd, hinst, "STATIC", "Graphics Preset (can be changed live in-game with F10):", 0, 0, 18, 264, 520, 18, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", "Graphics Preset (can be changed live in-game with F10):", SS_NOPREFIX, 0, 18, 298, 688, 20, 0, ui.font_bold);
                 let combo = make_child(
                     hwnd, hinst, "COMBOBOX", "",
                     WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
-                    18, 285, 626, 160, ID_COMBO_PRESET, ui.font_regular,
+                    18, 320, 690, 180, ID_COMBO_PRESET, ui.font_regular,
                 );
                 for preset in PresetId::ALL {
                     let w = to_wide(preset.label());
@@ -1011,35 +1163,43 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                 let chk_d = make_child(
                     hwnd, hinst, "BUTTON", "Create Desktop shortcut (TEQUILA)",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    18, 322, 280, 22, ID_CHK_DESKTOP, ui.font_regular,
+                    18, 358, 300, 24, ID_CHK_DESKTOP, ui.font_regular,
                 );
                 SendMessageW(chk_d, BM_SETCHECK, BST_CHECKED, 0);
 
                 let chk_s = make_child(
                     hwnd, hinst, "BUTTON", "Create Start Menu shortcut",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    316, 322, 280, 22, ID_CHK_STARTMENU, ui.font_regular,
+                    336, 358, 300, 24, ID_CHK_STARTMENU, ui.font_regular,
                 );
                 SendMessageW(chk_s, BM_SETCHECK, BST_CHECKED, 0);
 
                 // Status log box
+                let ready_msg = if let Some(p) = detect_embedded_payload() {
+                    format!(
+                        "Standalone installer ready ({:.1} MB runtime bundled).\r\nExisting runner\\data\\7952987A\\storage saves and runner\\cache\\ shader caches are always preserved.",
+                        p.len as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    "Ready to install TEQUILA.\r\nExisting runner\\data\\7952987A\\storage saves and runner\\cache\\ shader caches are always preserved.".to_owned()
+                };
                 make_child(
                     hwnd, hinst, "EDIT",
-                    "Ready to install TEQUILA.\r\nExisting runner\\data\\7952987A\\storage saves and runner\\cache\\ shader caches are always preserved.",
+                    &ready_msg,
                     WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE,
-                    18, 354, 626, 114, ID_EDIT_LOG, ui.font_regular,
+                    18, 392, 690, 120, ID_EDIT_LOG, ui.font_regular,
                 );
 
                 // Buttons
                 make_child(
                     hwnd, hinst, "BUTTON", "Install TEQUILA",
                     WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
-                    410, 480, 130, 32, ID_BTN_INSTALL, ui.font_bold,
+                    470, 524, 134, 34, ID_BTN_INSTALL, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Close",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    552, 480, 92, 32, ID_BTN_CLOSE, ui.font_regular,
+                    614, 524, 94, 34, ID_BTN_CLOSE, ui.font_regular,
                 );
             }
             0
@@ -1081,7 +1241,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
                     let btn = unsafe { GetDlgItem(hwnd, ID_BTN_INSTALL) };
                     unsafe { EnableWindow(btn, 0); }
-                    set_control_text(hwnd, ID_EDIT_LOG, "Installing TEQUILA runtime and presets...");
+                    set_control_text(hwnd, ID_EDIT_LOG, "Extracting and installing TEQUILA runtime and presets...");
+                    unsafe { UpdateWindow(hwnd); }
 
                     let cfg = InstallConfig {
                         source_root: ui.source_root.clone(),
@@ -1159,8 +1320,8 @@ fn run_gui(hw: HardwareInfo, source_root: PathBuf) -> i32 {
         };
         RegisterClassExW(&wc);
 
-        let win_w = 676;
-        let win_h = 564;
+        let win_w = 740;
+        let win_h = 610;
         let sx = GetSystemMetrics(0);
         let sy = GetSystemMetrics(1);
         let x = ((sx - win_w) / 2).max(40);
