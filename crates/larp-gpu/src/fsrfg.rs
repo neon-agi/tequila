@@ -200,8 +200,11 @@ const _: () = {
 };
 
 /// Whether FSR 3.1+ frame generation runs its prepare + interpolation dispatches
-/// on the D3D12 async compute queue (`LARP_FSR_FG_ASYNC`, on by default when not
-/// using AMD's replacement swap chain proxy).
+/// on the D3D12 async compute queue (`LARP_FSR_FG_ASYNC`, opt-in default `false`:
+/// on Strix Halo's 99%-occupied 40-CU UMA GPU, running FG synchronously in FIFO
+/// order on `queues::GRAPHICS` yields 23.5 ms median / 24.5 ms p95 pacing with
+/// 0 dropped/late frames, whereas async-compute completion waits shift `Generated(0)`
+/// behind Frame N+1's graphics submissions).
 pub(crate) fn async_compute_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let enabled = *ON.get_or_init(|| {
@@ -212,7 +215,7 @@ pub(crate) fn async_compute_enabled() -> bool {
                 "1" | "true" | "on" | "yes" => Some(true),
                 _ => None,
             })
-            .unwrap_or(true)
+            .unwrap_or(false)
     });
     enabled && !proxy()
 }
@@ -288,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn default_non_proxy_flags_enable_async_workload_support() {
+    fn default_non_proxy_flags_keep_synchronous_fifo_pacing_unless_opted_in() {
         let f = flags(true, false, true, DXGI_FORMAT(28));
         if async_compute_enabled() {
             assert_ne!(f & ASYNC_WORKLOAD_SUPPORT, 0);
