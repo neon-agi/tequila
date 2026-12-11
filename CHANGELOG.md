@@ -1,7 +1,49 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+TEQUILA (**AMD Strix Halo & RDNA 3.5 Direct-UMA Runtime**) release history, built on top of `iceboerg00/larp-amd` (`amd-4.6.1`) and `larpcity/larp` (`amd-v1.3.1`).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [v2.10.1 — TEQUILA] – 2026-12-11
+
+### Added
+- **TEQUILA Brand & Native Installer (`TEQUILA-Setup.exe`):**
+  - Zero-dependency native Windows x64 GUI wizard (`installer/main.rs`) with live DXGI GPU / `L1`/`L0` VRAM / Strix Halo UMA detection, automatic preset recommendation (`4K Quality PortWatch`, `1440p Quality`, `1440p Performance`, `1080p Balanced`, or `Keep Existing`), zero-copy game-folder linking (`runner\game_dir.txt`), upgrade-safe save/cache preservation (`settings.ini.bak` backup), native COM `IShellLinkW` Desktop & Start Menu shortcuts, and unattended CLI mode (`--probe`, `--install-dir`, `--game-dir`, `--preset`).
+  - Clean release ZIP packager (`tools/package-release.ps1`) with automated safety guards ensuring zero game files, saves, logs, or local caches enter distributable archives.
+  - User-facing **TEQUILA** branding across F9 performance overlay (`TEQUILA v2.10.1`), F10 settings menu (`TEQUILA Settings`), window caption, CLI metadata, and native launcher (`launch.exe` with `runner\game_dir.txt` + `TEQUILA_GAME_DIR` lookup).
+- **GPU-Completion Present Pacing (`LARP_OPT_PACE_PRESENT=1` in `host.rs` & `perf_flags.rs`):** After submitting 100% of Frame `N`'s scene command lists and back-buffer copy (`Host::execute_own`), waits on `LINE_LANDED` for Frame `N-1`'s present flight (`older_flown`) to land before calling `swap_chain.Present` — cutting `3k–5.5k` median jitter `-51%` (`4.79 -> 2.34 ms`) and tightening p99 `-6` to `-9 ms` across driving buckets with zero GPU starvation.
+
+### Fixed
+- **Blocking `FLIP` Even-Pacing (`frame.rs`):** Extended `even_pacing` (enabled by default with `LARP_OPT_PACE_PRESENT`, per-event-kind `LAST_BEGIN` anchors) to pace GTA VI's blocking pre-Present `FLIP` wait (`kind == 2`) in addition to `ORIGIN`.
+
+## [v2.10.0] – 2026-12-11
+
+### Added
+- **Persistent Multi-District Warm PSO Retention (`created.rs`):** Raised `DRAWN_CAP` `6,000 -> 12,000` (`LARP_DRAWN_CAP`) and `DRAWN_AGE` `10 -> 128` sessions (`LARP_DRAWN_AGE`), keeping visited city districts' graphics PSOs warm across sessions (`-78%` dense-city CPU `preparing`, `-49 ms` p99 @ `10k+` draws).
+- **Two Every-Frame 4K RDNA 3.5 SM 6.6 HLSL Overrides (`keep-translation-views`, `refused = 0`):**
+  - `fd46520032208bed.compute.hlsl` (`[WaveSize(64)]`): hoists redundant `TextureLoad`s, 72 vignette corner-matrix ops, and `raw_exp.Load` out of the `64x` (`8x8`) inner loop into scalar SGPRs.
+  - `7c649c422f6208e4.pixel.hlsl` (`KILL_ENABLE = 0`): drops `t253` root SRV (`1 -> 0`), scalarizes 243 uniform values via `WaveReadLaneFirst`, cuts heap handles (`32 -> 27`) and raw buffer loads (`88 -> 78`).
+
+## [v2.9.0 – v2.9.1] – 2026-12-11
+
+### Added & Fixed
+- **RT Dynamic-BLAS Fast-Build & Barrier Coalescing (`LARP_OPT_RT_FAST_DYNAMIC_BLAS=1` in `rt.rs`):** Upgrades dynamic non-compacted BLASes to `PREFER_FAST_BUILD` and coalesces pre-TLAS/transition barriers (`0.58–1.05 ms` RT builds).
+- **RDNA 3.5 RB+ Zero-Alpha Skip on `456f02b52910aabc` & Wave32 Restore on `34fb51b8a0312e82`:** Switched `456f02b5` early-outs from `discard;` (`KILL_ENABLE = 1`, `+0.35 ms`) to `return float4(0,0,0,0);` (`KILL_ENABLE = 0` + RB+ zero-alpha hardware skip) and restored native Wave32 occupancy on `34fb51b8`. Achieved `28.16 fps` avg (`30.3–32.2 fps` peak) native 4K Quality and `7.55 GB` settled process RAM.
+
+## [v2.5.0 – v2.8.0] – 2026-12-11
+
+### Added
+- **Whole-Game Post-Dominator Entry Hoist + Wave-Uniform Loop-Preheader LICM (`opt.rs`):** Eliminated speculative load/handle overhoisting behind early-out branches across all 19,068 shaders while vectorizing loop-preheader loads (`dwordx4`).
+- **Graphics Submission Coalescing (`LARP_OPT_COALESCE_PARTS=1`):** Merged consecutive already-met cut submission parts and skipped redundant single-queue write-mark splits (`no wait put on the queue` `-38%` to `-68%`).
+- **Upstream `larpcity` `amd-v1.3.1` + `main` Shader & GPU Port:** Dynamic meshlet culling (`SetMeshOutputCounts` + `if (out_v == 0) return;`), 2-bit `t252` shift packing, AMD user-SGPR root signatures, 65 upgraded RT shaders (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` + `float16_t` + `Load4`), whole-VRAM streamed geometry on `>= 14 GiB` `L1`, and `LARP_OPT_TWIN_SKIP_UNASKED=1`.
+
+## [v2.0.0 – v2.4.2] – 2026-12-10 to 2026-12-11
+
+### Added
+- **Direct Strix Halo UMA Memory Architecture:** Lock-free parallel `GPU_UPLOAD` fed graphics heap, `CUSTOM WRITE_BACK L0` + `WriteWatch` + Zen 5 AVX-512 diff-copy for `bufobj` & `taken` rings (`0.0` copy-queue transfers, `-92%` copy-queue GPU stall), `Kind::CardTiles` (`8 MiB`) segregation, `256 KiB` `copyheaps` packing across both 8 GB and 16 GB BIOS UMA carveouts, early `wcheap` decommit (`274 MB`), and whole-game `LARP_AMD_FAST_LOWER=1` RDNA fast shader lowering.
+
+---
+
+## Upstream `iceboerg00/larp-amd` History
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 

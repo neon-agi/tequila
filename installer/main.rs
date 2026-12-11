@@ -1,0 +1,1308 @@
+#![windows_subsystem = "windows"]
+
+//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA
+//! (AMD Strix Halo & RDNA 3.5 Direct-UMA Runtime).
+//!
+//! Features:
+//! - Live DXGI hardware & UMA memory detection (Radeon 8060S / Strix Halo, L1/L0 VRAM, RAM).
+//! - Native Win32 GUI wizard (double-click) AND unattended CLI mode (`--install-dir`,
+//!   `--game-dir`, `--preset`, `--no-desktop-shortcut`, `--no-start-menu`, `--probe`).
+//! - Zero-copy external game-folder linking via `runner\game_dir.txt` (never copies 100+ GB).
+//! - Upgrade-safe: preserves existing `runner\data\7952987A\storage` saves and warm `runner\cache\`,
+//!   backing up `settings.ini` to `settings.ini.bak` when switching presets.
+//! - Native COM `IShellLinkW` Desktop & Start Menu `.lnk` shortcut creation (zero external tools).
+
+use std::env;
+use std::ffi::{OsStr, OsString, c_void};
+use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+
+// ============================================================================
+// Win32 FFI Declarations (Zero external crate dependencies)
+// ============================================================================
+
+type Hwnd = *mut c_void;
+type Hinstance = *mut c_void;
+type Hmenu = *mut c_void;
+type Hicon = *mut c_void;
+type Hcursor = *mut c_void;
+type Hbrush = *mut c_void;
+type Hfont = *mut c_void;
+type Hmodule = *mut c_void;
+type Hresult = i32;
+type Lresult = isize;
+type Wparam = usize;
+type Lparam = isize;
+
+const S_OK: Hresult = 0;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+const WS_OVERLAPPED: u32 = 0x0000_0000;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const WS_VSCROLL: u32 = 0x0020_0000;
+
+const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+
+const BS_PUSHBUTTON: u32 = 0x0000_0000;
+const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
+const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BS_GROUPBOX: u32 = 0x0000_0007;
+
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const ES_MULTILINE: u32 = 0x0004;
+const ES_READONLY: u32 = 0x0800;
+
+const CBS_DROPDOWNLIST: u32 = 0x0003;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_GETCURSEL: u32 = 0x0147;
+
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
+
+const WM_CREATE: u32 = 0x0001;
+const WM_DESTROY: u32 = 0x0002;
+const WM_SETFONT: u32 = 0x0030;
+const WM_COMMAND: u32 = 0x0111;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+
+const SW_SHOW: i32 = 5;
+const IDC_ARROW: *const u16 = 32512 as *const u16;
+const COLOR_BTNFACE: isize = 15;
+const TRANSPARENT: i32 = 1;
+
+const MB_OK: u32 = 0x0000_0000;
+const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONINFORMATION: u32 = 0x0000_0040;
+
+const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010;
+const CSIDL_PROGRAMS: i32 = 0x0002;
+const MAX_PATH: usize = 260;
+
+const CLSCTX_INPROC_SERVER: u32 = 1;
+const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const IID_IDXGI_FACTORY1: Guid = Guid {
+    data1: 0x770a_ae78,
+    data2: 0xf26f,
+    data3: 0x4dba,
+    data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+};
+
+const CLSID_SHELL_LINK: Guid = Guid {
+    data1: 0x0002_1401,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_ISHELL_LINK_W: Guid = Guid {
+    data1: 0x0002_14F9,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_IPERSIST_FILE: Guid = Guid {
+    data1: 0x0000_010B,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[repr(C)]
+struct DxgiAdapterDesc1 {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    adapter_luid: [u32; 2],
+    flags: u32,
+}
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: Option<unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: Hinstance,
+    h_icon: Hicon,
+    h_cursor: Hcursor,
+    hbr_background: Hbrush,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: Hicon,
+}
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    w_param: Wparam,
+    l_param: Lparam,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct BrowseInfoW {
+    hwnd_owner: Hwnd,
+    pidl_root: *const c_void,
+    psz_display_name: *mut u16,
+    lpsz_title: *const u16,
+    ul_flags: u32,
+    lpfn: *const c_void,
+    l_param: Lparam,
+    i_image: i32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
+    fn FreeLibrary(h_lib_module: Hmodule) -> i32;
+    fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const u8) -> *const c_void;
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn AttachConsole(dw_process_id: u32) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: Hwnd,
+        h_menu: Hmenu,
+        h_instance: Hinstance,
+        lp_param: *mut c_void,
+    ) -> Hwnd;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult;
+    fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+    fn UpdateWindow(hwnd: Hwnd) -> i32;
+    fn GetMessageW(lp_msg: *mut Msg, hwnd: Hwnd, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+    fn TranslateMessage(lp_msg: *const Msg) -> i32;
+    fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
+    fn PostQuitMessage(n_exit_code: i32);
+    fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult;
+    fn GetDlgItem(h_dlg: Hwnd, n_id_dlg_item: i32) -> Hwnd;
+    fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+    fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn SetWindowTextW(hwnd: Hwnd, lp_string: *const u16) -> i32;
+    fn EnableWindow(hwnd: Hwnd, b_enable: i32) -> i32;
+    fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> Hcursor;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn MessageBoxW(hwnd: Hwnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateFontW(
+        c_height: i32,
+        c_width: i32,
+        c_escapement: i32,
+        c_orientation: i32,
+        c_weight: i32,
+        b_italic: u32,
+        b_underline: u32,
+        b_strike_out: u32,
+        i_char_set: u32,
+        i_out_precision: u32,
+        i_clip_precision: u32,
+        i_quality: u32,
+        i_pitch_and_family: u32,
+        psz_face_name: *const u16,
+    ) -> Hfont;
+    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn GetSysColorBrush(n_index: i32) -> Hbrush;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> Hresult;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const Guid,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: u32,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> Hresult;
+    fn CoTaskMemFree(pv: *mut c_void);
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHBrowseForFolderW(lpbi: *mut BrowseInfoW) -> *mut c_void;
+    fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    fn SHGetFolderPathW(
+        hwnd: Hwnd,
+        csidl: i32,
+        h_token: *mut c_void,
+        dw_flags: u32,
+        psz_path: *mut u16,
+    ) -> Hresult;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn from_wide_nul(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    OsString::from_wide(&buf[..end]).to_string_lossy().into_owned()
+}
+
+// ============================================================================
+// Hardware & Strix Halo UMA Detection (DXGI + GlobalMemoryStatusEx)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct HardwareInfo {
+    is_amd: bool,
+    is_strix_halo: bool,
+    recommended_preset: PresetId,
+    summary_line: String,
+    uma_advice: String,
+}
+
+fn detect_hardware() -> HardwareInfo {
+    let mut mem = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let total_ram_mb = unsafe {
+        if GlobalMemoryStatusEx(&mut mem) != 0 {
+            mem.ull_total_phys / (1024 * 1024)
+        } else {
+            0
+        }
+    };
+
+    let mut best: Option<(String, u32, u32, u64, u64)> = None;
+    unsafe {
+        let dll_name = to_wide("dxgi.dll");
+        let dxgi = LoadLibraryW(dll_name.as_ptr());
+        if !dxgi.is_null() {
+            let sym = GetProcAddress(dxgi, b"CreateDXGIFactory1\0".as_ptr());
+            if !sym.is_null() {
+                type CreateFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> Hresult;
+                let create_factory: CreateFactory1Fn = std::mem::transmute(sym);
+                let mut factory: *mut c_void = null_mut();
+                if create_factory(&IID_IDXGI_FACTORY1, &mut factory) == S_OK && !factory.is_null() {
+                    let factory_vtbl = *(factory as *const *const usize);
+                    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+                    type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult;
+                    let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*factory_vtbl.add(12));
+                    let factory_release: ReleaseFn = std::mem::transmute(*factory_vtbl.add(2));
+
+                    let mut idx = 0u32;
+                    loop {
+                        let mut adapter: *mut c_void = null_mut();
+                        if enum_adapters1(factory, idx, &mut adapter) != S_OK || adapter.is_null() {
+                            break;
+                        }
+                        idx += 1;
+                        let adapter_vtbl = *(adapter as *const *const usize);
+                        type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> Hresult;
+                        let get_desc1: GetDesc1Fn = std::mem::transmute(*adapter_vtbl.add(10));
+                        let adapter_release: ReleaseFn = std::mem::transmute(*adapter_vtbl.add(2));
+
+                        let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+                        if get_desc1(adapter, &mut desc) == S_OK {
+                            let is_software = (desc.flags & 2) != 0;
+                            if !is_software {
+                                let name = from_wide_nul(&desc.description);
+                                let l1 = (desc.dedicated_video_memory as u64) / (1024 * 1024);
+                                let l0 = (desc.shared_system_memory as u64) / (1024 * 1024);
+                                let take = match &best {
+                                    None => true,
+                                    Some((_, bv, _, bl1, _)) => {
+                                        (desc.vendor_id == 0x1002 && *bv != 0x1002) || l1 > *bl1
+                                    }
+                                };
+                                if take {
+                                    best = Some((name, desc.vendor_id, desc.device_id, l1, l0));
+                                }
+                            }
+                        }
+                        adapter_release(adapter);
+                    }
+                    factory_release(factory);
+                }
+            }
+            FreeLibrary(dxgi);
+        }
+    }
+
+    let (gpu_name, vendor_id, device_id, dedicated_vram_mb, shared_mem_mb) =
+        best.unwrap_or_else(|| ("Unknown DirectX 12 GPU".to_owned(), 0, 0, 0, 0));
+    let is_amd = vendor_id == 0x1002;
+    let is_strix_halo = is_amd && (device_id == 0x1586 || gpu_name.contains("8060S") || gpu_name.contains("8050S"));
+
+    let recommended_preset = if is_strix_halo && dedicated_vram_mb >= 14_000 {
+        PresetId::Quality4K
+    } else if is_strix_halo || dedicated_vram_mb >= 7_500 {
+        PresetId::Quality1440p
+    } else {
+        PresetId::Balanced1080p
+    };
+
+    let summary_line = format!(
+        "GPU: {} ({:04X}:{:04X}) | Dedicated L1: {} MB | Shared L0: {} MB | OS RAM: {:.1} GB",
+        gpu_name,
+        vendor_id,
+        device_id,
+        dedicated_vram_mb,
+        shared_mem_mb,
+        total_ram_mb as f64 / 1024.0
+    );
+
+    let uma_advice = if is_strix_halo && dedicated_vram_mb >= 14_000 {
+        "Strix Halo RDNA 3.5 with 16 GB BIOS UMA carveout detected — Direct UMA + Whole-VRAM Geometry + 4K Quality (PortWatch Lab) ready!".to_owned()
+    } else if is_strix_halo {
+        "Strix Halo RDNA 3.5 detected (8 GB UMA carveout) — 1440p Quality/Performance optimal; raise BIOS UMA to 16 GB if targeting 4K Quality.".to_owned()
+    } else if is_amd {
+        "AMD Radeon GPU detected — RDNA fast lowering, FSR 3.1.6, and TEQUILA direct-memory optimizations enabled.".to_owned()
+    } else {
+        "Non-AMD GPU detected — TEQUILA works on D3D12 GPUs, though presets are tuned for AMD RDNA 3.5 / Strix Halo.".to_owned()
+    };
+
+    HardwareInfo {
+        is_amd,
+        is_strix_halo,
+        recommended_preset,
+        summary_line,
+        uma_advice,
+    }
+}
+
+// ============================================================================
+// Presets & Installation Engine
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresetId {
+    Quality4K,
+    Quality1440p,
+    Performance1440p,
+    Balanced1080p,
+    KeepExisting,
+}
+
+impl PresetId {
+    const ALL: [PresetId; 5] = [
+        PresetId::Quality4K,
+        PresetId::Quality1440p,
+        PresetId::Performance1440p,
+        PresetId::Balanced1080p,
+        PresetId::KeepExisting,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            PresetId::Quality4K => "4K Quality (PortWatch Lab: 2560x1440 -> 3840x2160, FG Off)",
+            PresetId::Quality1440p => "1440p Quality (1712x960 -> 2560x1440, FG Off — 28-38 fps)",
+            PresetId::Performance1440p => "1440p Performance (1280x720 -> 2560x1440, FG Off — 36-42 fps)",
+            PresetId::Balanced1080p => "1080p Balanced (1120x624 -> 1920x1080, FG Off — 33-44 fps)",
+            PresetId::KeepExisting => "Keep Existing settings.ini (Runtime Upgrade Only)",
+        }
+    }
+
+    fn filename(self) -> Option<&'static str> {
+        match self {
+            PresetId::Quality4K => Some("settings-4k-quality-portwatch.ini"),
+            PresetId::Quality1440p => Some("settings-1440p-quality.ini"),
+            PresetId::Performance1440p => Some("settings-1440p-performance.ini"),
+            PresetId::Balanced1080p => Some("settings-1080p-balanced.ini"),
+            PresetId::KeepExisting => None,
+        }
+    }
+
+    fn parse_cli(s: &str) -> Option<PresetId> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "4k" | "4k-quality" | "portwatch" => Some(PresetId::Quality4K),
+            "1440p" | "1440p-quality" => Some(PresetId::Quality1440p),
+            "1440p-perf" | "1440p-performance" => Some(PresetId::Performance1440p),
+            "1080p" | "1080p-balanced" => Some(PresetId::Balanced1080p),
+            "keep" | "upgrade" | "none" => Some(PresetId::KeepExisting),
+            _ => None,
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
+    }
+}
+
+struct InstallConfig {
+    source_root: PathBuf,
+    install_dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    preset: PresetId,
+    desktop_shortcut: bool,
+    start_menu_shortcut: bool,
+    dry_run: bool,
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
+fn copy_file_safe(src: &Path, dst: &Path, dry_run: bool) -> Result<(), String> {
+    if same_path(src, dst) {
+        return Ok(());
+    }
+    if dry_run {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    }
+    fs::copy(src, dst)
+        .map_err(|e| format!("Failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, dry_run: bool, files_copied: &mut usize) -> Result<(), String> {
+    if !src.is_dir() {
+        return Err(format!("Missing source folder: {}", src.display()));
+    }
+    if !dry_run {
+        fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
+    }
+    let entries = fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Directory entry error in {}: {e}", src.display()))?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copy_dir_recursive(&sp, &dp, dry_run, files_copied)?;
+        } else {
+            copy_file_safe(&sp, &dp, dry_run)?;
+            *files_copied += 1;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_preset_path(source_root: &Path, filename: &str) -> Option<PathBuf> {
+    let candidates = [
+        source_root.join("presets").join(filename),
+        source_root.join("larp-strixhalo").join("presets").join(filename),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_source_file(source_root: &Path, rel: &str) -> Option<PathBuf> {
+    let direct = source_root.join(rel);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+fn find_source_root() -> PathBuf {
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if exe_dir.join("runner").join("bin").join("larp.exe").is_file() {
+        return exe_dir;
+    }
+    if let Some(parent) = exe_dir.parent() {
+        if parent.join("runner").join("bin").join("larp.exe").is_file() {
+            return parent.to_path_buf();
+        }
+    }
+    exe_dir
+}
+
+fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path, desc: &str) -> Result<(), String> {
+    if let Some(parent) = lnk_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create shortcut dir {}: {e}", parent.display()))?;
+    }
+    unsafe {
+        let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+        let mut link_ptr: *mut c_void = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut link_ptr,
+        );
+        if hr != S_OK || link_ptr.is_null() {
+            return Err(format!("CoCreateInstance(ShellLink) failed: 0x{:08X}", hr as u32));
+        }
+
+        let link_vtbl = *(link_ptr as *const *const usize);
+        type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
+        type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        type SetStrFn = unsafe extern "system" fn(*mut c_void, *const u16) -> Hresult;
+        type SetIconFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> Hresult;
+
+        let qi: QueryInterfaceFn = std::mem::transmute(*link_vtbl.add(0));
+        let release: ReleaseFn = std::mem::transmute(*link_vtbl.add(2));
+        let set_desc: SetStrFn = std::mem::transmute(*link_vtbl.add(7));
+        let set_workdir: SetStrFn = std::mem::transmute(*link_vtbl.add(9));
+        let set_icon: SetIconFn = std::mem::transmute(*link_vtbl.add(17));
+        let set_path: SetStrFn = std::mem::transmute(*link_vtbl.add(20));
+
+        let w_target = to_wide(&target_exe.to_string_lossy());
+        let w_work = to_wide(&work_dir.to_string_lossy());
+        let w_desc = to_wide(desc);
+        let _ = set_path(link_ptr, w_target.as_ptr());
+        let _ = set_workdir(link_ptr, w_work.as_ptr());
+        let _ = set_desc(link_ptr, w_desc.as_ptr());
+        let _ = set_icon(link_ptr, w_target.as_ptr(), 0);
+
+        let mut pf_ptr: *mut c_void = null_mut();
+        let hr_qi = qi(link_ptr, &IID_IPERSIST_FILE, &mut pf_ptr);
+        if hr_qi != S_OK || pf_ptr.is_null() {
+            release(link_ptr);
+            return Err(format!("QueryInterface(IPersistFile) failed: 0x{:08X}", hr_qi as u32));
+        }
+
+        let pf_vtbl = *(pf_ptr as *const *const usize);
+        type SaveFn = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> Hresult;
+        let pf_release: ReleaseFn = std::mem::transmute(*pf_vtbl.add(2));
+        let pf_save: SaveFn = std::mem::transmute(*pf_vtbl.add(6));
+
+        let w_lnk = to_wide(&lnk_path.to_string_lossy());
+        let hr_save = pf_save(pf_ptr, w_lnk.as_ptr(), 1);
+        pf_release(pf_ptr);
+        release(link_ptr);
+
+        if hr_save != S_OK {
+            return Err(format!("IPersistFile::Save failed: 0x{:08X}", hr_save as u32));
+        }
+    }
+    Ok(())
+}
+
+fn known_folder(csidl: i32) -> Option<PathBuf> {
+    let mut buf = [0u16; MAX_PATH];
+    unsafe {
+        if SHGetFolderPathW(null_mut(), csidl, null_mut(), 0, buf.as_mut_ptr()) == S_OK {
+            let s = from_wide_nul(&buf);
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
+    let mut log = Vec::new();
+    let src_launcher = cfg.source_root.join("launch.exe");
+    let src_bin = cfg.source_root.join("runner").join("bin");
+    if !src_bin.join("larp.exe").is_file() {
+        return Err(format!(
+            "TEQUILA runtime payload not found beside installer.\nExpected: {}",
+            src_bin.join("larp.exe").display()
+        ));
+    }
+
+    let dst_runner = cfg.install_dir.join("runner");
+    let dst_bin = dst_runner.join("bin");
+    let dst_data = dst_runner.join("data").join("7952987A");
+    let dst_cache = dst_runner.join("cache");
+    let dst_logs = dst_runner.join("logs");
+
+    if !cfg.dry_run {
+        fs::create_dir_all(&dst_bin).map_err(|e| format!("Failed to create runner\\bin: {e}"))?;
+        fs::create_dir_all(&dst_data).map_err(|e| format!("Failed to create runner\\data: {e}"))?;
+        fs::create_dir_all(&dst_cache).map_err(|e| format!("Failed to create runner\\cache: {e}"))?;
+        fs::create_dir_all(&dst_logs).map_err(|e| format!("Failed to create runner\\logs: {e}"))?;
+    }
+
+    if src_launcher.is_file() {
+        copy_file_safe(&src_launcher, &cfg.install_dir.join("launch.exe"), cfg.dry_run)?;
+        log.push(format!("Installed launch.exe -> {}", cfg.install_dir.join("launch.exe").display()));
+    }
+
+    let mut files_copied = 0usize;
+    copy_dir_recursive(&src_bin, &dst_bin, cfg.dry_run, &mut files_copied)?;
+    log.push(format!("Installed runtime payload ({files_copied} files) -> {}", dst_bin.display()));
+
+    if let Some(build_txt) = resolve_source_file(&cfg.source_root, "runner\\BUILD.txt") {
+        copy_file_safe(&build_txt, &dst_runner.join("BUILD.txt"), cfg.dry_run)?;
+    }
+
+    // Install options.ini and bindings.ini if not already present (preserves user tweaks on upgrade).
+    for name in ["options.ini", "bindings.ini"] {
+        let dst = dst_runner.join(name);
+        if !dst.is_file() {
+            let src = cfg
+                .source_root
+                .join("runner")
+                .join(name)
+                .is_file()
+                .then(|| cfg.source_root.join("runner").join(name))
+                .or_else(|| resolve_preset_path(&cfg.source_root, name));
+            if let Some(src) = src {
+                copy_file_safe(&src, &dst, cfg.dry_run)?;
+                log.push(format!("Installed default {name}"));
+            }
+        } else {
+            log.push(format!("Preserved existing runner\\{name}"));
+        }
+    }
+
+    // Apply graphics preset (backing up existing settings.ini if present).
+    if let Some(preset_file) = cfg.preset.filename() {
+        if let Some(src_preset) = resolve_preset_path(&cfg.source_root, preset_file) {
+            let dst_settings = dst_data.join("settings.ini");
+            if dst_settings.is_file() && !cfg.dry_run {
+                let backup = dst_data.join("settings.ini.bak");
+                let _ = fs::copy(&dst_settings, &backup);
+                log.push("Backed up previous settings.ini -> settings.ini.bak".to_owned());
+            }
+            copy_file_safe(&src_preset, &dst_settings, cfg.dry_run)?;
+            log.push(format!("Applied preset: {}", cfg.preset.label()));
+        } else {
+            log.push(format!("Warning: preset file {preset_file} not found in package; skipped."));
+        }
+    } else {
+        log.push("Kept existing settings.ini (upgrade mode)".to_owned());
+    }
+
+    // Link external game folder via runner\game_dir.txt (never copies 100+ GB!).
+    let local_game = cfg.install_dir.join("game").join("game_scarlett_master.exe");
+    if let Some(gdir) = &cfg.game_dir {
+        let cleaned = gdir.to_string_lossy().trim().to_owned();
+        if !cleaned.is_empty() {
+            let gpath = PathBuf::from(&cleaned);
+            let resolved = if gpath.is_file() {
+                gpath.parent().unwrap_or(&gpath).to_path_buf()
+            } else {
+                gpath
+            };
+            let exe_check = resolved.join("game_scarlett_master.exe");
+            if same_path(&resolved, &cfg.install_dir.join("game")) {
+                log.push(format!("Using local game folder: {}", resolved.display()));
+            } else {
+                if !cfg.dry_run {
+                    fs::write(dst_runner.join("game_dir.txt"), format!("{}\r\n", resolved.display()))
+                        .map_err(|e| format!("Failed to write runner\\game_dir.txt: {e}"))?;
+                }
+                if exe_check.is_file() {
+                    log.push(format!("Linked game folder (zero-copy) -> {}", resolved.display()));
+                } else {
+                    log.push(format!(
+                        "Saved game folder path ({}) — place game_scarlett_master.exe there before launching.",
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+    } else if local_game.is_file() {
+        log.push(format!("Detected existing game executable at {}", local_game.display()));
+    } else if let Ok(existing) = fs::read_to_string(dst_runner.join("game_dir.txt"))
+        && !existing.trim().is_empty()
+    {
+        log.push(format!("Preserved existing linked game folder -> {}", existing.trim()));
+    } else {
+        log.push("Note: No game folder set yet — place files in game\\ or run TEQUILA-Setup.exe again.".to_owned());
+    }
+
+    // Confirm warm cache & saves preservation.
+    if dst_cache.join("pipelines").is_dir() {
+        log.push("Preserved existing warm shader & pipeline cache (zero rebuild).".to_owned());
+    }
+    if dst_data.join("storage").is_dir() {
+        log.push("Preserved existing game saves in runner\\data\\7952987A\\storage.".to_owned());
+    }
+
+    // Create Windows shortcuts via native COM IShellLinkW.
+    let target_exe = cfg.install_dir.join("launch.exe");
+    if cfg.desktop_shortcut && !cfg.dry_run {
+        if let Some(desktop) = known_folder(CSIDL_DESKTOPDIRECTORY) {
+            let lnk = desktop.join("TEQUILA.lnk");
+            create_shortcut(&lnk, &target_exe, &cfg.install_dir, "TEQUILA — Strix Halo Direct-UMA Launcher")?;
+            log.push(format!("Created Desktop shortcut -> {}", lnk.display()));
+        }
+    }
+    if cfg.start_menu_shortcut && !cfg.dry_run {
+        if let Some(programs) = known_folder(CSIDL_PROGRAMS) {
+            let lnk = programs.join("TEQUILA").join("TEQUILA.lnk");
+            create_shortcut(&lnk, &target_exe, &cfg.install_dir, "TEQUILA — Strix Halo Direct-UMA Launcher")?;
+            log.push(format!("Created Start Menu shortcut -> {}", lnk.display()));
+        }
+    }
+
+    Ok(log.join("\r\n"))
+}
+
+// ============================================================================
+// Native Win32 GUI Wizard
+// ============================================================================
+
+const ID_EDIT_INSTALL: i32 = 101;
+const ID_BTN_BROWSE_INSTALL: i32 = 102;
+const ID_EDIT_GAME: i32 = 103;
+const ID_BTN_BROWSE_GAME: i32 = 104;
+const ID_COMBO_PRESET: i32 = 105;
+const ID_CHK_DESKTOP: i32 = 106;
+const ID_CHK_STARTMENU: i32 = 107;
+const ID_BTN_INSTALL: i32 = 108;
+const ID_BTN_CLOSE: i32 = 109;
+const ID_EDIT_LOG: i32 = 110;
+
+struct UiState {
+    hw: HardwareInfo,
+    source_root: PathBuf,
+    font_regular: Hfont,
+    font_bold: Hfont,
+    font_title: Hfont,
+}
+
+static UI: OnceLock<UiState> = OnceLock::new();
+unsafe impl Sync for UiState {}
+unsafe impl Send for UiState {}
+
+fn browse_folder(owner: Hwnd, title: &str) -> Option<PathBuf> {
+    let w_title = to_wide(title);
+    let mut display = [0u16; MAX_PATH];
+    let mut bi = BrowseInfoW {
+        hwnd_owner: owner,
+        pidl_root: null(),
+        psz_display_name: display.as_mut_ptr(),
+        lpsz_title: w_title.as_ptr(),
+        ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: null(),
+        l_param: 0,
+        i_image: 0,
+    };
+    unsafe {
+        let pidl = SHBrowseForFolderW(&mut bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = [0u16; MAX_PATH];
+        let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != 0;
+        CoTaskMemFree(pidl);
+        if ok {
+            let s = from_wide_nul(&path_buf);
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+fn get_control_text(parent: Hwnd, id: i32) -> String {
+    unsafe {
+        let ctrl = GetDlgItem(parent, id);
+        if ctrl.is_null() {
+            return String::new();
+        }
+        let len = GetWindowTextLengthW(ctrl);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
+        from_wide_nul(&buf)
+    }
+}
+
+fn set_control_text(parent: Hwnd, id: i32, text: &str) {
+    unsafe {
+        let ctrl = GetDlgItem(parent, id);
+        if !ctrl.is_null() {
+            let w = to_wide(text);
+            SetWindowTextW(ctrl, w.as_ptr());
+        }
+    }
+}
+
+unsafe fn make_child(
+    parent: Hwnd,
+    hinst: Hinstance,
+    class: &str,
+    text: &str,
+    style: u32,
+    ex_style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: i32,
+    font: Hfont,
+) -> Hwnd {
+    let wc = to_wide(class);
+    let wt = to_wide(text);
+    let ctrl = unsafe {
+        CreateWindowExW(
+            ex_style,
+            wc.as_ptr(),
+            wt.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            id as isize as Hmenu,
+            hinst,
+            null_mut(),
+        )
+    };
+    if !ctrl.is_null() && !font.is_null() {
+        unsafe {
+            SendMessageW(ctrl, WM_SETFONT, font as Wparam, 1);
+        }
+    }
+    ctrl
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    match msg {
+        WM_CREATE => {
+            let Some(ui) = UI.get() else {
+                return 0;
+            };
+            let hinst = unsafe { GetModuleHandleW(null()) };
+            let default_install = if ui.source_root.join("game").join("game_scarlett_master.exe").is_file() {
+                ui.source_root.clone()
+            } else {
+                PathBuf::from(r"C:\Games\TEQUILA")
+            };
+            let default_game = if default_install.join("game").join("game_scarlett_master.exe").is_file() {
+                default_install.join("game").to_string_lossy().into_owned()
+            } else {
+                String::new()
+            };
+
+            unsafe {
+                make_child(
+                    hwnd, hinst, "STATIC", "TEQUILA — AMD Strix Halo Direct-UMA Runtime Setup",
+                    0, 0, 18, 14, 620, 26, 0, ui.font_title,
+                );
+                make_child(
+                    hwnd, hinst, "STATIC",
+                    "Zero-dependency installer • Preserves existing saves & warm shader cache • No game files included",
+                    0, 0, 18, 42, 620, 18, 0, ui.font_regular,
+                );
+
+                // Hardware detection group
+                make_child(hwnd, hinst, "BUTTON", "Detected Hardware", BS_GROUPBOX, 0, 16, 68, 628, 72, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, 0, 0, 28, 88, 604, 18, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.uma_advice, 0, 0, 28, 108, 604, 26, 0, ui.font_regular);
+
+                // Install destination
+                make_child(hwnd, hinst, "STATIC", "Install Folder (where launch.exe & runner\\ will live):", 0, 0, 18, 152, 520, 18, 0, ui.font_bold);
+                make_child(
+                    hwnd, hinst, "EDIT", &default_install.to_string_lossy(),
+                    WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
+                    18, 173, 526, 24, ID_EDIT_INSTALL, ui.font_regular,
+                );
+                make_child(
+                    hwnd, hinst, "BUTTON", "Browse...",
+                    WS_TABSTOP | BS_PUSHBUTTON, 0,
+                    552, 172, 92, 26, ID_BTN_BROWSE_INSTALL, ui.font_regular,
+                );
+
+                // Game folder (optional zero-copy link)
+                make_child(
+                    hwnd, hinst, "STATIC",
+                    "Existing Game Folder (contains game_scarlett_master.exe — linked without copying):",
+                    0, 0, 18, 208, 620, 18, 0, ui.font_bold,
+                );
+                make_child(
+                    hwnd, hinst, "EDIT", &default_game,
+                    WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
+                    18, 229, 526, 24, ID_EDIT_GAME, ui.font_regular,
+                );
+                make_child(
+                    hwnd, hinst, "BUTTON", "Browse...",
+                    WS_TABSTOP | BS_PUSHBUTTON, 0,
+                    552, 228, 92, 26, ID_BTN_BROWSE_GAME, ui.font_regular,
+                );
+
+                // Preset selector
+                make_child(hwnd, hinst, "STATIC", "Graphics Preset (can be changed live in-game with F10):", 0, 0, 18, 264, 520, 18, 0, ui.font_bold);
+                let combo = make_child(
+                    hwnd, hinst, "COMBOBOX", "",
+                    WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
+                    18, 285, 626, 160, ID_COMBO_PRESET, ui.font_regular,
+                );
+                for preset in PresetId::ALL {
+                    let w = to_wide(preset.label());
+                    SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
+                }
+                SendMessageW(combo, CB_SETCURSEL, ui.hw.recommended_preset.index(), 0);
+
+                // Shortcuts
+                let chk_d = make_child(
+                    hwnd, hinst, "BUTTON", "Create Desktop shortcut (TEQUILA)",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                    18, 322, 280, 22, ID_CHK_DESKTOP, ui.font_regular,
+                );
+                SendMessageW(chk_d, BM_SETCHECK, BST_CHECKED, 0);
+
+                let chk_s = make_child(
+                    hwnd, hinst, "BUTTON", "Create Start Menu shortcut",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                    316, 322, 280, 22, ID_CHK_STARTMENU, ui.font_regular,
+                );
+                SendMessageW(chk_s, BM_SETCHECK, BST_CHECKED, 0);
+
+                // Status log box
+                make_child(
+                    hwnd, hinst, "EDIT",
+                    "Ready to install TEQUILA.\r\nExisting runner\\data\\7952987A\\storage saves and runner\\cache\\ shader caches are always preserved.",
+                    WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE,
+                    18, 354, 626, 114, ID_EDIT_LOG, ui.font_regular,
+                );
+
+                // Buttons
+                make_child(
+                    hwnd, hinst, "BUTTON", "Install TEQUILA",
+                    WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
+                    410, 480, 130, 32, ID_BTN_INSTALL, ui.font_bold,
+                );
+                make_child(
+                    hwnd, hinst, "BUTTON", "Close",
+                    WS_TABSTOP | BS_PUSHBUTTON, 0,
+                    552, 480, 92, 32, ID_BTN_CLOSE, ui.font_regular,
+                );
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            unsafe {
+                SetBkMode(w_param as *mut c_void, TRANSPARENT);
+                GetSysColorBrush(COLOR_BTNFACE as i32) as Lresult
+            }
+        }
+        WM_COMMAND => {
+            let id = (w_param & 0xFFFF) as i32;
+            match id {
+                ID_BTN_BROWSE_INSTALL => {
+                    if let Some(p) = browse_folder(hwnd, "Select TEQUILA installation folder") {
+                        set_control_text(hwnd, ID_EDIT_INSTALL, &p.to_string_lossy());
+                    }
+                }
+                ID_BTN_BROWSE_GAME => {
+                    if let Some(p) = browse_folder(hwnd, "Select folder containing game_scarlett_master.exe") {
+                        set_control_text(hwnd, ID_EDIT_GAME, &p.to_string_lossy());
+                    }
+                }
+                ID_BTN_INSTALL => {
+                    let Some(ui) = UI.get() else { return 0 };
+                    let install_text = get_control_text(hwnd, ID_EDIT_INSTALL);
+                    if install_text.trim().is_empty() {
+                        let m = to_wide("Please choose an installation folder.");
+                        let t = to_wide("TEQUILA Setup");
+                        unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
+                        return 0;
+                    }
+                    let game_text = get_control_text(hwnd, ID_EDIT_GAME);
+                    let combo = unsafe { GetDlgItem(hwnd, ID_COMBO_PRESET) };
+                    let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) } as usize;
+                    let preset = PresetId::ALL.get(sel).copied().unwrap_or(ui.hw.recommended_preset);
+                    let desktop = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_DESKTOP), BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+                    let start_menu = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_STARTMENU), BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+
+                    let btn = unsafe { GetDlgItem(hwnd, ID_BTN_INSTALL) };
+                    unsafe { EnableWindow(btn, 0); }
+                    set_control_text(hwnd, ID_EDIT_LOG, "Installing TEQUILA runtime and presets...");
+
+                    let cfg = InstallConfig {
+                        source_root: ui.source_root.clone(),
+                        install_dir: PathBuf::from(install_text.trim()),
+                        game_dir: (!game_text.trim().is_empty()).then(|| PathBuf::from(game_text.trim())),
+                        preset,
+                        desktop_shortcut: desktop,
+                        start_menu_shortcut: start_menu,
+                        dry_run: false,
+                    };
+
+                    match perform_install(&cfg) {
+                        Ok(summary) => {
+                            let full = format!("Installation complete!\r\n\r\n{summary}");
+                            set_control_text(hwnd, ID_EDIT_LOG, &full);
+                            let m = to_wide("TEQUILA installed successfully!\n\nDouble-click launch.exe (or your TEQUILA shortcut) to play.\nPress F9 for performance overlay and F10 for live settings.");
+                            let t = to_wide("TEQUILA Setup Complete");
+                            unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONINFORMATION); }
+                        }
+                        Err(err) => {
+                            set_control_text(hwnd, ID_EDIT_LOG, &format!("Install failed:\r\n{err}"));
+                            let m = to_wide(&err);
+                            let t = to_wide("TEQUILA Setup Error");
+                            unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
+                        }
+                    }
+                    unsafe { EnableWindow(btn, 1); }
+                }
+                ID_BTN_CLOSE => {
+                    unsafe { DestroyWindow(hwnd); }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0); }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}
+
+fn run_gui(hw: HardwareInfo, source_root: PathBuf) -> i32 {
+    unsafe {
+        let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+        let face = to_wide("Segoe UI");
+        let font_regular = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_bold = CreateFontW(-14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_title = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+
+        let _ = UI.set(UiState {
+            hw,
+            source_root,
+            font_regular,
+            font_bold,
+            font_title,
+        });
+
+        let hinst = GetModuleHandleW(null());
+        let class_name = to_wide("TEQUILA_SETUP_WND");
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: null_mut(),
+            h_cursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbr_background: (COLOR_BTNFACE + 1) as Hbrush,
+            lpsz_menu_name: null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let win_w = 676;
+        let win_h = 564;
+        let sx = GetSystemMetrics(0);
+        let sy = GetSystemMetrics(1);
+        let x = ((sx - win_w) / 2).max(40);
+        let y = ((sy - win_h) / 2).max(40);
+
+        let title = to_wide("TEQUILA Setup — AMD Strix Halo Direct-UMA Runtime");
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            x,
+            y,
+            win_w,
+            win_h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            CoUninitialize();
+            return 1;
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+
+        let mut msg: Msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        CoUninitialize();
+        0
+    }
+}
+
+// ============================================================================
+// Entry Point (CLI Unattended Mode + GUI Wizard)
+// ============================================================================
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let hw = detect_hardware();
+    let source_root = find_source_root();
+
+    if args.is_empty() {
+        std::process::exit(run_gui(hw, source_root));
+    }
+
+    // CLI mode: attach to parent console so output is visible in PowerShell/CMD.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+
+    let mut install_dir: Option<PathBuf> = None;
+    let mut game_dir: Option<PathBuf> = None;
+    let mut preset = hw.recommended_preset;
+    let mut desktop = true;
+    let mut start_menu = true;
+    let mut dry_run = false;
+    let mut probe_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_ascii_lowercase().as_str() {
+            "--probe" | "-p" => probe_only = true,
+            "--dry-run" => dry_run = true,
+            "--no-desktop-shortcut" => desktop = false,
+            "--no-start-menu" => start_menu = false,
+            "--no-shortcuts" => {
+                desktop = false;
+                start_menu = false;
+            }
+            "--install-dir" | "-d" if i + 1 < args.len() => {
+                i += 1;
+                install_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--game-dir" | "-g" if i + 1 < args.len() => {
+                i += 1;
+                game_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--preset" if i + 1 < args.len() => {
+                i += 1;
+                match PresetId::parse_cli(&args[i]) {
+                    Some(p) => preset = p,
+                    None => {
+                        eprintln!("Unknown preset '{}'. Valid: 4k-quality, 1440p-quality, 1440p-performance, 1080p-balanced, keep", args[i]);
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--help" | "-h" => {
+                println!("TEQUILA-Setup.exe — Native Windows Installer for TEQUILA");
+                println!("Run with no arguments to launch the GUI wizard.");
+                println!("CLI flags:");
+                println!("  --probe                           Print detected GPU/VRAM/UMA/RAM info");
+                println!("  --install-dir <path>              Target TEQUILA install folder");
+                println!("  --game-dir <path>                 Optional existing game folder (zero-copy link)");
+                println!("  --preset <4k-quality|1440p-quality|1440p-performance|1080p-balanced|keep>");
+                println!("  --no-desktop-shortcut             Skip Desktop .lnk creation");
+                println!("  --no-start-menu                   Skip Start Menu .lnk creation");
+                println!("  --no-shortcuts                    Skip all shortcuts");
+                println!("  --dry-run                         Validate payload without writing files");
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    println!("TEQUILA Hardware Probe:");
+    println!("  {}", hw.summary_line);
+    println!("  {}", hw.uma_advice);
+    println!("  Recommended preset: {}", hw.recommended_preset.label());
+    println!("  Strix Halo detected: {} (AMD: {})", hw.is_strix_halo, hw.is_amd);
+
+    if probe_only {
+        std::process::exit(0);
+    }
+
+    let Some(install_dir) = install_dir else {
+        eprintln!("Missing --install-dir <path> for CLI install (or run without arguments for GUI).");
+        std::process::exit(2);
+    };
+
+    let cfg = InstallConfig {
+        source_root,
+        install_dir,
+        game_dir,
+        preset,
+        desktop_shortcut: desktop,
+        start_menu_shortcut: start_menu,
+        dry_run,
+    };
+
+    match perform_install(&cfg) {
+        Ok(summary) => {
+            println!("\nTEQUILA install succeeded:\n{summary}");
+            std::process::exit(0);
+        }
+        Err(err) => {
+            eprintln!("\nTEQUILA install failed:\n{err}");
+            std::process::exit(1);
+        }
+    }
+}

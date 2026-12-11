@@ -34,9 +34,9 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
 #[command(
-    name = "larp",
+    name = "TEQUILA",
     version = option_env!("LARP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    about = "Run an Xbox Series title natively on Windows"
+    about = "TEQUILA — Direct-UMA Xbox Series compatibility runtime for AMD Strix Halo & RDNA 3.5"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).

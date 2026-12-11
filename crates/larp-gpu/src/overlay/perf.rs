@@ -559,7 +559,7 @@ mod sampler {
             // report can name the version the player saw (issue #427).
             rows.push(line(
                 larp_core::i18n::text("perf.version"),
-                option_env!("LARP_VERSION").unwrap_or("source"),
+                format!("TEQUILA {}", option_env!("LARP_VERSION").unwrap_or("source")),
                 Tone::Dim,
             ));
             if let Some(session) = session() {

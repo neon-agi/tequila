@@ -1,155 +1,150 @@
-# larp-strixhalo
+# TEQUILA
 
-A fork of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`amd-4.6.1`) optimized specifically for **AMD Strix Halo APUs** (RDNA 3.5 / `gfx1151`, unified LPDDR5X memory), built and tested on **AMD Ryzen AI Max+ 392 + Radeon 8060S (40 CUs, 32 GB Unified RAM, Windows 11, Adrenalin 26.11+)**.
+**Direct-UMA Xbox Series compatibility runtime engineered for AMD Strix Halo APUs (RDNA 3.5 / `gfx1151`, Zen 5, unified LPDDR5X memory) and AMD Radeon GPUs on Windows 11.**
 
-> **Disclaimer:** **This repository and its releases contain no game files, code, or assets.** You must supply your own legally obtained files. `larp-strixhalo` is not affiliated with or endorsed by any game developer or publisher.
+Built on top of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`amd-4.6.1`) and **[larpcity/larp](https://git.larpcity.xyz/larpcity/larp)** (`amd-v1.3.1`), developed and benchmarked on **AMD Ryzen AI Max+ 392 + Radeon 8060S (40 CUs, 32 GB Unified LPDDR5X, Windows 11, Adrenalin 26.11+)**.
 
-**[Download Release v2.0.0](https://github.com/neon-agi/larp-strixhalo/releases/tag/v2.0.0)** — ready-to-run Windows x64 package (`launch.exe` + `runner\bin\larp.exe` + tuned Strix Halo presets). **100% compatible with existing `v1.0.0` shader caches (zero shader recompilation).**
+> **Disclaimer:** **This repository, its installer, and its releases contain zero game files, game code, or copyrighted assets.** You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`) and is not affiliated with or endorsed by any game developer or publisher.
 
----
-
-## What's New in `v2.0.0` — Direct Strix Halo UMA Memory Architecture
-
-Discrete-GPU compatibility layers stage CPU buffer writes into `UPLOAD` arenas and issue thousands of `CopyBufferRegion` DMA commands per frame on D3D12's `COPY` queue, stalling the `GRAPHICS` queue behind cross-queue fence waits. On AMD Strix Halo, CPU and GPU share the same 256-bit unified LPDDR5X bus — hardware-benchmarked on Radeon 8060S at **`195.9 GB/s` (`103.4%` of `DEFAULT`)** for `GPU_UPLOAD` and **`193.9 GB/s` (`102.3%` of `DEFAULT`) / `658.7 GB/s` MALL UAV** for `CUSTOM WRITE_BACK L0`.
-
-`v2.0.0` eliminates discrete-GPU copy-queue staging across all three hot buffer paths on UMA hosts (**`-92%` copy-queue GPU stalls**, **`-37%` CPU `ExecuteCommandLists` & dense-city `preparing` time**, **zero shader-cache invalidation**):
-
-- **Lock-Free Parallel Direct `GPU_UPLOAD` Fed Graphics Heap (`LARP_UMA_DIRECT_HEAP`, default ON on UMA):** Places the `174 MB` fed graphics heap (and its `on_element` views) in a persistently CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` heap with an `RwLock` for per-frame `cards_own` ranges. All 12 CPU threads copy updates directly in parallel with x86-64 `_mm_sfence()` — eliminating **~11,457 `CopyBufferRegion`s/frame**, `Staging` upload arenas, and `1.7 ms/frame` of global mutex contention (`fed graphics heap = 0.0` on `copy_queue`).
-- **Direct `CUSTOM WRITE_BACK L0` + AVX2 Diff-Copy for `bufobj` (`LARP_UMA_DIRECT_BUFOBJ`, default ON on UMA):** Packs small GPU-read-only buffer objects (`<= 192 KiB`) into `256 KiB` `WB L0` slabs and writes updates via 32-byte AVX2 `diff_copy_wb` that **never modifies unchanged bytes** (100% safe even for open-lock ring buffers while the GPU reads earlier slices). Live telemetry shows **99.84% of `bufobj` copy traffic was unchanged bytes** (`18.65 MB/frame` scanned → **`0.03 MB/frame` written**, `buffer objects = 0.0` on `copy_queue`).
-- **Direct `GPU_UPLOAD` for Non-Readback `taken` Ring Buffers (`LARP_UMA_DIRECT_TAKEN`, default ON on UMA):** Allocates non-readback `taken` ring buffers via Enhanced Barriers (`CreatePlacedResource2` / `CreateCommittedResource3` with `D3D12_BARRIER_LAYOUT_UNDEFINED`) in `GPU_UPLOAD` and writes `taken_written()` updates directly (`taken buffers = 0.0` on `copy_queue`).
-- **Expanded `--profile` Copy-Queue & UMA Telemetry:** `launch.exe --profile` (`LARP_CARD_TIMES=1`) logs per-class `copy_queue` counts/waits alongside direct UMA write statistics.
+**[Download TEQUILA Release](https://github.com/neon-agi/tequila/releases)** — includes the native **`TEQUILA-Setup.exe`** installer, zero-dependency **`launch.exe`**, **`runner\bin\larp.exe`** (`znver5`), 88 compiled SM 6.6 RDNA 3.5 HLSL overrides, and verified 4K / 1440p / 1080p presets.
 
 ---
 
-## Core Strix Halo Optimizations (Included Since `v1.0.0`)
-
-### Unified Memory (UMA) & Stability
-- **Combined `L1 + L0` UMA VRAM Budgeting:** Detects Strix Halo UMA (`D3D12_FEATURE_ARCHITECTURE1`) and pools dedicated carveout (`L1`) + shared LPDDR5X (`L0`, measured at full `L1` bandwidth on 256-bit Strix Halo) instead of shrinking pools to 8 GB discrete-card defaults.
-- **Right-Sized UMA Slabs & Copy Packing:** Shrinks empty D3D12 heap slabs (`64 MiB` Card/Upload, `16 MiB` ReadBack/Shared), places small copies (`<= 192 KiB`) into `256 KiB` `copyheaps` first and medium copies (`256 KiB–1 MiB`) into `4 MiB` UMA `ownedslab` heaps with Enhanced Barriers (`CreatePlacedResource2` / `UNDEFINED`), saving ~1.8–2.0 GB of unified RAM with `0 MB/frame` paging.
-- **Night-Time Blue Halo Fix (`LARP_ALIAS_SHARE=0`):** Keeps render-target pool aliasing off on RDNA 3.5 to eliminate neon-blue silhouette edge halos around water/coastlines/characters at night with zero RAM penalty.
-- **Dead Shader Container Cleanup:** Frees raw Xbox shader containers after translation once persisted on disk and avoids cloning ~180 MB of already-cached containers on warm starts.
-- **Upstream Stability Ports:** Includes `larp-amd 4.6.1` fixes (FSR 2x FG flicker fix, copy-vs-sparse tile race fix, SEH PSO compiler guard, atomic placement budget) plus cherry-picked `v1.3.0-amd` fixes (`mimalloc`, 30-min descriptor table crash guard `#4031`, vertex-range wrap guard `#3546`, 4× faster parallel SSD archive reads `#3951`, WDDM residency priorities).
-
-### Display, GPU & CPU Performance
-- **Native 1080p / 1440p Swap Chain & FreeSync / VRR Fix:** Clamps composite swap-chain dimensions so an oversized 4K HUD plane no longer forces a 4K DWM-downscaled swap chain (`tearing=false`) on 1080p/1440p displays — restoring `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, DirectFlip, FreeSync VRR, and fast `CopyResource` presentation.
-- **Zen 5 Native Codegen + CPU Recording/Submit Pipeline:** Compiled with `-C target-cpu=znver5`, striped descriptor locks (`LARP_DESCRIPTOR_STRIPES=1`), per-list shadow memo (`LARP_COPY_MEMO=1`), per-thread `texture_at` cache (`LARP_TEXTURE_AT_CACHE=1`), incremental descriptor-stage sweeping, fixed-state & dirty-span root-constant caching, sharded `subrender` tracking, early `signal_copies()`, O(N) `copy_stream`, and `heapfeed` adjacent/in-place upload coalescing.
-- **RDNA 3.5 FSR 3.1.6 Tuning:** Forces `FSR 3.1.6` on Adrenalin 26.11+ (avoids slow FP8 fallback in FSR 4 on RDNA 3.5), disables double-TAA (`game_taa = auto`), sets `fg_proxy = off` (clean 2x Frame Gen with zero black-frame flicker at ~1.4 ms GPU cost), and keeps `antilag2 = off` (prevents `0x887A0006` hangs).
-- **Zero-Dependency Native `launch.exe`:** Single double-click Windows executable (`launcher/main.rs`) with no console window flash, strict folder containment (`runner\cache`, `runner\data`, `runner\logs`), and full `options.ini` support.
-
----
-
-## Verified Performance (Ryzen AI Max+ 392 · Radeon 8060S · 32 GB · 1080p)
-
-Tested on Xbox Series X mode (`1920×1080`, `tearing=true` FreeSync VRR, FSR 3.1.6 Balanced `1120×624 → 1080p`, GI Medium, curated shadow/RT/volumetric trims, native FG Off, `100W/105W/110W` + `Efficient Aggressive` profile, `--profile` active):
-
-| Metric | `v1.0.0` | **`v2.0.0` (Direct UMA)** | Improvement |
-| :--- | :---: | :---: | :---: |
-| **`heapfeed` / `bufobj` / `taken` on `copy_queue`** | `~11,535` copies/frame (`~50 MB/frame`) | **`0.0 / 0.0 / 0.0` (`0.00 MB`)** | **-100% copy-queue DMA** |
-| **GPU stall behind `copy_queue`** | `0.83–1.05 ms` (`9.5` waits/frame) | **`0.078 ms` (`0.6` waits/frame)** | **-92% GPU stall** |
-| **CPU `ExecuteCommandLists` time** | `5.92 ms/frame` | **`3.74 ms/frame`** | **-37%** |
-| **Dense-city `preparing` (`7.5k–12k` draws)** | `4.43 ms` (`0.51 ms/1k`) | **`2.78 ms` (`0.32 ms/1k`; `1.5–1.6 ms` @ `10k`)** | **-37% CPU prep** |
-| **Light–Moderate (`3,000–5,500` draws)** | `33.6 fps` (`38.0` peak) | **`35.4 fps` (`44.5` peak, med `28.7 ms`)** | **`+1.8 fps` (`+6.5` peak)** |
-| **Busy (`5,500–7,500` draws)** | `33.8 fps` (`38.0` peak) | **`32.9 fps` (`37.3` peak, med `28.9 ms`)** | Matched, lower latency |
-| **Dense City (`7,500–12,000` draws)** | `31.1 fps` (`32.5` peak) | **`33.5 fps` @ `8k` / `31.1 fps` @ `10.1k` (med `31.5 ms`)** | Higher peak, `-37%` CPU prep |
-
-- **Warm boot time:** `~8–10 s` (`107k+` pipelines preloaded, `compile_threads = 16`).
-- **Memory usage:** `~9.6–11.0 GB` process RAM (`0 MB` snapshots, `0` staging arenas for fed heap), `~8.8–9.6 GB` unified VRAM (`0 MB/frame` paging).
-- **Double-clicking `launch.exe` without `--profile`** recovers an additional `~0.28 ms/frame` of GPU timestamp-readback overhead.
-
----
-
-## Quick Start (How to Install & Run `v2.0.0`)
+## Quick Start (`TEQUILA-Setup.exe`)
 
 ### Requirements
 - **OS:** Windows 11 x64
-- **Hardware:** AMD Strix Halo APU (e.g., Ryzen AI Max / Max+ with Radeon 8060S / 8050S, 32 GB+ unified RAM recommended)
+- **Hardware:** AMD Strix Halo APU (Ryzen AI Max / Max+ with Radeon 8060S / 8050S, 32 GB+ unified RAM) or AMD RDNA 3 / 3.5 / 4 GPU
 - **Driver:** AMD Software: Adrenalin Edition **26.11+**
-- **BIOS / Adrenalin GPU Memory Setting:** Leave dedicated GPU memory at **`8 GB` (Auto / Medium)** on 32 GB systems. **Do not** raise the static carveout to `16 GB` on a 32 GB machine — Windows + CPU working set need `~15–16 GB`, and Strix Halo's shared `L0` memory already runs at full `L1` speed (`~185 GB/s`).
 
-### Step-by-Step Setup
-1. **Download** `larp-strixhalo-v2.0.0-windows-amd.zip` from the [Releases](https://github.com/neon-agi/larp-strixhalo/releases/tag/v2.0.0) page and extract it to a clean folder (for example, `D:\Games\MyTitle\`).
-   - Verify the folder layout looks like:
-     ```text
-     MyTitle\
-     ├── launch.exe
-     ├── game\                  <-- create this and place your own files here
-     └── runner\
-         ├── bin\larp.exe
-         ├── bin\fsr\
-         ├── bin\D3D12\
-         ├── bin\shader-replace\
-         ├── data\7952987A\settings.ini
-         ├── options.ini
-         └── bindings.ini
-     ```
-2. **Add your own files:** Copy your Xbox Series title files into the `game\` folder so `game\game_scarlett_master.exe` exists.
-3. **Launch:** Double-click **`launch.exe`**.
-   - **First launch:** Shaders and pipelines compile once for your GPU (~10–30 minutes; progress is shown in the top bar — let it finish). Every launch afterward boots in ~8–11 seconds.
-   - **Updating later:** Keep your `runner\data\` (saves & settings) and `runner\cache\` folders; replace `launch.exe` and `runner\bin\`.
+### Guided Install (Recommended)
+1. Download and extract **`TEQUILA-v2.10.1-windows-amd.zip`** from [Releases](https://github.com/neon-agi/tequila/releases).
+2. Double-click **`TEQUILA-Setup.exe`** (native zero-dependency Windows GUI wizard):
+   - **Auto-detects your GPU, L1/L0 VRAM, and Strix Halo UMA carveout** via DXGI and recommends the optimal preset.
+   - **Links your existing game folder without copying 100+ GB** (writes the path to `runner\game_dir.txt`, or automatically uses `game\game_scarlett_master.exe` if placed inside the install folder).
+   - **Selects a verified preset:** `4K Quality (PortWatch Lab)`, `1440p Quality`, `1440p Performance`, `1080p Balanced`, or `Keep Existing settings.ini` (for upgrades).
+   - **Upgrade-safe:** Never overwrites `runner\data\7952987A\storage` saves or your warm `runner\cache\` shader cache; backs up `settings.ini` to `settings.ini.bak` when switching presets.
+   - Optionally creates Desktop and Start Menu shortcuts.
+3. Launch via **`launch.exe`** (or your **TEQUILA** shortcut).
+   - **First launch:** Shaders and pipelines compile once for your GPU (~10–25 min; progress is displayed on screen). Every launch afterward boots in **`~8.5 seconds`** (`107,594` warm pipelines).
 
-### Optional Command-Line Flags for `launch.exe`
-Double-clicking `launch.exe` starts in **Xbox Series X** mode with `-skipToIIS` (skips intro video). From PowerShell or CMD you can also pass:
+### Unattended CLI Install (Power Users)
+```powershell
+# Probe hardware & recommended preset
+.\TEQUILA-Setup.exe --probe
 
+# Install with zero-copy game link & 4K Quality PortWatch preset
+.\TEQUILA-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyTitle\game" --preset 4k-quality
+```
+
+### Launcher Flags (`launch.exe`)
+Double-clicking **`launch.exe`** starts **Xbox Series X** mode with `-skipToIIS` (no console window flash, strict self-contained `runner\` directory). Optional CLI flags:
 ```powershell
 .\launch.exe --series-s   # Launch as Xbox Series S (auto-keeps GI >= medium)
-.\launch.exe --profile    # Enable LARP_CARD_TIMES=1 GPU/CPU pass profiling in runner\logs\play.log
+.\launch.exe --profile    # Enable LARP_CARD_TIMES=1 GPU/CPU pass telemetry in runner\logs\play.log
 .\launch.exe --intro      # Keep the intro video
 ```
 
-### In-Game Controls & Overlays
-- **`F10`** — Open graphics settings menu (live upscaler mode, FSR 2x Frame Gen, sharpening, etc.).
-- **`F9`** — Toggle FPS, frame-time graph, RAM, and VRAM pool overlay.
-- **`F6`** — Toggle native 1:1 mouse camera capture (`[` and `]` adjust sensitivity; keys in `runner\bindings.ini`).
-- **Logs:** Written to `runner\logs\play.log` (everything stays self-contained inside `runner\`).
-
-### Important Strix Halo Tuning Rules
-- Keep **`fsr_version = 3.1.6`** in `runner\options.ini` (FSR 4 triggers slow FP8 fallback on RDNA 3.5).
-- Keep **`fg_proxy = off`** and **`antilag2 = off`** (avoids alternating black frames with 2x FG and `0x887A0006` GPU hangs).
-- Keep **`global_illumination_quality`** at **`medium`** or **`high`** (`low` causes RTGI object flickering).
-- Do **not** enable `vrs_enabled` or bulk-enable untested engine flags (`transfer_queues_enabled`, `async_compute_enabled`, `map_msaa`, `tree_tessellation_enabled`) in `settings.ini`.
-- Want higher dense-city FPS? Press **`F10`** in-game and switch **Upscaler mode** from `Balanced` (`1120×624`) to `Performance` (`960×544`).
+### In-Game Hotkeys
+- **`F9`** — Toggle **TEQUILA** performance overlay (FPS, frame-time graph, RAM, VRAM pools, version).
+- **`F10`** — Open **TEQUILA Settings** menu (live upscaler mode, FSR 2x Frame Gen, sharpening, shadows/GI).
+- **`F6`** — Toggle native 1:1 mouse camera capture (`[` / `]` adjust sensitivity; keys in `runner\bindings.ini`).
+- **`F7`** — Toggle first-person view.
 
 ---
 
-## Building from Source
+## Verified Benchmarks (Ryzen AI Max+ 392 · Radeon 8060S · 32 GB Unified RAM)
+
+All runs measured on Xbox Series X mode, **FSR 3.1.6**, **GI Medium**, curated Strix Halo trims, **`tearing=true` VRR**, **Frame Generation Off** (unless noted), across matched draw-count buckets from `runner\logs\play.log`:
+
+### 1. PortWatch Lab 4K Quality (`2560×1440 → 3840×2160`, FG Off, 16 GB BIOS UMA `L1`)
+
+| Draw Bucket | `v2.4.2` Baseline | `v2.9.1` | **`v2.10.1` (TEQUILA)** | Highlights |
+| :--- | :---: | :---: | :---: | :--- |
+| **`<3,000` draws** | `24.2 fps` (`25.4` pk) | `28.16 fps` (`30.9` pk) | **`25.4–30.9 fps`** *(scene-dep.)* | Up to **`30.3–32.2 fps`** sustained native 4K Quality (`1.3–2.0 ms` CPU prep) |
+| **`3,000–5,500` draws** | `22.1 fps` (`45.0 ms` med) | `23.96 fps` (`41.1 ms` med, `4.79 ms` jit) | **`23.95 fps` (`26.8` pk, `39.0 ms` med)** | **`-6.0 ms` median vs `v2.4.2`**, **`-51%` median jitter** (`2.34 ms`), **`61.1 ms` p99** |
+| **`5,500–7,500` City Driving** | `20.6 fps` (`61.9 ms` p99) | `20.52 fps` (`95.1 ms` p99) | **`21.02–21.61 fps` (`23.9` pk)** | **`-9.1 ms` tighter p99**, **`-24%` CPU prep** (`4.84 ms`) |
+| **`7,500–10,000` Dense City** | `18.5–19.8 fps` | `20.01 fps` (`103.5 ms` p99) | **`20.28 fps` steady (`22.0` pk)** | **`95.7 ms` steady p99** (`0.6 / 2.7 ms` jitter @ `8k` warm) |
+| **`10,000–11,744` Ultra-Dense** | `18.5 fps` | `16.03 fps` (`124.0 ms` p99, `18.7 ms` prep) | **`18.06 fps` (`19.6` pk, `75.0 ms` p99)** | **`+2.03 fps`**, **`-49.0 ms` p99**, **`-78%` CPU prep** (`0.16 ms/1k` steady!) |
+| **Memory Footprint** | `7.5–9.4 GB` RAM / `11.3 GB` `L1` | `7.55 GB` RAM / `10.9 GB` `L1` | **`7.68–7.93 GB` settled RAM** / **`9.8–11.2 GB` `L1`** | **`100%` inside `16.2 GB` `L1`** (`L0 = 0 MB`, `5+ GB` headroom), `8.5 s` warm boot |
+
+*Additional verified 4K modes (16 GB UMA):* **4K Performance** (`1920×1088 → 3840×2160`): **`26.1–26.8 fps` native** / **`45.4–45.9 fps` with FSR 3.1.6 `2x FG`**. **4K Ultra Performance** (`1280×720 → 3840×2160`): **`31.1–38.2 fps` native**.
+
+### 2. 1440p & 1080p Benchmarks (Native FG Off / `2x FG`)
+- **1440p FSR Quality (`1712×960 → 2560×1440`):** **`32.2–37.5 fps`** @ `3k–5.5k`, **`30.5–33.5 fps`** @ `5.5k–7.5k`, **`27.8–31.6 fps`** @ `7.5k–12.5k` ultra-dense downtown (`9.0–9.2 GB` `dxgi L1`); **`55+ fps` with `2x FG`**.
+- **1440p FSR Performance (`1280×720 → 2560×1440`):** **`35.7–39.5+ fps`** (`8.0–8.1 GB` `dxgi L1`).
+- **1080p FSR Balanced (`1120×624 → 1920×1080`):** **`35.4 fps`** (`44.5` pk) @ `3k–5.5k`, **`33.5 fps`** @ `8k` / **`31.1 fps`** @ `10.1k`.
+
+---
+
+## BIOS UMA Memory Guide (32 GB Strix Halo Systems)
+
+TEQUILA automatically scales its memory caps and geometry placement (`cardmem::uma_budget_cap` + `sparse.rs`) for both **8 GB** and **16 GB** BIOS UMA carveouts:
+
+- **Targeting 4K Quality (PortWatch Lab):** Set BIOS UMA Frame Buffer to **`16 GB`** (`16,206 MB` `L1` + `16 GB` Windows OS RAM).
+  - Keeps the entire `9.8–11.2 GB` 4K working set **100% inside dedicated `L1` (`L0 = 0 MB`)**.
+  - Unlocks whole-VRAM committed streamed geometry (`>= 14 GiB` threshold), eliminating sparse `UpdateTileMappings` queue stalls and dropping process RAM by **`-4.2 to -5.4 GB`** (`7.55–7.93 GB` settled).
+  - *Tip:* Close heavy background browsers/IDEs when running on `16 GB` OS RAM.
+- **Targeting 1080p / 1440p (Multitasking Friendly):** **`8 GB`** BIOS UMA (`8,014 MB` `L1` + `24 GB` OS RAM) works cleanly (`~8.0–9.2 GB` `L1` with `kept_mips_mb = 512`).
+
+---
+
+## TEQUILA Architecture & Optimizations (`v2.0.0` → `v2.10.1`)
+
+### 1. Direct Strix Halo UMA Memory Engine
+- **Lock-Free Parallel Direct `GPU_UPLOAD` Fed Graphics Heap (`LARP_UMA_DIRECT_HEAP=1`):** Maps the `174 MB` fed heap persistently for all 12 Zen 5 cores (`_mm_sfence()`), eliminating ~11,457 `CopyBufferRegion`s/frame and cutting copy-queue GPU stalls by **`-92%`**.
+- **`CUSTOM WRITE_BACK L0` + Zen 5 AVX-512 Diff-Copy (`LARP_UMA_DIRECT_BUFOBJ=1`, `LARP_UMA_DIRECT_TAKEN=1`):** Scans `bufobj` and `taken` ring updates with `WriteWatch` dirty-page skip + 512-bit AVX-512 masked diff-copy, proving **95%–99.8% of copy traffic was unchanged bytes** (`7.79 → 0.10–0.40 MB/frame` written, `0` copy-queue transfers).
+- **Zero-Slack UMA Pools & `wcheap` Decommit:** Segregates sparse tiles into `Kind::CardTiles` (`8 MiB`), packs small copies into `256 KiB` `copyheaps` (kept ON even at 16 GB `L1` for `~1.1 GB` RAM savings), and early-decommits unused `wcheap` CPU pages (`274 MB` saved, `0` faults).
+
+### 2. Whole-Game RDNA 3.5 Shader Translator & 88 Curated SM 6.6 Overrides
+- **AMD RDNA Native Fast Lowering (`LARP_AMD_FAST_LOWER=1`):** Emits hardware `legacyF32ToF16` (1 op vs 42), native `FMax`/`FMin`/`Frc`, and NaN-safe constant `legacy_mul` across all 19,068 shaders while preserving exact `var × var` `legacy_mul` and `med3` (zero night-sky square artifacts).
+- **Post-Dominator Entry Hoist + Wave-Uniform Loop-Preheader LICM:** Hoists uniform CBVs, root-table reads, and `createHandleFromHeap` into loop preheaders *behind* early-out branches (`postdom_of_entry`), eliminating speculative VGPR bloat across all 688 dynamic-culled mesh pipelines (`SetMeshOutputCounts` + `if (out_v == 0) return;`), `dwordx4` load coalescing, 2-bit `t252` shift packing, and AMD user-SGPR root signatures.
+- **Hand-Tuned 4K RDNA 3.5 SM 6.6 HLSL Overrides (`88` usable, `refused = 0`, `keep-translation-views`):**
+  - `456f02b52910aabc` (4K DoF/post `#1` pass): pre-depth & post-CoC `return float4(0,0,0,0)` early-outs keeping `DB_SHADER_CONTROL.KILL_ENABLE = 0` for RDNA 3.5 RB+ hardware zero-alpha destination-read skip.
+  - `fd46520032208bed` (Auto-exposure histogram CS): `[WaveSize(64)]`, hoists redundant `TextureLoad`s, 72 corner-matrix ops, and `raw_exp.Load` out of the `64×` (`8×8`) inner loop (`1×` vs `64×`).
+  - `7c649c422f6208e4` (4K final output PS): drops `t253` root SRV (`1 → 0`), scalarizes 243 uniform values via `WaveReadLaneFirst`, cuts heap handles (`32 → 27`) and raw loads (`88 → 78`).
+  - All 65 RT compute shaders upgraded with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`, `float16_t` math, and `Load4` vectorization.
+
+### 3. Submission, RT, PSO Retention & Frame Pacing Pipeline
+- **RT Fast Dynamic BLAS & Barrier Coalescing (`LARP_OPT_RT_FAST_DYNAMIC_BLAS=1`):** Upgrades dynamic non-compacted BLASes to `PREFER_FAST_BUILD` and coalesces pre-TLAS/transition barriers (`0.58–1.05 ms` total RT builds).
+- **Graphics Submission Coalescing (`LARP_OPT_COALESCE_PARTS=1`, `LARP_OPT_COALESCE_EXEC=1`):** Merges cut submission parts and texture/mip pre-lists (`no wait put on the queue` cut `-38%` to `-68%`).
+- **Multi-District Warm PSO Retention (`DRAWN_CAP = 12,000`, `DRAWN_AGE = 128` sessions):** Keeps visited city districts' graphics PSOs warm across launches instead of aging them out after 10 sessions (`-78%` dense-city CPU `preparing`).
+- **GPU-Completion Present Pacing (`LARP_OPT_PACE_PRESENT=1`) & Blocking `FLIP` Even-Pacing:** Submits 100% of Frame `N` + backbuffer copy to D3D12 first (zero GPU bubble), then waits on `LINE_LANDED` for Frame `N-1`'s flight before flipping `Present` (`-51%` median jitter at `3k–5.5k`, `-6` to `-9 ms` tighter p99).
+
+---
+
+## Verified Strix Halo Stability Rules
+- Keep **`fsr_version = 3.1.6`** in `runner\options.ini` (FSR 4 triggers slow FP8 fallback on RDNA 3.5).
+- Keep **`fg_proxy = off`** and **`antilag2 = off`** (prevents alternating black frames with 2x FG and `0x887A0006` hangs).
+- Keep **`global_illumination_quality`** at **`medium`** or **`high`** (`low` causes RTGI object flickering).
+- Keep **`LARP_ALIAS_SHARE=0`** (prevents night-time neon-blue edge halos on RDNA 3.5) and **`uma_zerocopy = off`**.
+- Never enable **`vrs_enabled = on`** or bulk-enable untested settings in `settings.ini`.
+
+---
+
+## Building & Packaging from Source
 
 ### Prerequisites
-- Windows 11 x64
-- Rust toolchain (pinned in `rust-toolchain.toml`)
-- Visual Studio 2022 C++ Build Tools (MSVC) & Windows 10/11 SDK (`dxc.exe`)
+- Windows 11 x64, Rust toolchain (`rust-toolchain.toml`), Visual Studio 2022 C++ Build Tools (MSVC), Windows 10/11 SDK (`dxc.exe`).
 
-### Build `larp.exe` (Zen 5 Release)
+### Build Commands (PowerShell)
 ```powershell
-cargo build --release -p larp
+# 1. Build TEQUILA runtime (Zen 5 optimized, compiles all 88 HLSL overrides via dxc)
+cargo build --offline --locked --release -p larp
+Copy-Item target\release\larp.exe ..\runner\bin\larp.exe -Force
+Copy-Item target\shader-replace\* ..\runner\bin\shader-replace\ -Recurse -Force
+
+# 2. Build native launcher (launch.exe) & zero-dependency installer (TEQUILA-Setup.exe)
+rustc --edition 2024 -C opt-level=3 -C target-cpu=znver5 -C strip=symbols -D warnings launcher\main.rs -o ..\launch.exe
+rustc --edition 2024 -C opt-level=3 -C strip=symbols -D warnings installer\main.rs -o ..\TEQUILA-Setup.exe
+
+# 3. Package clean distributable ZIP (zero game files, saves, logs, or caches)
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v2.10.1
 ```
-Copy `target\release\larp.exe` to `runner\bin\larp.exe`.
-
-### Build `launch.exe`
-```powershell
-rustc --edition 2024 -C opt-level=3 -C target-cpu=znver5 -C strip=symbols -D warnings launcher\main.rs -o launch.exe
-```
-
-### Optional UMA Diagnostic Environment Switches
-All three `v2.0.0` direct UMA paths are automatically enabled on UMA adapters (`D3D12_FEATURE_ARCHITECTURE1::UMA == true`) and stay disabled on discrete GPUs. For A/B testing on UMA you can disable any of them individually:
-- `LARP_UMA_DIRECT_HEAP=0` — Revert fed graphics heap to `DEFAULT` + `copy_queue` staging.
-- `LARP_UMA_DIRECT_BUFOBJ=0` — Revert `bufobj` copies to `DEFAULT` + `copy_queue` staging.
-- `LARP_UMA_DIRECT_TAKEN=0` — Revert non-readback `taken` ring buffers to `DEFAULT` + `copy_queue` staging.
-
-### Run Unit & Radeon UMA Hardware Tests
-```powershell
-cargo test -p larp-gpu --lib
-cargo test -p larp-gpu --test uma_zerocopy -- --test-threads=1
-```
-
-Pre-tuned Strix Halo configuration templates are stored in `presets/` (`options.ini`, `bindings.ini`, `settings-series-x-1080p.ini`).
 
 ---
 
 ## Credits & License
-
-- **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** — Upstream AMD fork (`amd-4.6.1`) this project is forked from.
-- **[larpcity/larp](https://github.com/larpcity/larp)** and **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** — Upstream `larp` compatibility layer and contributors.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors.
-- **[Darner](https://github.com/tyr0nsur/Darner)** (mouse camera, DualSense, button prompts) and **MrEikka/jaxe** (AMD GPU fixes).
-
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+- Upstream compatibility layer: **[larpcity/larp](https://git.larpcity.xyz/larpcity/larp)** and **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)**.
+- TEQUILA Strix Halo Direct-UMA engine, RDNA 3.5 shader overrides, pacing, launcher, and native installer: **[neon-agi/tequila](https://github.com/neon-agi/tequila)**.
+- Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).

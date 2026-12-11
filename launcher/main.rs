@@ -54,6 +54,35 @@ fn opt<'a>(opts: &'a HashMap<String, String>, key: &str, default: &'a str) -> &'
     opts.get(key).map(String::as_str).unwrap_or(default)
 }
 
+fn resolve_game_exe(root: &Path, runner_dir: &Path) -> Result<std::path::PathBuf, String> {
+    let local = root.join("game").join("game_scarlett_master.exe");
+    if local.is_file() {
+        return Ok(local);
+    }
+    if let Ok(env_dir) = env::var("TEQUILA_GAME_DIR") {
+        let p = std::path::PathBuf::from(env_dir.trim());
+        let candidate = if p.is_file() { p } else { p.join("game_scarlett_master.exe") };
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Ok(saved) = fs::read_to_string(runner_dir.join("game_dir.txt")) {
+        let trimmed = saved.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            let candidate = if p.is_file() { p } else { p.join("game_scarlett_master.exe") };
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!(
+        "Game executable not found.\n\nExpected either:\n  {}\nor a valid game folder path saved in:\n  {}\n\nRun TEQUILA-Setup.exe to configure your game folder.",
+        local.display(),
+        runner_dir.join("game_dir.txt").display()
+    ))
+}
+
 fn ensure_series_s_gi_safeguard(data_dir: &Path) {
     let settings = data_dir.join("7952987A").join("settings.ini");
     let text = fs::read_to_string(&settings).unwrap_or_else(|_| "[picture]\r\n".to_owned());
@@ -91,16 +120,12 @@ fn run() -> Result<i32, String> {
         .parent()
         .ok_or_else(|| "Failed to resolve workspace root directory".to_owned())?;
 
-    let game_exe = root.join("game").join("game_scarlett_master.exe");
-    if !game_exe.is_file() {
-        return Err(format!("Game executable not found:\n{}", game_exe.display()));
-    }
-
     let runner_dir = root.join("runner");
+    let game_exe = resolve_game_exe(root, &runner_dir)?;
     let bin_dir = runner_dir.join("bin");
     let larp_exe = bin_dir.join("larp.exe");
     if !larp_exe.is_file() {
-        return Err(format!("Runner binary not found:\n{}", larp_exe.display()));
+        return Err(format!("TEQUILA runtime binary not found:\n{}", larp_exe.display()));
     }
 
     let cache_dir = runner_dir.join("cache");
@@ -297,7 +322,7 @@ fn main() {
         Ok(0) => {}
         Ok(code) => {
             show_error(
-                "GTA VI Launcher",
+                "TEQUILA Launcher",
                 &format!(
                     "The game exited unexpectedly (exit code {code}).\n\nCheck runner\\logs\\play.log for details."
                 ),
@@ -305,7 +330,7 @@ fn main() {
             std::process::exit(code);
         }
         Err(msg) => {
-            show_error("GTA VI Launcher", &msg);
+            show_error("TEQUILA Launcher", &msg);
             std::process::exit(1);
         }
     }
