@@ -298,13 +298,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let max_spares = if kind == Kind::CardTiles as usize {
-            1
-        } else if crate::host::host().is_some_and(|h| h.is_uma()) {
-            2
-        } else {
-            1
-        };
+        let max_spares = 1;
         let other_empty = || {
             pool.heaps
                 .iter()

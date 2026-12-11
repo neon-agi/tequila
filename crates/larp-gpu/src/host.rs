@@ -15138,6 +15138,31 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        if let Some(buffer) = crate::copyheaps::buffer_wb_l0(size, |heap, offset| {
+            let mut b: Option<ID3D12Resource> = None;
+            // SAFETY: placed WB L0 buffer with Enhanced Barriers UNDEFINED layout.
+            unsafe {
+                device
+                    .CreatePlacedResource2(
+                        heap,
+                        offset,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        &mut b,
+                    )
+                    .ok()?;
+            }
+            b
+        }) {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: persistent CPU mapping of live WB L0 placed buffer.
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() && !data.is_null() {
+                note_buffer("unordered access (UMA WB L0, packed)", &buffer, size);
+                return Some((buffer, data.cast()));
+            }
+        }
         crate::made::at("card buffer (WB L0)", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
