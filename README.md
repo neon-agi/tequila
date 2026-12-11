@@ -22,7 +22,7 @@ Built on top of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`amd-4.6
 2. Double-click **`TEQUILA-Setup.exe`** (native zero-dependency Windows GUI wizard):
    - **Auto-detects your GPU, L1/L0 VRAM, and Strix Halo UMA carveout** via DXGI and recommends the optimal preset.
    - **Links your existing game folder without copying 100+ GB** (writes the path to `runner\game_dir.txt`, or automatically uses `game\game_scarlett_master.exe` if placed inside the install folder).
-   - **Selects a verified preset:** `4K Quality (PortWatch Lab)`, `1440p Quality`, `1440p Performance`, `1080p Balanced`, or `Keep Existing settings.ini` (for upgrades).
+   - **Selects a verified preset:** `4K Quality (PortWatch Lab)`, `1440p Quality`, `1440p Performance`, `1080p Quality`, `1080p Balanced`, or `Keep Existing settings.ini` (for upgrades).
    - **Upgrade-safe:** Never overwrites `runner\data\7952987A\storage` saves or your warm `runner\cache\` shader cache; backs up `settings.ini` to `settings.ini.bak` when switching presets.
    - Optionally creates Desktop and Start Menu shortcuts.
 3. Launch via **`launch.exe`** (or your **TEQUILA** shortcut).

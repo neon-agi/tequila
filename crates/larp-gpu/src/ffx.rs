@@ -339,13 +339,26 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+fn default_fsr_folder() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let at = exe.parent()?;
+    [Some(at), at.parent().and_then(std::path::Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fsr"))
+        .find(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file())
+        .map(|d| d.to_string_lossy().into_owned())
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
     let folder = std::env::var("LARP_FSR_PATH")
         .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .or_else(default_fsr_folder)
+        .ok_or("LARP_FSR_PATH unset and no fsr\\amd_fidelityfx_loader_dx12.dll found beside the executable")?;
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect

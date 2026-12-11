@@ -1734,14 +1734,19 @@ impl Store {
     }
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
-/// not a number), as much as the card's budget leaves ([`Store::trim`]).
+const DEFAULT_UMA_KEPT_MIPS_MB: u64 = 512;
+
+/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set, 512 MiB
+/// on UMA APUs (preventing unified RAM exhaustion on standalone invocations)
+/// or as much as the card's budget leaves on discrete GPUs ([`Store::trim`]).
+/// `LARP_KEPT_MIPS_MB=none` (or `off` / `unlimited`) removes the cap on UMA.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        let is_uma = crate::host::host().is_some_and(|h| h.is_uma());
+        let cap = effective_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref(), is_uma);
         if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+            tracing::info!(mb = bytes >> 20, is_uma, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
         }
         cap
     })
@@ -1752,9 +1757,24 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
+fn effective_kept_cap(value: Option<&str>, is_uma: bool) -> Option<u64> {
+    if let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("none")
+            || raw.eq_ignore_ascii_case("off")
+            || raw.eq_ignore_ascii_case("unlimited")
+        {
+            return None;
+        }
+        if let Some(cap) = parse_kept_cap(Some(raw)) {
+            return Some(cap);
+        }
+    }
+    is_uma.then_some(DEFAULT_UMA_KEPT_MIPS_MB << 20)
+}
+
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{effective_kept_cap, parse_kept_cap};
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
@@ -1766,6 +1786,16 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn uma_defaults_to_512_mb_unless_overridden_or_disabled() {
+        assert_eq!(effective_kept_cap(None, true), Some(512 << 20));
+        assert_eq!(effective_kept_cap(Some(""), true), Some(512 << 20));
+        assert_eq!(effective_kept_cap(None, false), None);
+        assert_eq!(effective_kept_cap(Some("1024"), true), Some(1024 << 20));
+        assert_eq!(effective_kept_cap(Some("none"), true), None);
+        assert_eq!(effective_kept_cap(Some("unlimited"), true), None);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

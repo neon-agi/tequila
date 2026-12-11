@@ -405,7 +405,7 @@ fn detect_hardware() -> HardwareInfo {
     } else if is_strix_halo || dedicated_vram_mb >= 7_500 {
         PresetId::Quality1440p
     } else {
-        PresetId::Balanced1080p
+        PresetId::Quality1080p
     };
 
     let summary_line = format!(
@@ -446,15 +446,17 @@ enum PresetId {
     Quality4K,
     Quality1440p,
     Performance1440p,
+    Quality1080p,
     Balanced1080p,
     KeepExisting,
 }
 
 impl PresetId {
-    const ALL: [PresetId; 5] = [
+    const ALL: [PresetId; 6] = [
         PresetId::Quality4K,
         PresetId::Quality1440p,
         PresetId::Performance1440p,
+        PresetId::Quality1080p,
         PresetId::Balanced1080p,
         PresetId::KeepExisting,
     ];
@@ -462,9 +464,10 @@ impl PresetId {
     fn label(self) -> &'static str {
         match self {
             PresetId::Quality4K => "4K Quality (PortWatch Lab: 2560x1440 -> 3840x2160, FG Off)",
-            PresetId::Quality1440p => "1440p Quality (1712x960 -> 2560x1440, FG Off — 28-38 fps)",
-            PresetId::Performance1440p => "1440p Performance (1280x720 -> 2560x1440, FG Off — 36-42 fps)",
-            PresetId::Balanced1080p => "1080p Balanced (1120x624 -> 1920x1080, FG Off — 33-44 fps)",
+            PresetId::Quality1440p => "1440p Quality (1712x960 -> 2560x1440, FG Off — 30-40 fps)",
+            PresetId::Performance1440p => "1440p Performance (1280x720 -> 2560x1440, FG Off — 38-45 fps)",
+            PresetId::Quality1080p => "1080p Quality (1280x720 -> 1920x1080, FG Off — 31-47 fps)",
+            PresetId::Balanced1080p => "1080p Balanced (1120x624 -> 1920x1080, FG Off — 35-52 fps)",
             PresetId::KeepExisting => "Keep Existing settings.ini (Runtime Upgrade Only)",
         }
     }
@@ -474,6 +477,7 @@ impl PresetId {
             PresetId::Quality4K => Some("settings-4k-quality-portwatch.ini"),
             PresetId::Quality1440p => Some("settings-1440p-quality.ini"),
             PresetId::Performance1440p => Some("settings-1440p-performance.ini"),
+            PresetId::Quality1080p => Some("settings-1080p-quality.ini"),
             PresetId::Balanced1080p => Some("settings-1080p-balanced.ini"),
             PresetId::KeepExisting => None,
         }
@@ -482,9 +486,10 @@ impl PresetId {
     fn parse_cli(s: &str) -> Option<PresetId> {
         match s.trim().to_ascii_lowercase().as_str() {
             "4k" | "4k-quality" | "portwatch" => Some(PresetId::Quality4K),
-            "1440p" | "1440p-quality" => Some(PresetId::Quality1440p),
+            "1440p" | "2k" | "1440p-quality" | "2k-quality" => Some(PresetId::Quality1440p),
             "1440p-perf" | "1440p-performance" => Some(PresetId::Performance1440p),
-            "1080p" | "1080p-balanced" => Some(PresetId::Balanced1080p),
+            "1080p" | "1080p-quality" => Some(PresetId::Quality1080p),
+            "1080p-balanced" => Some(PresetId::Balanced1080p),
             "keep" | "upgrade" | "none" => Some(PresetId::KeepExisting),
             _ => None,
         }
@@ -554,7 +559,6 @@ fn resolve_preset_path(source_root: &Path, filename: &str) -> Option<PathBuf> {
     let candidates = [
         source_root.join("presets").join(filename),
         source_root.join("tequila").join("presets").join(filename),
-        source_root.join("larp-strixhalo").join("presets").join(filename),
     ];
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -946,7 +950,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA — AMD Strix Halo Direct-UMA Runtime Setup",
+                    hwnd, hinst, "STATIC", "TEQUILA v2.11.3 — AMD Strix Halo Direct-UMA Runtime Setup",
                     0, 0, 18, 14, 620, 26, 0, ui.font_title,
                 );
                 make_child(
@@ -1162,7 +1166,7 @@ fn run_gui(hw: HardwareInfo, source_root: PathBuf) -> i32 {
         let x = ((sx - win_w) / 2).max(40);
         let y = ((sy - win_h) / 2).max(40);
 
-        let title = to_wide("TEQUILA Setup — AMD Strix Halo Direct-UMA Runtime");
+        let title = to_wide("TEQUILA v2.11.3 Setup — AMD Strix Halo Direct-UMA Runtime");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1244,19 +1248,23 @@ fn main() {
                 match PresetId::parse_cli(&args[i]) {
                     Some(p) => preset = p,
                     None => {
-                        eprintln!("Unknown preset '{}'. Valid: 4k-quality, 1440p-quality, 1440p-performance, 1080p-balanced, keep", args[i]);
+                        eprintln!("Unknown preset '{}'. Valid: 4k-quality, 1440p-quality, 1440p-performance, 1080p-quality, 1080p-balanced, keep", args[i]);
                         std::process::exit(2);
                     }
                 }
             }
+            "--version" | "-v" => {
+                println!("TEQUILA-Setup v2.11.3");
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
-                println!("TEQUILA-Setup.exe — Native Windows Installer for TEQUILA");
+                println!("TEQUILA-Setup.exe v2.11.3 — Native Windows Installer for TEQUILA");
                 println!("Run with no arguments to launch the GUI wizard.");
                 println!("CLI flags:");
                 println!("  --probe                           Print detected GPU/VRAM/UMA/RAM info");
                 println!("  --install-dir <path>              Target TEQUILA install folder");
                 println!("  --game-dir <path>                 Optional existing game folder (zero-copy link)");
-                println!("  --preset <4k-quality|1440p-quality|1440p-performance|1080p-balanced|keep>");
+                println!("  --preset <4k-quality|1440p-quality|1440p-performance|1080p-quality|1080p-balanced|keep>");
                 println!("  --no-desktop-shortcut             Skip Desktop .lnk creation");
                 println!("  --no-start-menu                   Skip Start Menu .lnk creation");
                 println!("  --no-shortcuts                    Skip all shortcuts");

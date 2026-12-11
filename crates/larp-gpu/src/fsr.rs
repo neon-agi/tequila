@@ -233,22 +233,30 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = std::env::var("LARP_FSR_VERSION")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .and_then(|want| {
-            ffx::versions(ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
-        });
+    let (amd_gen, is_amd_uma) = crate::host::host().map_or((None, false), |h| {
+        let generation = h
+            .adapter_ids()
+            .filter(|&(vendor, _)| vendor == 0x1002)
+            .and_then(|(_, device)| crate::amdgen::generation(device));
+        (generation, h.is_amd() && h.is_uma())
+    });
+    let mut override_desc = wanted_fsr_version(
+        std::env::var("LARP_FSR_VERSION").ok().as_deref(),
+        amd_gen,
+        is_amd_uma,
+    )
+    .and_then(|want| {
+        ffx::versions(ffx::CREATE_UPSCALE)
+            .into_iter()
+            .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
+            .map(|(id, name)| {
+                tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION / RDNA pre-4 FP8 guard)");
+                ffx::OverrideVersion {
+                    header: Header::new(ffx::OVERRIDE_VERSION),
+                    version_id: id,
+                }
+            })
+    });
     if version.is_some() {
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;
@@ -456,6 +464,34 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     code
 }
 
+/// The FSR upscaler version prefix to request: explicit `LARP_FSR_VERSION`
+/// when set (`auto` / `default` lets FidelityFX pick the newest offered);
+/// otherwise `"3.1"` on pre-RDNA-4 AMD GPUs (`Rdna1`–`Rdna35` and AMD UMA
+/// APUs without RDNA 4 FP8 matrix cores) so Adrenalin 26.11+ never silently
+/// falls into FSR 4's slow FP8 software fallback on standalone runs.
+fn wanted_fsr_version(
+    env_var: Option<&str>,
+    amd_gen: Option<crate::amdgen::AmdGen>,
+    is_amd_uma: bool,
+) -> Option<String> {
+    if let Some(raw) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    let pre_rdna4 = matches!(
+        amd_gen,
+        Some(
+            crate::amdgen::AmdGen::Rdna1
+                | crate::amdgen::AmdGen::Rdna2
+                | crate::amdgen::AmdGen::Rdna3
+                | crate::amdgen::AmdGen::Rdna35
+        )
+    ) || (is_amd_uma && amd_gen != Some(crate::amdgen::AmdGen::Rdna4));
+    pre_rdna4.then(|| "3.1".to_owned())
+}
+
 /// The FSR part of the upscaler's report line (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) -> String {
@@ -470,4 +506,22 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod fsr_version_tests {
+    use super::wanted_fsr_version;
+    use crate::amdgen::AmdGen;
+
+    #[test]
+    fn pre_rdna4_defaults_to_fsr_31_and_rdna4_uses_newest() {
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna35), true).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna3), false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna2), false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, None, true).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna4), false), None);
+        assert_eq!(wanted_fsr_version(None, None, false), None);
+        assert_eq!(wanted_fsr_version(Some("3.1.6"), Some(AmdGen::Rdna4), false).as_deref(), Some("3.1.6"));
+        assert_eq!(wanted_fsr_version(Some("auto"), Some(AmdGen::Rdna35), true), None);
+    }
 }
