@@ -66,12 +66,17 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// A line is the key and the session it was last drawn in (`<key> <session>`);
 /// a line of the first builds has the key alone ([`drawn_list`]).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
-/// The most entries the drawn list keeps, the most recently drawn first: each
-/// kept pipeline holds its driver code in memory for the run (some 150 to 200
-/// KB of the host's and 70 KB of the card's each, measured on an RX 7800 XT).
-const DRAWN_CAP: usize = 6000;
-/// Sessions an entry of the drawn list stays without being drawn again.
-const DRAWN_AGE: u32 = 10;
+/// The most entries the drawn list keeps by default (`LARP_DRAWN_CAP` overrides),
+/// the most recently drawn first: each kept pipeline holds its driver code in
+/// memory for the run (some 150 to 200 KB of the host's and 70 KB of the card's
+/// each, measured on an RX 7800 XT; 12,000 keeps an entire multi-district open-world
+/// drive warm in ~1.5 GB while eliminating 1.8 ms/PSO synchronous render-thread
+/// blob deserialization hitches).
+const DRAWN_CAP: usize = 12_000;
+/// Sessions an entry of the drawn list stays without being drawn again by
+/// default (`LARP_DRAWN_AGE` overrides; 128 prevents short localized sessions
+/// from aging out other city districts' pipelines after 10 launches).
+const DRAWN_AGE: u32 = 128;
 /// The keys of the compute pipelines a dispatch asked for, a line each
 /// ([`note_dispatched`]): a `drawn` hold makes those first
 /// (`make::hold_drawn`). Appended to, never aged or capped: the title's
@@ -515,10 +520,18 @@ pub(crate) fn drawn() -> (HashSet<String>, u32) {
 fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
     static KEPT: OnceLock<(Vec<(String, u32)>, u32)> = OnceLock::new();
     KEPT.get_or_init(|| {
+        let cap = std::env::var("LARP_DRAWN_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DRAWN_CAP);
+        let age = std::env::var("LARP_DRAWN_AGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DRAWN_AGE);
         let text = super::blobs::dir()
             .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
             .unwrap_or_default();
-        drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
+        drawn_list(&text, cap, age)
     })
 }
 
@@ -770,7 +783,7 @@ mod tests {
         }
         let (kept, session) = drawn_list(&many, DRAWN_CAP, DRAWN_AGE);
         assert_eq!(kept.len(), DRAWN_CAP);
-        assert_eq!(session, 8);
+        assert_eq!(session, (2 + (DRAWN_CAP + 499) / 1000) as u32);
         let written: String = kept.iter().map(|(key, n)| format!("{key} {n}\n")).collect();
         let (again, session_again) = drawn_list(&written, DRAWN_CAP, DRAWN_AGE);
         assert_eq!(session_again, session);
