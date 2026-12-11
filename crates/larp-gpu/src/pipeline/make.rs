@@ -1229,6 +1229,51 @@ fn held_ms() -> u64 {
     HELD_FROM.get().map_or(0, |at| at.elapsed().as_millis() as u64)
 }
 
+/// Optional global-allocator purge hook (e.g. `mi_collect(true)`), registered by the binary.
+static ALLOCATOR_COLLECT: OnceLock<fn()> = OnceLock::new();
+
+pub(crate) fn on_allocator_collect(f: fn()) {
+    let _ = ALLOCATOR_COLLECT.set(f);
+}
+
+fn collect_allocator() {
+    if let Some(f) = ALLOCATOR_COLLECT.get() {
+        f();
+    }
+}
+
+/// Set once startup preloading (`wait_until_all_made` or `drawn` background drain)
+/// has finished so surplus compile workers retire, free their thread-local arenas,
+/// and avoid 16-thread driver compiler contention during gameplay.
+static POST_HOLD_SCALED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn after_hold_scaled() -> bool {
+    DRAWN_RELEASED.load(Ordering::Relaxed) || POST_HOLD_SCALED.load(Ordering::Relaxed)
+}
+
+fn finish_startup_preload(reason: &'static str) {
+    static PURGED: std::sync::Once = std::sync::Once::new();
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !POST_HOLD_SCALED.swap(true, Ordering::Relaxed) {
+            AVAILABLE.notify_all();
+        }
+    }
+    PURGED.call_once(|| {
+        let (shaders_purged, bytes_freed) = super::purge_startup_shader_bytes();
+        collect_allocator();
+        tracing::info!(
+            reason,
+            shaders_purged,
+            freed_mb = bytes_freed >> 20,
+            resident_mb = crate::host::private_resident() >> 20,
+            active_workers_cap = 1 + background_workers(),
+            "pipelines: startup shader/DXIL caches purged and surplus worker arenas returned to OS"
+        );
+    });
+}
+
 /// A `drawn` hold is over ([`hold_drawn`]): the workers take their roles
 /// after it ([`role`]).
 static DRAWN_RELEASED: AtomicBool = AtomicBool::new(false);
@@ -1280,6 +1325,9 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     if drawn {
+        if WAITING.load(Ordering::Relaxed) == 0 {
+            finish_startup_preload("render_phases_built_drawn");
+        }
         tracing::info!(
             queued_at_its_start = waiting,
             ms = began.elapsed().as_millis() as u64,
@@ -1294,6 +1342,7 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+    finish_startup_preload("render_phases_built");
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -1350,6 +1399,7 @@ fn progress() {
                     "pipelines: the rest is made, in the background since the title got its input \
                      (LARP_PIPELINE_HOLD=drawn)"
                 );
+                finish_startup_preload("drawn_background_drained");
             }
             let waiting = counted.load(Ordering::Relaxed);
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
@@ -1608,9 +1658,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
                 FIRST_WAITING.fetch_add(1, Ordering::Relaxed);
             }
         }
-        // After a `drawn` hold not every worker makes everything ([`role`]):
-        // one woken that may not take this would leave it waiting.
-        if DRAWN_RELEASED.load(Ordering::Relaxed) {
+        // Once post-hold worker scaling is active, not every worker makes everything
+        // ([`role`]): one woken that may not take this would leave it waiting.
+        if after_hold_scaled() {
             AVAILABLE.notify_all();
         } else {
             AVAILABLE.notify_one();
@@ -1623,7 +1673,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
+        let role = role(index, workers, background_workers(), after_hold_scaled());
         if role == Role::Leave {
             return None;
         }
@@ -1703,10 +1753,11 @@ fn workers() -> bool {
                         let asked = Instant::now();
                         let Some((p, of_rest)) = next(i, workers) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
+                            collect_allocator();
+                            tracing::debug!(worker = i, "host pipeline workers: one ends after startup hold");
                             return;
                         };
-                        let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
+                        let low = of_rest && after_hold_scaled();
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
                             lowest = None;
                         }
@@ -1994,6 +2045,7 @@ mod tests {
             container_len: 0,
             spilled: false,
             stored: std::sync::atomic::AtomicBool::new(true),
+            disk_span: OnceLock::new(),
             container: std::sync::Mutex::new(Vec::new()),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

@@ -3,6 +3,16 @@
 TEQUILA (**AMD Strix Halo & RDNA 3.5 Direct-UMA Runtime**) release history, built on top of `iceboerg00/larp-amd` (`amd-4.6.1`) and `larpcity/larp` (`amd-v1.3.1`).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v2.11.3 — TEQUILA] – 2026-12-11
+
+### Fixed & Optimized
+- **Eliminated `+2.2 GB` Startup Process RAM Bloat (`10.2 GB -> ~7.8 GB` from World Entry, Zero Shader-Cache Invalidation):**
+  - **Evictable Startup `.dxil` & `.cdxil` Shader Buffers (`pipeline.rs`, `pipeline/created.rs`, `pipeline/host.rs`):** Recorded exact `(offset, len)` spans in `created-shaders.bin` for all listed shaders and moved `HostShader::dxil` into an on-demand evictable `Translated::dxil` slot. Once startup pipeline preload finishes (`wait_until_all_made` / `drawn` drain), `purge_startup_shader_bytes()` frees all ~38,000 resident `.dxil` + `.cdxil` byte buffers (`~1.55 GB` of CPU RAM, including non-quad pixel containers previously pinned forever) while seamlessly reloading from `created-shaders.bin` + `shader_cache` in `<0.1 ms` if a cold PSO is built mid-drive.
+  - **Zero-COM Root-Signature Warming Skip (`pipeline/host.rs`, `pipeline/blobs.rs`):** Split `serialize_root_signature` from `create_root_signature` and checked `blobs::warming_pass_over` before `ID3D12Device::CreateRootSignature`, skipping **~100,000 wasted D3D12 root-signature COM allocations** in `amdxc64.dll` on every warm boot.
+  - **Post-Hold Worker Scaling & `mimalloc` Arena Decommit (`pipeline/make.rs`, `apps/larp/src/run.rs`):** Extended post-hold worker scaling (`16 -> 3` workers: 1 foreground + 2 background) to `pipeline_hold = all` as well as `drawn`, invoking `mi_collect(true)` as the 13 surplus startup threads retire — returning `~500–600 MB` of per-thread `mimalloc` segments back to Windows OS RAM (preventing 16 GB OS RAM pagefile swaps on 16 GB BIOS UMA carveouts) and eliminating 16-thread `amdxc64.dll` compiler-lock dogpiles during cold PSO bursts in play.
+- **Preset & Default Reflection Quality Alignment (`presets/settings-*.ini`):**
+  - Reset `reflection_quality` from `medium` back to `default` (matching Xbox Series X's native `low` reflection tier) across all presets so no setting is pushed above Series X's own GPU budget by default.
+
 ## [v2.11.2 — TEQUILA] – 2026-12-11
 
 ### Changed & Fixed

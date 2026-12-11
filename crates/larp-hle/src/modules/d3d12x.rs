@@ -44,7 +44,9 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 pub use larp_gpu::hud_layout::{
     enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
 };
-pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+pub use larp_gpu::pipeline::{
+    on_allocator_collect, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

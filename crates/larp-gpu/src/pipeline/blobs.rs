@@ -659,6 +659,17 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Whether a warming pass can skip creating `name` of `kind` (and creating its
+/// D3D12 root signature) because its cached blob is already on disk or queued.
+pub(crate) fn warming_pass_over(name: &str, kind: &str) -> bool {
+    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+        WARMING.set((true, true));
+        PASSED_OVER.fetch_add(1, Relaxed);
+        return true;
+    }
+    false
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -667,9 +678,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
+    if warming_pass_over(name, kind) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind_name = kind;

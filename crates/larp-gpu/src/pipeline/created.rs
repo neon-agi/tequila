@@ -472,9 +472,24 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+/// Reads a single stored shader container slice `[offset .. offset + len)` from
+/// `created-shaders.bin` on demand after startup containers have been purged from RAM.
+pub(crate) fn read_shader_span(offset: u64, len: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let dir = super::blobs::dir()?;
+    let mut file = std::fs::File::open(dir.join(SHADERS_FILE)).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a>(
+    HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>,
+    usize,
+);
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
@@ -482,12 +497,16 @@ impl<'a> ListedShaders<'a> {
         visit_shaders(bytes, |full, container| {
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
         });
-        Self(entries)
+        Self(entries, bytes.as_ptr() as usize)
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
+        let base = self.1;
         let (full, bytes, held) = self.0.get_mut(short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        let span = u32::try_from(bytes.len())
+            .ok()
+            .map(|len| ((bytes.as_ptr() as usize).saturating_sub(base) as u64, len));
+        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full, span)).clone())
     }
 }
 

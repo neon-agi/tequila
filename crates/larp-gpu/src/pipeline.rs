@@ -63,6 +63,9 @@ pub(crate) struct Shader {
     pub(crate) container_len: usize,
     pub(crate) spilled: bool,
     pub(crate) stored: std::sync::atomic::AtomicBool,
+    /// Byte `(offset, len)` inside `created-shaders.bin`, enabling on-demand
+    /// container & DXIL reload after startup RAM purge.
+    pub(crate) disk_span: OnceLock<(u64, u32)>,
     pub(crate) container: Mutex<Vec<u8>>,
     pub(crate) translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -95,18 +98,33 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
+/// Set once startup pipeline preloading completes and resident `.cdxil` / `.dxil`
+/// byte buffers have been purged (`purge_startup_shader_bytes`).
+static POST_HOLD_PURGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The shared container for `bytes` from a live title pipeline creation.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    shader_hashed_with(stage, bytes, blake3::hash(bytes), false)
+    shader_hashed_with(stage, bytes, blake3::hash(bytes), false, None)
 }
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 /// Called by `created::ListedShaders` for containers already stored on disk.
-fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    shader_hashed_with(stage, bytes, full, true)
+fn shader_hashed(
+    stage: &'static str,
+    bytes: &[u8],
+    full: blake3::Hash,
+    disk_span: Option<(u64, u32)>,
+) -> Arc<Shader> {
+    shader_hashed_with(stage, bytes, full, true, disk_span)
 }
 
-fn shader_hashed_with(stage: &'static str, bytes: &[u8], full: blake3::Hash, stored_on_disk: bool) -> Arc<Shader> {
+fn shader_hashed_with(
+    stage: &'static str,
+    bytes: &[u8],
+    full: blake3::Hash,
+    stored_on_disk: bool,
+    disk_span: Option<(u64, u32)>,
+) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let entry = shaders
         .get_or_insert_with(HashMap::new)
@@ -121,12 +139,16 @@ fn shader_hashed_with(stage: &'static str, bytes: &[u8], full: blake3::Hash, sto
                 container_len: bytes.len(),
                 spilled,
                 stored: std::sync::atomic::AtomicBool::new(stored_on_disk),
+                disk_span: OnceLock::new(),
                 container: Mutex::new(bytes.to_vec()),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
         })
         .clone();
+    if let Some(span) = disk_span {
+        let _ = entry.disk_span.set(span);
+    }
     if stored_on_disk {
         entry.mark_stored();
         entry.try_drop_container();
@@ -137,6 +159,10 @@ fn shader_hashed_with(stage: &'static str, bytes: &[u8], full: blake3::Hash, sto
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
+    /// Evictable DXIL bytecode (`HostShader::dxil` moved here after translation so
+    /// ~1.4 GB of cold DXIL blobs can be freed after startup PSO preload and
+    /// reloaded on demand from `shader_cache` only if a cold PSO needs them).
+    pub(crate) dxil: Mutex<Option<Arc<[u8]>>>,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -170,13 +196,28 @@ impl Shader {
         self.container.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn drop_container(&self) {
+    fn drop_container(&self) -> usize {
         let mut guard = self.container.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = std::mem::take(&mut *guard);
-        if !bytes.is_empty() {
+        let len = bytes.len();
+        if len > 0 {
             KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            KEPT[1].fetch_sub(len as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        len
+    }
+
+    /// Reads the console `.cdxil` container from memory if still resident, or
+    /// reloads its `[offset .. offset + len)` slice from `created-shaders.bin`.
+    fn load_container(&self) -> Option<Vec<u8>> {
+        {
+            let guard = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.is_empty() {
+                return Some(guard.clone());
+            }
+        }
+        let &(offset, len) = self.disk_span.get()?;
+        created::read_shader_span(offset, len)
     }
 
     pub(crate) fn try_drop_container(&self) {
@@ -186,12 +227,38 @@ impl Shader {
         let Some(translated) = self.translated.get() else {
             return;
         };
-        let needs_quad = self.stage == "pixel"
+        let can_reload = self.disk_span.get().is_some();
+        let needs_quad = !can_reload
+            && self.stage == "pixel"
             && translated.as_ref().is_some_and(|t| !t.replaced)
             && self.quad.get().is_none();
         if !needs_quad {
             self.drop_container();
         }
+    }
+
+    /// Returns the stage's DXIL bytecode, reloading it on demand from `shader_cache`
+    /// (and `shader_replace`) if startup RAM purge evicted `Translated::dxil`.
+    pub(crate) fn dxil(&self, quad: bool) -> Option<Arc<[u8]>> {
+        let t = if quad { self.quad_translated()? } else { self.translated()? };
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(bytes.clone());
+        }
+        let container = self.load_container()?;
+        let bytes: Arc<[u8]> = if quad {
+            Arc::from(crate::shader_cache::host_shader_quad_masked(&container).ok()?.dxil)
+        } else {
+            let mut host = match crate::shader_cache::host_shader(&container) {
+                Ok(h) => h,
+                Err(_) => untranslated(&container, &self.hash, self.stage)?.host,
+            };
+            let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut host);
+            Arc::from(host.dxil)
+        };
+        if !POST_HOLD_PURGED.load(std::sync::atomic::Ordering::Relaxed) {
+            *t.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.clone());
+        }
+        Some(bytes)
     }
 
     /// The translation, made on first use; a shader that does not
@@ -200,7 +267,7 @@ impl Shader {
         timed(
             &self.translated,
             || {
-                let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                let container = self.load_container().unwrap_or_default();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&container, false);
                 drop(zone);
@@ -245,7 +312,7 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -263,8 +330,10 @@ impl Shader {
                              since they met"
                         );
                     }
+                    let dxil_bytes = std::mem::take(&mut t.host.dxil);
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(dxil_bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    *t.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(dxil_bytes));
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -311,7 +380,9 @@ impl Shader {
                 }
                 drop(container);
                 if self.is_stored() || blobs::dir().is_none() {
-                    let keep_for_quad = self.stage == "pixel"
+                    let can_reload = self.disk_span.get().is_some();
+                    let keep_for_quad = !can_reload
+                        && self.stage == "pixel"
                         && done.as_ref().is_ok_and(|t| !t.replaced)
                         && self.quad.get().is_none();
                     if !keep_for_quad {
@@ -345,7 +416,7 @@ impl Shader {
                     return None;
                 }
                 let (done, first) = {
-                    let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                    let container = self.load_container()?;
                     let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                     let done = translate(&container, true);
                     drop(zone);
@@ -356,7 +427,9 @@ impl Shader {
                     self.drop_container();
                 }
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
+                        let dxil_bytes = std::mem::take(&mut t.host.dxil);
+                        *t.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(dxil_bytes));
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -431,16 +504,19 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_dxil = first.dxil(false)?;
+    let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
+    let dxil_arc: Arc<[u8]> = Arc::from(std::mem::take(&mut host.dxil));
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        dxil: Mutex::new(Some(dxil_arc)),
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -456,6 +532,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container_len: 0,
         spilled: false,
         stored: std::sync::atomic::AtomicBool::new(true),
+        disk_span: OnceLock::new(),
         container: Mutex::new(Vec::new()),
         translated,
         quad: OnceLock::new(),
@@ -516,6 +593,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         .unwrap_or_default();
     Translated {
         host,
+        dxil: Mutex::new(None),
         used,
         stores,
         stores_by_address,
@@ -1074,6 +1152,50 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// Evicts all reloadable `.cdxil` containers and `.dxil` byte buffers from
+/// `SHADERS` once startup pipeline preload completes, returning `(shaders_purged, bytes_freed)`.
+pub(crate) fn purge_startup_shader_bytes() -> (u64, u64) {
+    POST_HOLD_PURGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let list: Vec<Arc<Shader>> = {
+        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    };
+    let mut shaders_purged = 0u64;
+    let mut bytes_freed = 0u64;
+    for s in &list {
+        if s.disk_span.get().is_none() {
+            continue;
+        }
+        let mut freed = s.drop_container();
+        if let Some(Some(t)) = s.translated.get()
+            && let Some(dxil) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let len = dxil.len();
+            KEPT[3].fetch_sub(len as u64, std::sync::atomic::Ordering::Relaxed);
+            freed += len;
+        }
+        if let Some(Some(q)) = s.quad.get()
+            && let Some(dxil) = q.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            freed += dxil.len();
+        }
+        if freed > 0 {
+            shaders_purged += 1;
+            bytes_freed += freed as u64;
+        }
+    }
+    (shaders_purged, bytes_freed)
+}
+
+/// Registers an allocator collection hook (e.g. `mi_collect(true)`) invoked when
+/// surplus startup pipeline worker threads retire and after startup shader buffers purge.
+pub fn on_allocator_collect(f: fn()) {
+    make::on_allocator_collect(f);
 }
 
 /// Holds the calling title thread until every queued pipeline is made

@@ -20,6 +20,13 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    larp_hle::modules::d3d12x::on_allocator_collect(|| {
+        // SAFETY: flushes and decommits unused mimalloc thread-local & global segments back to the OS.
+        unsafe { mi_collect(true) };
+    });
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
