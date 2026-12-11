@@ -3,14 +3,15 @@
 // Dst=INV_SRC_ALPHA, Op=ADD, WriteMask=0x7 RGB, R16G16B16A16_FLOAT, DepthEnable=false).
 //
 // Preserves 100% of the console/translator NaN-safe legacy_mul, med3, and descriptor clamping
-// semantics while eliminating redundant 4K texture fetches, CBV loads, and 132.7 MB/frame of 4K
-// R16G16B16A16_FLOAT ROP read-modify-write blend bandwidth whenever blend alpha (`v401`) is 0:
+// semantics while eliminating redundant 4K texture fetches and CBV loads whenever blend alpha
+// (`v401`) is 0 — returning `float4(0,0,0,0)` rather than `discard` so RDNA 3.5 keeps
+// `DB_SHADER_CONTROL.KILL_ENABLE = 0` and uses RB+ hardware zero-alpha destination-read skip:
 //   1. Exact mask early-out: for any finite `v64 = v22 - 1` in `[-0.5, 0.5]`, `abs(v394) >= 0`
 //      implies `min(v64, abs(v394))` is in `[-0.5, 0.5]`, so `v401` is identically `0` regardless
-//      of depth or CBVs — `discard` immediately after `tex_mask`, before `raw_b0`, `cb1`, or
-//      `tex_depth`.
-//   2. Exact post-CoC early-out: whenever `!(v401 > 0)`, `discard` before `cb2`, `raw_a192`,
-//      blue-noise buffer, 4 bicubic `tex_blur` taps, and ROP alpha blend.
+//      of depth or CBVs — return `float4(0,0,0,0)` immediately after `tex_mask`, before `raw_b0`,
+//      `cb1`, or `tex_depth`.
+//   2. Exact post-CoC early-out: whenever `!(v401 > 0)`, return `float4(0,0,0,0)` before `cb2`,
+//      `raw_a192`, blue-noise buffer, and 4 bicubic `tex_blur` taps.
 //   3. `keep-translation-views`: decodes packed 2-bit raw-view shift directly from `t252` bits
 //      28..29 and scalarizes all uniform table/CBV reads via `WaveReadLaneFirst`.
 
@@ -93,7 +94,7 @@ float4 main(PSInput inp) : SV_Target0
     [branch]
     if (v64 >= -0.5f && v64 <= 0.5f)
     {
-        discard;
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
     ByteAddressBuffer raw_b0;
@@ -123,7 +124,7 @@ float4 main(PSInput inp) : SV_Target0
         [branch]
         if (!(v401 > 0.0f))
         {
-            discard;
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
     else
@@ -238,7 +239,7 @@ float4 main(PSInput inp) : SV_Target0
         [branch]
         if (!(v401 > 0.0f))
         {
-            discard;
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
 

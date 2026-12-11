@@ -1,2 +1,0 @@
-# Preserves packed 2-bit raw-view shifts and BYTES_IN_HEAP in t252.
-keep-translation-views
