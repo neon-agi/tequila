@@ -508,6 +508,18 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
+    /// Whether `self` enforces every synchronization and cache-visibility edge
+    /// that `other` enforces when both appear in the same `Barrier` call (after
+    /// [`Read::host_access`] has normalized access pairs).
+    fn subsumes(self, other: Global) -> bool {
+        let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
+        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -792,6 +804,36 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Removes duplicate and strictly subsumed global barriers within a single
+    /// `Barrier` call in place.
+    fn coalesce_globals(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if self.kept[..write].iter().any(|prev| prev.subsumes(g)) {
+                continue;
+            }
+            let mut keep = 0usize;
+            for i in 0..write {
+                if !g.subsumes(self.kept[i]) {
+                    self.kept[keep] = self.kept[i];
+                    keep += 1;
+                }
+            }
+            self.kept[keep] = g;
+            write = keep + 1;
+        }
+        self.kept.truncate(write);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -817,12 +859,14 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
+            // The twin is only read/written in UNORDERED_ACCESS (and its
+            // entry/exit copies); skip emitting a global barrier for non-UAV
+            // depth transitions (e.g. DEPTH_STENCIL_WRITE <-> SHADER_RESOURCE)
+            // that otherwise widen to ACCESS_COMMON full-GPU cache flushes.
+            if from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS {
+                self.take(Global { sync: r.sync, access: r.access });
+            }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
@@ -1083,6 +1127,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {

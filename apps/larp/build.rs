@@ -24,6 +24,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 fn main() {
@@ -115,10 +117,36 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    heap_size: Option<u32>,
+    rt_counts: bool,
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args([
+        "-nologo",
+        "-T",
+        profile,
+        "-E",
+        "main",
+        "-HV",
+        "2021",
+        "-enable-16bit-types",
+        "-O3",
+        "-Qstrip_reflect",
+        "-Qstrip_debug",
+    ]);
+    if let Some(size) = heap_size {
+        command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if rt_counts {
+        command.arg("-DLARP_RT_COUNTS=1");
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -144,10 +172,19 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let compiler = dxc();
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
+    if compiler.is_file() {
+        include = include.max(modified(&compiler));
+    }
+    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
+    let rt_counts_enabled = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
+    let rt_counts_stamp = repo.join("target").join(".shader-replace-rt-counts");
+    let rt_counts_tag = if rt_counts_enabled { "1" } else { "0" };
+    let rt_counts_changed = std::fs::read_to_string(&rt_counts_stamp).ok().as_deref() != Some(rt_counts_tag);
     let mut failed: Vec<String> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -171,13 +208,51 @@ fn replacements() {
             }
             continue;
         }
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
+        let uses_rt_counts = source.contains("LARP_RT_COUNTS") || source.contains("trace_shadow_rays.hlsli");
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        if !(uses_rt_counts && rt_counts_changed)
+            && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+        {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
-        }
+        jobs.push((
+            path.as_path(),
+            to,
+            profile,
+            uses_layout.then_some(1_000_000),
+            uses_rt_counts && rt_counts_enabled,
+        ));
+    }
+    if !jobs.is_empty() {
+        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
+        let next = AtomicUsize::new(0);
+        let compile_failed = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(from, ref to, profile, heap_size, rt_counts)) = jobs.get(index) else {
+                            break;
+                        };
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, rt_counts) {
+                            compile_failed.lock().unwrap().push((index, e));
+                        }
+                    }
+                });
+            }
+        });
+        let mut compile_failed = compile_failed.into_inner().unwrap();
+        compile_failed.sort_by_key(|(index, _)| *index);
+        failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if rt_counts_changed {
+        let _ = std::fs::write(&rt_counts_stamp, rt_counts_tag);
+    }
 }

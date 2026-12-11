@@ -724,14 +724,20 @@ pub fn locked(lock: Lock) {
     entry.openers += 1;
 }
 
+/// The registered buffer object of `crate::bufobj` that `lock` is on, whether
+/// it is still in the class or has already left it.
+fn lock_object_any(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
+    lock.resource
+        .and_then(|resource| crate::bufobj::at(resource.memory))
+        .or_else(|| crate::bufobj::holding(lock.ptr))
+}
+
 /// The buffer object of `crate::bufobj`'s class that `lock` is on: the
 /// object at the lock's resource's memory, else the one holding its
 /// pointer.
+#[allow(dead_code)]
 fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
-    let object = lock
-        .resource
-        .and_then(|resource| crate::bufobj::at(resource.memory))
-        .or_else(|| crate::bufobj::holding(lock.ptr))?;
+    let object = lock_object_any(lock)?;
     object.in_class().then_some(object)
 }
 
@@ -767,19 +773,28 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
-    // A buffer object of `crate::bufobj`: the whole object goes up from
-    // title memory, whether the lock's opening was seen or not; before its
-    // first use nothing does.
-    if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
-    {
-        crate::bufobj::lock_closing(&object);
-        let how = crate::shadow::object_written(&object);
-        crate::bufobj::closed(&object, how);
+    // Read locks never open an entry in `OPEN` (`locked` returns early for
+    // `mode == 1`), so unlocking one must not decrement or remove an active
+    // write lock at the same pointer.
+    if lock.mode == 1 {
         return;
     }
-    let Some(resource) = lock.resource else { return };
-    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+    // A buffer object of `crate::bufobj`: if still in the class, close its
+    // write lock and upload the whole object as before; if it left the class
+    // while a write lock was open, still balance its open-lock counter so
+    // `Object::lock_open()` does not remain stuck true.
+    if let Some(object) = lock_object_any(&lock) {
+        if object.in_class() {
+            crate::bufobj::lock_closing(&object);
+            let how = crate::shadow::object_written(&object);
+            crate::bufobj::closed(&object, how);
+            return;
+        }
+        if crate::bufobj::lock_closing_left(&object) {
+            return;
+        }
+    }
+    if lock.ptr.checked_add(lock.size).is_none() || !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
     let seen = {
@@ -796,9 +811,10 @@ pub fn unlocking(lock: Lock) {
             }
         }
     };
+    let Some(resource) = lock.resource else { return };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
