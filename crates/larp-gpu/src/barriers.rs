@@ -639,9 +639,12 @@ pub(crate) struct Read {
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
-    /// (`crate::host::HostList::stated`): its place in `copies`, and
-    /// whether the entry goes to a layout the title writes it in.
-    says: Vec<(usize, bool)>,
+    /// (`crate::host::HostList::stated`): its place in `copies`, whether
+    /// the entry goes to a layout the title writes it in, and whether the
+    /// target layout can modify or discard the depth texture itself (i.e.
+    /// writable or `UNDEFINED`, excluding `UNORDERED_ACCESS` which writes
+    /// the twin).
+    says: Vec<(usize, bool, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -881,7 +884,11 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        let target_layout = r.layout[1];
+        let written = written_layout(target_layout);
+        let depth_invalidated =
+            target_layout != LAYOUT_UNORDERED_ACCESS && (written || target_layout == LAYOUT_UNDEFINED);
+        self.says.push((at, written, depth_invalidated));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1145,8 +1152,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        for (texture, &(at, says, depth_invalidated)) in read.textures.iter().zip(&read.says) {
+            list.stated(&read.copies[at], texture.sub, texture.layout[1], says, depth_invalidated);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);

@@ -45,6 +45,7 @@ use windows::core::Interface;
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -198,11 +199,30 @@ const _: () = {
     assert!(std::mem::size_of::<Generate>() == 312);
 };
 
+/// Whether FSR 3.1+ frame generation runs its prepare + interpolation dispatches
+/// on the D3D12 async compute queue (`LARP_FSR_FG_ASYNC`, on by default when not
+/// using AMD's replacement swap chain proxy).
+pub(crate) fn async_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var("LARP_FSR_FG_ASYNC")
+            .ok()
+            .and_then(|v| match v.trim() {
+                "0" | "false" | "off" | "no" => Some(false),
+                "1" | "true" | "on" | "yes" => Some(true),
+                _ => None,
+            })
+            .unwrap_or(true)
+    });
+    enabled && !proxy()
+}
+
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
 pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
+        (async_compute_enabled(), ASYNC_WORKLOAD_SUPPORT),
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
@@ -265,6 +285,20 @@ mod tests {
             frame_geometry([2560, 1440], Some([3840, 2160]), Some(viewport)),
             ([3840, 2160], [492, 0, 2857, 2160])
         );
+    }
+
+    #[test]
+    fn default_non_proxy_flags_enable_async_workload_support() {
+        let f = flags(true, false, true, DXGI_FORMAT(28));
+        if async_compute_enabled() {
+            assert_ne!(f & ASYNC_WORKLOAD_SUPPORT, 0);
+        } else {
+            assert_eq!(f & ASYNC_WORKLOAD_SUPPORT, 0);
+        }
+        assert_ne!(f & DEPTH_INVERTED, 0);
+        assert_ne!(f & MOTION_VECTORS_AT_OUTPUT, 0);
+        assert_eq!(f & HIGH_DYNAMIC_RANGE, 0);
+        assert_ne!(flags(true, false, true, DXGI_FORMAT_R16G16B16A16_FLOAT) & HIGH_DYNAMIC_RANGE, 0);
     }
 }
 
@@ -724,7 +758,7 @@ impl Context {
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame, allow_async: bool) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let mut handle = self.handle;
@@ -743,7 +777,7 @@ impl Context {
             generation_callback: if onto { generation_callback as *const c_void } else { std::ptr::null() },
             generation_callback_context: if onto { self.handle } else { std::ptr::null_mut() },
             enabled: true,
-            allow_async: false,
+            allow_async: !onto && allow_async,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: own_flags,
             only_generated: false,

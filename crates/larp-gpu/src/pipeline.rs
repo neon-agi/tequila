@@ -152,6 +152,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// True when a replacement declared `keep-translation-views`, so its `.dxil`
+    /// decodes 2-bit raw-view shifts from `t252` directly like the translator.
+    pub(crate) keep_translation_views: bool,
 }
 
 impl Shader {
@@ -234,6 +237,8 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        t.keep_translation_views =
+                            t.replaced && crate::shader_replace::is_keep_translation_views(&self.hash, self.stage);
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -442,6 +447,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        keep_translation_views: false,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -508,7 +514,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        keep_translation_views: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the

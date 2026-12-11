@@ -705,6 +705,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     Some(&file.path)
 }
 
+    /// Whether this replacement keeps the translator's `slot_views` and packed
+    /// `t252` 2-bit raw-view shifts (`keep-translation-views` in `.views`).
+    pub fn is_keep_translation_views(hash: &str, stage: &str) -> bool {
+        file(hash, stage).is_some_and(|f| f.keep_translation_views)
+    }
+
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {

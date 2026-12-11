@@ -5347,7 +5347,7 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            let strip_shifts = t.replaced && !t.keep_translation_views && has_packed_shift(&built.words);
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5392,7 +5392,7 @@ impl State {
                         *w = word;
                     }
                 }
-                if t.replaced {
+                if t.replaced && !t.keep_translation_views {
                     strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
@@ -7673,5 +7673,32 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+
+    #[test]
+    fn keep_translation_views_preserves_packed_shifts_for_translator_overrides() {
+        let orig = vec![
+            pack_shift_into_word(42, 4),
+            pack_shift_into_word(84, 12),
+            larp_shader::emit::BYTES_IN_HEAP | 0x0010_0000,
+        ];
+        // Translator-emitted overrides (`keep-translation-views`) must keep bits 28..29 intact.
+        let mut kept = orig.clone();
+        let replaced = true;
+        let keep_translation_views = true;
+        if replaced && !keep_translation_views {
+            strip_table_words_shifts(&mut kept);
+        }
+        assert_eq!(kept, orig);
+        assert!(has_packed_shift(&kept));
+
+        // Hand-written HLSL overrides (`!keep_translation_views`) receive stripped slot words + t253.
+        let mut stripped = orig.clone();
+        let keep_translation_views = false;
+        if replaced && !keep_translation_views {
+            strip_table_words_shifts(&mut stripped);
+        }
+        assert!(!has_packed_shift(&stripped));
+        assert_eq!(stripped, vec![42, 84, larp_shader::emit::BYTES_IN_HEAP | 0x0010_0000]);
     }
 }

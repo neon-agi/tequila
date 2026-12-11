@@ -2463,11 +2463,26 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// Whether `Twin::colour` currently holds the exact bytes of every
+    /// subresource of this depth texture on this list (set after a whole-texture
+    /// `twin_in` or clean `twin_out`, cleared whenever the depth texture enters
+    /// a non-UAV writable/`UNDEFINED` layout or is written on this list).
+    twin_colour_synced: bool,
+    /// Whether the most recent barrier on this list placed the depth texture
+    /// itself into a writable or `UNDEFINED` (discard) layout.
+    depth_writable_layout: bool,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named {
+            _copy: copy.clone(),
+            last: 0,
+            seen: 0,
+            write: false,
+            twin_colour_synced: false,
+            depth_writable_layout: false,
+        }
     }
 }
 
@@ -9476,6 +9491,42 @@ impl Host {
         Ok(())
     }
 
+    /// Runs `list`, a closed `COMPUTE` list of frame generation's
+    /// (`crate::dlssfg`), on the async compute queue behind `wait_fence`
+    /// (`wait_value`) and signals `signal_fence` with `signal_value` behind it.
+    pub(crate) fn run_own_compute(
+        &self,
+        wait_fence: &ID3D12Fence,
+        wait_value: u64,
+        list: &ID3D12GraphicsCommandList,
+        signal_fence: &ID3D12Fence,
+        signal_value: u64,
+    ) -> windows::core::Result<()> {
+        // SAFETY: a closed compute list, our compute queue, and the caller's fences.
+        unsafe {
+            if wait_value != 0 {
+                self.queues[crate::queues::COMPUTE].Wait(wait_fence, wait_value)?;
+            }
+            self.queues[crate::queues::COMPUTE].ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.queues[crate::queues::COMPUTE].Signal(signal_fence, signal_value)?;
+        }
+        self.card_sent(crate::queues::COMPUTE);
+        Ok(())
+    }
+
+    /// Orders future graphics-queue work behind `fence` reaching `value`
+    /// (used when frame generation transitions async-compute outputs back to
+    /// graphics-only states on `queues::GRAPHICS`).
+    pub(crate) fn wait_own_graphics(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        if value != 0 {
+            // SAFETY: our graphics queue and the caller's fence.
+            unsafe {
+                self.queues[crate::queues::GRAPHICS].Wait(fence, value)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -10801,6 +10852,7 @@ impl HostList {
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
+        let host_write = legal & WRITE_STATES != 0;
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
@@ -10811,6 +10863,9 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if host_write {
+                n.twin_colour_synced = false;
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -10866,10 +10921,22 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    pub(crate) fn stated(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+        layout: u32,
+        written: bool,
+        depth_invalidated: bool,
+    ) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            n.write |= written;
+            n.depth_writable_layout = depth_invalidated;
+            if depth_invalidated {
+                n.twin_colour_synced = false;
+            }
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -11008,6 +11075,20 @@ impl HostList {
         true
     }
 
+    fn twin_skip_unasked() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_OPT_TWIN_SKIP_UNASKED")
+                .ok()
+                .and_then(|v| match v.trim() {
+                    "0" | "false" | "off" => Some(false),
+                    "1" | "true" | "on" => Some(true),
+                    _ => None,
+                })
+                .unwrap_or(true)
+        })
+    }
+
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
@@ -11017,9 +11098,38 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        let skip_unasked = Self::twin_skip_unasked();
+        if skip_unasked && !twin.colour_uav_bound() {
+            if twin.plane_uav_bound() {
+                self.holds_twin(twin);
+            }
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        let whole = sub == crate::barriers::WHOLE;
+        if skip_unasked && whole {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = named.get_mut(&key)
+                && n.twin_colour_synced
+            {
+                // Entering UAV invalidates our clean flag because shaders may
+                // now write `twin.colour`, while skipping the redundant copy in.
+                n.twin_colour_synced = false;
+                drop(named);
+                self.holds_twin(twin);
+                return;
+            }
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
+        }
+        // While in UNORDERED_ACCESS, shaders may modify `twin.colour`, so
+        // `twin_colour_synced` becomes true again only after a whole `twin_out`
+        // copies `twin.colour` back into a read-only `depth` layout.
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = named.get_mut(&key) {
+            n.twin_colour_synced = false;
         }
     }
 
@@ -11039,36 +11149,35 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let skip_unasked = {
-            static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("LARP_OPT_TWIN_SKIP_UNASKED")
-                    .ok()
-                    .and_then(|v| match v.trim() {
-                        "0" | "false" | "off" => Some(false),
-                        "1" | "true" | "on" => Some(true),
-                        _ => None,
-                    })
-                    .unwrap_or(true)
-            })
-        };
+        let skip_unasked = Self::twin_skip_unasked();
         let copy_colour = !skip_unasked || twin.colour_uav_bound();
         let draw_plane = !skip_unasked || twin.plane_uav_bound();
         if !copy_colour && !draw_plane {
             return;
         }
+        let key = std::sync::Arc::as_ptr(depth) as usize;
         if copy_colour {
             if !self.twin_copy(depth, twin, sub, false) {
                 return;
             }
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+            let whole = sub == crate::barriers::WHOLE;
+            // `twin.colour` and `depth` now hold identical bytes unless the
+            // target layout is writable/`UNDEFINED` or `record_plane_pass`
+            // overwrites a single-plane depth texture (`twin.through.is_none()`).
+            let plane_keeps_colour = !draw_plane || twin.through.is_some();
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let n = named.entry(key).or_insert_with(|| Named::of(depth));
+            n.twin_colour_synced = whole && plane_keeps_colour && !n.depth_writable_layout;
         } else if twin.through.is_some() && sub != crate::barriers::WHOLE {
             return;
         } else {
             self.holds_twin(twin);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            let n = named.entry(key).or_insert_with(|| Named::of(depth));
+            n.write = true;
+            n.twin_colour_synced = false;
         }
         if !draw_plane {
             return;

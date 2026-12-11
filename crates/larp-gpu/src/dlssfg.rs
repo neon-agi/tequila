@@ -80,8 +80,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12QueryHeap,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12QueryHeap,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
@@ -90,6 +90,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
@@ -831,14 +832,18 @@ struct Stamps {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
     at: *const u64,
-    /// The card's clock's ticks a second.
+    /// The graphics queue clock's ticks a second.
     ticks: u64,
+    /// The async compute queue clock's ticks a second (0: unavailable).
+    compute_ticks: u64,
 }
 
 impl Stamps {
     fn new(host: &Host) -> Option<Stamps> {
-        let count = STAMPED_LISTS as u32 * 2;
+        // First `STAMPED_LISTS` pairs for DIRECT lists, next `STAMPED_LISTS` pairs for COMPUTE lists.
+        let count = STAMPED_LISTS as u32 * 4;
         let ticks = host.queue_clock(crate::queues::GRAPHICS)?.1.max(1);
+        let compute_ticks = host.queue_clock(crate::queues::COMPUTE).map_or(0, |c| c.1);
         let mut heap: Option<ID3D12QueryHeap> = None;
         let mut back: Option<ID3D12Resource> = None;
         let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -863,15 +868,19 @@ impl Stamps {
                 .ok()?;
             back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
         }
-        Some(Stamps { heap: heap?, back: back?, at: at.cast_const().cast(), ticks })
+        Some(Stamps { heap: heap?, back: back?, at: at.cast_const().cast(), ticks, compute_ticks })
     }
 
-    /// The time list `index`'s last run took on the card, once it has run.
-    fn took_us(&self, index: usize) -> Option<u64> {
+    /// The time slot `index`'s last run took on the card, once it has run.
+    fn took_us(&self, index: usize, compute: bool) -> Option<u64> {
+        let freq = if compute { self.compute_ticks } else { self.ticks };
+        if freq == 0 {
+            return None;
+        }
         // SAFETY: two values of the mapped buffer, written by a run that
         // has finished.
         let (start, end) = unsafe { (self.at.add(2 * index).read_volatile(), self.at.add(2 * index + 1).read_volatile()) };
-        (start != 0 && end >= start).then(|| ((end - start) as u128 * 1_000_000 / u128::from(self.ticks)) as u64)
+        (start != 0 && end >= start).then(|| ((end - start) as u128 * 1_000_000 / u128::from(freq)) as u64)
     }
 }
 
@@ -958,16 +967,26 @@ struct Presenting {
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
     fence: ID3D12Fence,
-    /// The value last signalled behind a list of ours.
+    /// The value last signalled behind a DIRECT list of ours.
     sent: u64,
     lists: Vec<OwnList>,
+    /// Dedicated fence and command lists for async-compute FSR frame generation.
+    compute_fence: ID3D12Fence,
+    compute_sent: u64,
+    /// Latest `compute_fence` value that `queues::GRAPHICS` has not yet waited on.
+    compute_unwaited: u64,
+    compute_lists: Vec<OwnList>,
+    /// Pictures currently left in async-compute states (`generated` in `UAV`,
+    /// `kept` in `NON_PIXEL_SHADER_RESOURCE`) awaiting transition back to
+    /// `PICTURE_REST` on the next `DIRECT` list after `compute_fence`.
+    pictures_in_compute: Option<Arc<Pictures>>,
     stamps: Option<Stamps>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
-    /// Things lists of ours name, each until our fence passes its value.
-    retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// Things lists of ours name, each until both our graphics and compute fences pass their values.
+    retiring: Vec<(u64, u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -1014,12 +1033,18 @@ impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let compute_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
             fence,
             sent: 0,
             lists: Vec::new(),
+            compute_fence,
+            compute_sent: 0,
+            compute_unwaited: 0,
+            compute_lists: Vec::new(),
+            pictures_in_compute: None,
             stamps: Stamps::new(host),
             pictures: None,
             feature: None,
@@ -1036,14 +1061,28 @@ impl Presenting {
         })
     }
 
+    /// Transitions any pictures left in async-compute states (`UAV` /
+    /// `NON_PIXEL_SHADER_RESOURCE`) back to `PICTURE_REST` on an open `DIRECT`
+    /// `list` (caller must already have ordered `queues::GRAPHICS` behind
+    /// `compute_unwaited`).
+    unsafe fn restore_compute_pictures(pics: &Pictures, list: &ID3D12GraphicsCommandList) {
+        let mut barriers = Vec::with_capacity(pics.generated.len() + 1);
+        for g in &pics.generated {
+            barriers.push(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
+        }
+        barriers.push(transition(&pics.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST));
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
-    fn run(&mut self, host: &Host, kind: usize, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        // SAFETY: our fence.
+    fn run(&mut self, host: &Host, kind: Option<usize>, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        // SAFETY: our fences.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let compute_finished = unsafe { self.compute_fence.GetCompletedValue() };
+        self.retiring.retain(|(gfx, cmp, _)| *gfx > finished || *cmp > compute_finished);
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1073,7 +1112,7 @@ impl Presenting {
         // The list's last run has finished: its time on the card.
         let stamps = self.stamps.as_ref().filter(|_| index < STAMPED_LISTS);
         if let (Some(stamps), Some(was)) = (stamps, own.stamped.take())
-            && let Some(us) = stamps.took_us(index)
+            && let Some(us) = stamps.took_us(index, false)
         {
             STAMPED[was][0].fetch_add(1, Relaxed);
             STAMPED[was][1].fetch_add(us, Relaxed);
@@ -1087,14 +1126,14 @@ impl Presenting {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 let at = 2 * index as u32;
-                if let Some(stamps) = stamps {
+                if let (Some(stamps), Some(_)) = (stamps, kind) {
                     own.list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
                 }
                 record(&own.list);
-                if let Some(stamps) = stamps {
+                if let (Some(stamps), Some(k)) = (stamps, kind) {
                     own.list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at + 1);
                     own.list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at, 2, &stamps.back, u64::from(at) * 8);
-                    own.stamped = Some(kind);
+                    own.stamped = Some(k);
                 }
                 own.list.Close()?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
@@ -1113,9 +1152,91 @@ impl Presenting {
         }
     }
 
-    /// Keeps `thing` until the list of ours run last has finished.
+    /// Records `record` into a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list and submits
+    /// it on `queues::COMPUTE` behind `self.fence` reaching `wait_gfx`, signalling
+    /// `self.compute_fence` behind it so FSR frame generation overlaps the next
+    /// frame's graphics rasterization.
+    fn run_compute(
+        &mut self,
+        host: &Host,
+        wait_gfx: u64,
+        kind: Option<usize>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> bool {
+        // SAFETY: our compute fence.
+        let compute_finished = unsafe { self.compute_fence.GetCompletedValue() };
+        let index = match self.compute_lists.iter().position(|l| l.sent <= compute_finished) {
+            Some(i) => i,
+            None => {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<OwnList> {
+                        let allocator: ID3D12CommandAllocator =
+                            host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                        let list: ID3D12GraphicsCommandList =
+                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                        list.Close()?;
+                        Ok(OwnList { allocator, list, sent: 0, stamped: None })
+                    })()
+                };
+                match made {
+                    Ok(list) => {
+                        self.compute_lists.push(list);
+                        self.compute_lists.len() - 1
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "frame generation: no host compute list");
+                        return false;
+                    }
+                }
+            }
+        };
+        let own = &mut self.compute_lists[index];
+        let slot = STAMPED_LISTS + index;
+        let stamps = self.stamps.as_ref().filter(|s| index < STAMPED_LISTS && s.compute_ticks != 0);
+        if let (Some(stamps), Some(was)) = (stamps, own.stamped.take())
+            && let Some(us) = stamps.took_us(slot, true)
+        {
+            STAMPED[was][0].fetch_add(1, Relaxed);
+            STAMPED[was][1].fetch_add(us, Relaxed);
+            STAMPED[was][2].fetch_max(us, Relaxed);
+        }
+        // SAFETY: compute list's last run has finished; timestamp queries sit in dedicated `STAMPED_LISTS..2*STAMPED_LISTS` slots.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                let at = 2 * slot as u32;
+                if let (Some(stamps), Some(_)) = (stamps, kind) {
+                    own.list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
+                }
+                record(&own.list);
+                if let (Some(stamps), Some(k)) = (stamps, kind) {
+                    own.list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at + 1);
+                    own.list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at, 2, &stamps.back, u64::from(at) * 8);
+                    own.stamped = Some(k);
+                }
+                own.list.Close()?;
+                host.run_own_compute(&self.fence, wait_gfx, &own.list, &self.compute_fence, self.compute_sent + 1)
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                self.compute_sent += 1;
+                self.compute_unwaited = self.compute_sent;
+                own.sent = self.compute_sent;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: an async compute list of ours did not run");
+                false
+            }
+        }
+    }
+
+    /// Keeps `thing` until the lists of ours run last on both graphics and compute queues have finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retiring.push((self.sent, self.compute_sent, thing));
     }
 
     /// Puts one of our pictures into the swap chain's buffer on a list of
@@ -1145,9 +1266,18 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && viewport.is_none();
+        let unwaited = std::mem::replace(&mut self.compute_unwaited, 0);
+        if unwaited != 0 {
+            let _ = host.wait_own_graphics(&self.compute_fence, unwaited);
+        }
+        let post_compute_pics = self.pictures_in_compute.take();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, STAMP_SHOW, |list| {
+        let ran = self.run(host, Some(STAMP_SHOW), |list| {
+            if let Some(pics) = &post_compute_pics {
+                // SAFETY: ordered behind `compute_fence` above on `queues::GRAPHICS`.
+                unsafe { Self::restore_compute_pictures(pics, list) };
+            }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1230,8 +1360,11 @@ impl Presenting {
     /// never signals).
     fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        // SAFETY: our fences.
+        while (unsafe { self.fence.GetCompletedValue() } < self.sent
+            || unsafe { self.compute_fence.GetCompletedValue() } < self.compute_sent)
+            && Instant::now() < until
+        {
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1296,7 +1429,7 @@ impl Presenting {
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
-fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
+fn make_feature(list: Option<&ID3D12GraphicsCommandList>, made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the feature takes of the card is in no pool of the account:
@@ -1308,7 +1441,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     };
     memory("right before the frame generation feature is made");
     let of = match made.generator {
-        Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
+        Generator::Dlss => list.and_then(|l| make_ngx(l, picture, render)).map(Of::Ngx),
         Generator::Fsr => match crate::fsrfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags) {
             Ok(context) => Some(Of::Fsr(context)),
             Err(why) => {
@@ -1756,134 +1889,222 @@ fn queue_shown(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
-    let ran = p.run(host, STAMP_GENERATE, |list| {
-        if feature.is_none() {
-            made = Some(make_feature(list, wanted).map(Arc::new));
-            feature = made.clone().flatten();
-        }
-        // SAFETY: an open list of ours; the title's textures, read where
-        // the layouts they have hold a copy's read or bracketed to where
-        // one does (`crate::barriers::bracket`); our pictures and copies in
-        // their states of rest, which they are left in.
-        unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
+    let async_fsr = !amd_path && generator == Generator::Fsr && crate::fsrfg::async_compute_enabled();
+    if async_fsr && feature.is_none() {
+        // FSR context creation does not touch a command list (`Context::make`),
+        // so create it upfront before splitting pre-copy (DIRECT) and generate (COMPUTE).
+        made = Some(make_feature(None, wanted).map(Arc::new));
+        feature = made.clone().flatten();
+    }
+    let use_async_compute = async_fsr && matches!(feature.as_deref(), Some(Feature { of: Of::Fsr(_), .. }));
+    let unwaited_prev = std::mem::replace(&mut p.compute_unwaited, 0);
+    if unwaited_prev != 0 {
+        let _ = host.wait_own_graphics(&p.compute_fence, unwaited_prev);
+    }
+    let stale_compute_pics = p.pictures_in_compute.take();
+    let mut ran = p.run(
+        host,
+        if use_async_compute { None } else { Some(STAMP_GENERATE) },
+        |list| {
+            if let Some(pics) = &stale_compute_pics {
+                // SAFETY: ordered behind `unwaited_prev` above.
+                unsafe { Presenting::restore_compute_pictures(pics, list) };
             }
-            crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+            if !use_async_compute && feature.is_none() {
+                made = Some(make_feature(Some(list), wanted).map(Arc::new));
+                feature = made.clone().flatten();
             }
-            crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                if !to_write.is_empty() {
-                    list.ResourceBarrier(&to_write);
+            // SAFETY: an open list of ours; the title's textures, read where
+            // the layouts they have hold a copy's read or bracketed to where
+            // one does (`crate::barriers::bracket`); our pictures and copies in
+            // their states of rest, which they are left in (or handed to async compute).
+            unsafe {
+                let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                for plane in over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                    read.extend(there);
+                    unread.extend(from);
                 }
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let (Some(source), Some(copy)) = (&hudless, &pictures.proxy_hudless) {
-                    list.ResourceBarrier(&[
-                        transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                        transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                    ]);
-                    list.CopyResource(copy, source);
-                    list.ResourceBarrier(&[
-                        transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                        transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    ]);
-                } else if !amd_path && let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                crate::barriers::record_textures(list, &read);
+                list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(&pictures.kept, &shown.texture);
+                for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(ours, &plane.0.texture);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
                 }
-                match &feature.of {
-                    Of::Ngx(ngx) => {
-                        let evaluation = Evaluation {
-                            feature: ngx,
-                            pictures: &pictures,
-                            inputs: &inputs,
-                            view: &view,
-                            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
-                            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
-                            reset,
-                            count: each,
-                            hudless: hudless.as_ref(),
-                        };
-                        for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
-                            if !succeeded(result) {
-                                failure = Some(format!("an evaluation returned {result:#x}"));
-                                break;
+                crate::barriers::record_textures(list, &unread);
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                if let Some(feature) = &feature {
+                    let to_write: Vec<_> = pictures
+                        .generated
+                        .iter()
+                        .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                        .collect();
+                    if !to_write.is_empty() {
+                        list.ResourceBarrier(&to_write);
+                    }
+                    if use_async_compute {
+                        if let Some(hudless) = &hudless {
+                            list.ResourceBarrier(&[transition(
+                                hudless,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                        return;
+                    }
+                    // The colour without the interface, read by the evaluation
+                    // (ours, a copy's destination at rest).
+                    if let (Some(source), Some(copy)) = (&hudless, &pictures.proxy_hudless) {
+                        list.ResourceBarrier(&[
+                            transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                        list.CopyResource(copy, source);
+                        list.ResourceBarrier(&[
+                            transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                            transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        ]);
+                    } else if !amd_path && let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
+                    match &feature.of {
+                        Of::Ngx(ngx) => {
+                            let evaluation = Evaluation {
+                                feature: ngx,
+                                pictures: &pictures,
+                                inputs: &inputs,
+                                view: &view,
+                                clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+                                earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+                                reset,
+                                count: each,
+                                hudless: hudless.as_ref(),
+                            };
+                            for index in 1..=each {
+                                let result = evaluate(list, &evaluation, index);
+                                if !succeeded(result) {
+                                    failure = Some(format!("an evaluation returned {result:#x}"));
+                                    break;
+                                }
                             }
                         }
+                        Of::Fsr(context) => {
+                            let [right, up, forward, position] = view.axes();
+                            let frame = crate::fsrfg::Frame {
+                                swap_chain,
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: &pictures.kept,
+                                output: pictures.generated.first(),
+                                rect,
+                                format,
+                                render: inputs.render,
+                                jitter: inputs.jitter,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                fov: inputs.fov,
+                                frame_ms,
+                                reset,
+                                position,
+                                up,
+                                right,
+                                forward,
+                                hudless: if amd_path {
+                                    hudless.as_ref().and(pictures.proxy_hudless.as_ref())
+                                } else {
+                                    hudless.as_ref()
+                                },
+                            };
+                            failure = context.generate(list, &frame, false).err();
+                        }
                     }
-                    Of::Fsr(context) => {
-                        let [right, up, forward, position] = view.axes();
-                        let frame = crate::fsrfg::Frame {
-                            swap_chain,
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
-                            output: pictures.generated.first(),
-                            rect,
-                            format,
-                            render: inputs.render,
-                            jitter: inputs.jitter,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            fov: inputs.fov,
-                            frame_ms,
-                            reset,
-                            position,
-                            up,
-                            right,
-                            forward,
-                            hudless: if amd_path {
-                                hudless.as_ref().and(pictures.proxy_hudless.as_ref())
-                            } else {
-                                hudless.as_ref()
-                            },
-                        };
-                        failure = context.generate(list, &frame).err();
+                    let to_show: Vec<_> = pictures
+                        .generated
+                        .iter()
+                        .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                        .collect();
+                    if !to_show.is_empty() {
+                        list.ResourceBarrier(&to_show);
+                    }
+                    if !amd_path && let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
                     }
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                if !to_show.is_empty() {
-                    list.ResourceBarrier(&to_show);
-                }
-                if !amd_path && let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            }
+        },
+    );
+    if ran && use_async_compute && let Some(Feature { of: Of::Fsr(context), .. }) = feature.as_deref() {
+        let pre_gfx_sent = p.sent;
+        let compute_ran = p.run_compute(host, pre_gfx_sent, Some(STAMP_GENERATE), |cmp_list| {
+            let [right, up, forward, position] = view.axes();
+            let frame = crate::fsrfg::Frame {
+                swap_chain,
+                depth: &inputs.copies.depth,
+                vectors: &inputs.copies.vectors,
+                picture: &pictures.kept,
+                output: pictures.generated.first(),
+                rect,
+                format,
+                render: inputs.render,
+                jitter: inputs.jitter,
+                vectors_scale: inputs.vectors_scale,
+                planes: inputs.planes,
+                fov: inputs.fov,
+                frame_ms,
+                reset,
+                position,
+                up,
+                right,
+                forward,
+                hudless: hudless.as_ref(),
+            };
+            failure = context.generate(cmp_list, &frame, true).err();
+            // Transition `hudless` back to `COPY_DEST` directly on the compute list
+            // (`COPY_DEST` and `NON_PIXEL_SHADER_RESOURCE` are both compute-queue legal).
+            if let Some(hudless) = &hudless {
+                // SAFETY: open compute list and live `hudless` texture.
+                unsafe {
+                    cmp_list.ResourceBarrier(&[transition(
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
                 }
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+        });
+        p.pictures_in_compute = Some(pictures.clone());
+        if !compute_ran {
+            // Recover resource states on `queues::GRAPHICS` if compute submission failed.
+            if let Some(pics) = p.pictures_in_compute.take() {
+                let _ = p.run(host, None, |list| unsafe {
+                    Presenting::restore_compute_pictures(&pics, list);
+                    if let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
+                });
+            }
+            ran = false;
         }
-    });
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -2057,6 +2278,10 @@ fn present_on(swap_chain: &IDXGISwapChain3) {
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // Auto-reset event used to await async-compute FSR generation on the CPU
+    // BEFORE putting a `show` list onto `queues::GRAPHICS`, so `queues::GRAPHICS`
+    // runs the next frame's rasterization without stalling behind `compute_fence`.
+    let compute_event = unsafe { CreateEventW(None, false, false, None) }.ok();
     let mut presenting = held(&PRESENTING);
     loop {
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
@@ -2067,9 +2292,31 @@ fn pacer() {
                 if at > now {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
+                    let pending_compute = presenting
+                        .as_ref()
+                        .filter(|p| p.compute_unwaited != 0)
+                        .map(|p| (p.compute_fence.clone(), p.compute_unwaited));
                     // [`SHOWING`] first; what waits may have been let go
-                    // meanwhile.
+                    // meanwhile. Wait for async-compute completion outside all
+                    // locks so neither the title thread nor `queues::GRAPHICS` blocks.
                     drop(presenting);
+                    if let Some((cmp_fence, need)) = pending_compute {
+                        // SAFETY: live fence and our thread's own event handle.
+                        unsafe {
+                            if cmp_fence.GetCompletedValue() < need {
+                                if let Some(ev) = compute_event
+                                    && cmp_fence.SetEventOnCompletion(need, ev).is_ok()
+                                {
+                                    WaitForSingleObject(ev, 2000);
+                                } else {
+                                    let until = Instant::now() + Duration::from_secs(2);
+                                    while cmp_fence.GetCompletedValue() < need && Instant::now() < until {
+                                        std::thread::sleep(Duration::from_micros(200));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let showing = held(&SHOWING);
                     let mut presenting = held(&PRESENTING);
                     let chain = presenting.as_mut().and_then(|p| {
