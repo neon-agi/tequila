@@ -70,9 +70,24 @@ All runs measured on Xbox Series X mode, **FSR 3.1.6**, **GI Medium**, curated S
 
 *Additional verified 4K modes (16 GB UMA):* **4K Performance** (`1920×1088 → 3840×2160`): **`26.1–26.8 fps` native** / **`45.4–45.9 fps` with FSR 3.1.6 `2x FG`**. **4K Ultra Performance** (`1280×720 → 3840×2160`): **`31.1–38.2 fps` native**.
 
-### 2. 1440p Benchmarks (`2560×1440`, Native FG Off / `2x FG`)
-- **1440p FSR Quality (`1712×960 → 2560×1440`):** **`32.2–37.5 fps`** @ `3k–5.5k`, **`30.5–33.5 fps`** @ `5.5k–7.5k`, **`27.8–31.6 fps`** @ `7.5k–12.5k` ultra-dense downtown (`9.0–9.2 GB` `dxgi L1`); **`55+ fps` with `2x FG`**. *(Re-run on `v2.11.3` pending.)*
-- **1440p FSR Performance (`1280×720 → 2560×1440`):** **`35.7–39.5+ fps`** (`8.0–8.1 GB` `dxgi L1`).
+### 2. 1440p / 2K Benchmarks (`2560×1440`, `TEQUILA v2.11.3`, FG Off & `2x FG`, 16 GB BIOS UMA `L1`)
+
+#### 1440p FSR Quality (`1712×960 → 2560×1440`, FG Off — Matched Draw Buckets vs `v2.4.1`)
+
+| Draw Bucket | `v2.4.1` Baseline | **`v2.11.3` (TEQUILA)** | Highlights |
+| :--- | :---: | :---: | :--- |
+| **`<3,000` draws** | `35.7 fps` (`38.9` pk) | **`44.90 fps` (`18.1 ms` med)** | **`0.60 ms` med jitter**, **`0.50 ms` CPU prep** |
+| **`3,000–5,500` draws** | `32.2 fps` (`37.5` pk, `31.1 ms` med, `43.0 ms` p99) | **`35.53 fps` steady (`39.6` pk, `28.4 ms` med, `32.7 ms` p99)** | **`+3.3 fps` (`+10.3%`)**, **`-2.7 ms` med**, **`-10.3 ms` tighter p99**, **`1.13 / 4.08 ms` jitter** |
+| **`5,500–7,500` City Driving** | `30.5–32.0 fps` (`33.5` pk, `31.5–32.5 ms` med, `37.5–44.3 ms` p99) | **`33.90 fps` steady (`35.6` pk, `30.2 ms` med, `34.7 ms` p99)** | **`+1.9 to +3.4 fps`**, **`-2.8 to -9.6 ms` tighter p99**, **`1.10 / 4.83 ms` jitter** |
+| **`7,500–10,000` Dense City** | `27.6–27.8 fps` (`31.6` pk, `34.8–35.7 ms` med, `47.6 ms` p99) | **`30.88 fps` steady (`32.4` pk, `31.7 ms` med, `39.6 ms` p99)** | **Sustained `30+ fps` native (`30.3 fps` @ `9,998` draws!)**, **`+11.1%`**, **`-8.0 ms` tighter p99** |
+| **`10,000–11,053` Ultra-Dense** | `27.7–27.8 fps` (`35.3–36.0 ms` med, `42.3–43.3 ms` p99) | **`28.20 fps` (`34.9 ms` med, `39.3 ms` p99)** | **`-3.0 to -4.0 ms` p99**, **`0.40 / 3.00 ms` jitter**, **`1.40 ms` prep** (`0.13 ms/1k`!) |
+| **Memory Footprint** | `10.1–10.9 GB` RAM / `9.02–9.17 GB` `L1` | **`6.52–8.22 GB` settled RAM** / **`9.23–9.59 GB` `dxgi L1`** | **`-2.0 to -3.6 GB` RAM** (`9.01 GB` world-entry pk → `6.52 GB` settled), **`L0 = 0 MB`**, `0` swaps |
+
+*Additional verified 1440p modes (`TEQUILA v2.11.3`):*
+- **1440p FSR Balanced (`1488×832 → 2560×1440`, FG Off):** **`39.51 fps` steady (`42.2` pk, `25.0 ms` med, `30.6 ms` p99, `1.11 / 4.21 ms` jitter)** @ `3k–5.5k` (**`+7.2 fps` / `+22.3%` vs `v2.4.1`'s `32.3 fps`**, **`-13.5 ms` p99**); **`39.35 fps` (`41.7` pk, `28.9 ms` p99)** @ `<3k`.
+- **1440p FSR Ultra Quality (`1968×1104 → 2560×1440`, FG Off):** **`30.49 fps` steady (`33.7` pk, `32.5 ms` med, `37.2 ms` p99, `0.98 / 3.75 ms` jitter)** @ `3k–5.5k`, **`27.60 fps` (`34.6 ms` med, `43.4 ms` p99)** @ `7.3k`, **`24.80 fps`** @ `11.1k` ultra-dense.
+- **1440p FSR Ultra Performance (`848×480 → 2560×1440`, FG Off):** **`44.70 fps` steady (`45.9` pk, `22.2 ms` med, `27.9 ms` p99, `1.05 / 4.55 ms` jitter)** @ `3k–5.5k`.
+- **1440p FSR Quality + FSR 3.1.6 `2x FG` (`1712×960 → 2560×1440`):** **`55+ fps` presented**.
 
 ### 3. 1080p Benchmarks (`1920×1080`, `TEQUILA v2.11.3`, FG Off & `2x FG`, 16 GB BIOS UMA `L1`)
 
