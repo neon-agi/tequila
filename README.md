@@ -70,10 +70,27 @@ All runs measured on Xbox Series X mode, **FSR 3.1.6**, **GI Medium**, curated S
 
 *Additional verified 4K modes (16 GB UMA):* **4K Performance** (`1920×1088 → 3840×2160`): **`26.1–26.8 fps` native** / **`45.4–45.9 fps` with FSR 3.1.6 `2x FG`**. **4K Ultra Performance** (`1280×720 → 3840×2160`): **`31.1–38.2 fps` native**.
 
-### 2. 1440p & 1080p Benchmarks (Native FG Off / `2x FG`)
-- **1440p FSR Quality (`1712×960 → 2560×1440`):** **`32.2–37.5 fps`** @ `3k–5.5k`, **`30.5–33.5 fps`** @ `5.5k–7.5k`, **`27.8–31.6 fps`** @ `7.5k–12.5k` ultra-dense downtown (`9.0–9.2 GB` `dxgi L1`); **`55+ fps` with `2x FG`**.
+### 2. 1440p Benchmarks (`2560×1440`, Native FG Off / `2x FG`)
+- **1440p FSR Quality (`1712×960 → 2560×1440`):** **`32.2–37.5 fps`** @ `3k–5.5k`, **`30.5–33.5 fps`** @ `5.5k–7.5k`, **`27.8–31.6 fps`** @ `7.5k–12.5k` ultra-dense downtown (`9.0–9.2 GB` `dxgi L1`); **`55+ fps` with `2x FG`**. *(Re-run on `v2.11.3` pending.)*
 - **1440p FSR Performance (`1280×720 → 2560×1440`):** **`35.7–39.5+ fps`** (`8.0–8.1 GB` `dxgi L1`).
-- **1080p FSR Balanced (`1120×624 → 1920×1080`):** **`35.4 fps`** (`44.5` pk) @ `3k–5.5k`, **`33.5 fps`** @ `8k` / **`31.1 fps`** @ `10.1k`.
+
+### 3. 1080p Benchmarks (`1920×1080`, `TEQUILA v2.11.3`, FG Off & `2x FG`, 16 GB BIOS UMA `L1`)
+
+#### 1080p FSR Balanced (`1120×624 → 1920×1080`, FG Off — Matched Draw Buckets vs `v2.0.0`)
+
+| Draw Bucket | `v2.0.0` Baseline | **`v2.11.3` (TEQUILA)** | Highlights |
+| :--- | :---: | :---: | :--- |
+| **`<3,000` draws** | — | **`50.97 fps` (`51.9` pk, `21.4 ms` med)** | **`25.6 ms` p99**, **`0.83 / 2.40 ms` jitter**, **`1.17 ms` CPU prep** |
+| **`3,000–5,500` draws** | `35.4 fps` (`44.5` pk, `28.7 ms` med, `35.3 ms` p99) | **`44.51 fps` (`52.5` pk, `22.4 ms` med, `27.1 ms` p99)** | **`+9.1 fps` (`+25.7%`)**, **`-6.3 ms` med**, **`-8.2 ms` p99**, **`-58%` p95 jitter** (`0.98 / 3.33 ms`) |
+| **`5,500–7,500` City Driving** | `32.9 fps` (`37.3` pk, `28.9 ms` med, `38.5 ms` p99) | **`38.87 fps` (`43.3` pk, `25.6 ms` med, `30.4 ms` p99)** | **`+6.0 fps` (`+18.1%`)**, **`-8.1 ms` p99**, **`-47%` p95 jitter** (`1.20 / 3.71 ms`), **`1.81 ms` prep** (`0.28 ms/1k`) |
+| **`7,500–10,000` Dense City** | `33.5 fps` (`31.5 ms` med, `45.6 ms` p99, `2.78 ms` prep) | **`36.38 fps` steady (`40.0` pk, `27.3 ms` med, `31.9 ms` p99)** | **`-13.7 ms` tighter p99**, **`-51%` p95 jitter** (`1.17 / 3.64 ms`), **`1.71 ms` prep** (`0.19 ms/1k`, **`-39%`**) |
+| **`10,000–11,620` Ultra-Dense** | `31.1 fps` @ `10.1k` | **`34.75 fps` steady (`35.9` pk, `27.3 ms` med, `31.8 ms` p99)** | **`+3.65 fps`** at heavier `10.8k–11.6k` draws, **`0.85 / 2.70 ms` jitter**, **`0.15 ms/1k` CPU prep** |
+| **Memory Footprint** | `9.58–10.97 GB` RAM | **`8.19–9.39 GB` RAM** / **`8.54–9.14 GB` `dxgi L1`** | **`923 MB` startup DXIL purged** (`5.45 GB` post-boot resident), **`L0 = 0 MB`**, `0` pagefile swaps |
+
+*Additional verified 1080p modes (`TEQUILA v2.11.3`):*
+- **1080p FSR Quality (`1280×720 → 1920×1080`, FG Off):** **`42.16–42.53 fps` (`47.2` pk, `23.9 ms` med, `31.0 ms` p99)** @ `3k–5.5k`, **`38.07 fps` (`43.4` pk, `31.0 ms` p99)** @ `5.5k–7.5k`, **`33.43 fps` (`37.7` pk, `34.6 ms` p99)** @ `7.5k–10k`, **`30.58 fps`** @ `10k–13.1k`.
+- **1080p FSR Quality + FSR 3.1.6 `2x FG` (`1280×720 → 1920×1080`):** **`74.9–87.1 fps` presented** (`37.4–43.1` base fps @ `3.4k–4.5k` draws, **`11.8–13.5 ms` median, `13.5–15.8 ms` p95, `0` dropped / `0` late frames**).
+- **1080p FSR Ultra Quality (`1472×832 → 1920×1080`, FG Off):** **`39.63 fps` steady (`42.0` pk, `26.1 ms` med, `31.8 ms` p99)** @ `3k–5.5k`, **`30.70 fps` steady (`33.1` pk, `32.0 ms` med, `38.7 ms` p99)** @ `9.1k` dense city.
 
 ---
 
@@ -89,7 +106,7 @@ TEQUILA automatically scales its memory caps and geometry placement (`cardmem::u
 
 ---
 
-## TEQUILA Architecture & Optimizations (`v2.0.0` → `v2.11.0`)
+## TEQUILA Architecture & Optimizations (`v2.0.0` → `v2.11.3`)
 
 ### 1. Direct Strix Halo UMA Memory Engine
 - **Lock-Free Parallel Direct `GPU_UPLOAD` Fed Graphics Heap (`LARP_UMA_DIRECT_HEAP=1`):** Maps the `174 MB` fed heap persistently for all 12 Zen 5 cores (`_mm_sfence()`), eliminating ~11,457 `CopyBufferRegion`s/frame and cutting copy-queue GPU stalls by **`-92%`**.
@@ -110,6 +127,8 @@ TEQUILA automatically scales its memory caps and geometry placement (`cardmem::u
 - **Graphics Submission Coalescing (`LARP_OPT_COALESCE_PARTS=1`, `LARP_OPT_COALESCE_EXEC=1`):** Merges cut submission parts and texture/mip pre-lists (`no wait put on the queue` cut `-38%` to `-68%`).
 - **Multi-District Warm PSO Retention (`DRAWN_CAP = 12,000`, `DRAWN_AGE = 128` sessions):** Keeps visited city districts' graphics PSOs warm across launches instead of aging them out after 10 sessions (`-78%` dense-city CPU `preparing`).
 - **GPU-Completion Present Pacing (`LARP_OPT_PACE_PRESENT=1`) & Blocking `FLIP` Even-Pacing:** Submits 100% of Frame `N` + backbuffer copy to D3D12 first (zero GPU bubble), then waits on `LINE_LANDED` for Frame `N-1`'s flight before flipping `Present` (`-51%` median jitter at `3k–5.5k`, `-6` to `-9 ms` tighter p99).
+- **Startup Shader/DXIL Purge, Zero-COM Warming Skip & Worker Arena Decommit (`v2.11.3`):** Frees all ~19,068 reloadable `.dxil`/`.cdxil` buffers after startup preload (`5.45 GB` post-boot resident RAM, on-demand `<0.1 ms` disk-span reload), skips ~100,000 wasted `CreateRootSignature` driver calls on warm boots, and retires surplus compile workers (`16 -> 3`) with `mi_collect(true)`.
+- **Zero-Spike Off-Present F9 Overlay, Clean AMD-Only F10 Menu & Modern KB+M (`v2.11.0`–`v2.11.2`):** Offloads F9 full telemetry + applied-settings rendering to a 2 Hz background thread, keeps F10 `Settings` focused strictly on 12 AMD essentials + live `Controls` right-stick (`I/K/J/L`) and `Mouse1`–`Mouse5` rebinding, world-map mouse pan/zoom, and auto-switching button prompts.
 
 ---
 
@@ -139,7 +158,7 @@ rustc --edition 2024 -C opt-level=3 -C target-cpu=znver5 -C strip=symbols -D war
 rustc --edition 2024 -C opt-level=3 -C strip=symbols -D warnings installer\main.rs -o ..\TEQUILA-Setup.exe
 
 # 3. Package clean distributable ZIP (zero game files, saves, logs, or caches)
-powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v2.10.1
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v2.11.3
 ```
 
 ---
