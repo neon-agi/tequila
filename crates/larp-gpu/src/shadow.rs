@@ -142,9 +142,12 @@ pub(crate) struct Shadow {
     /// subsequent updates write changed bytes directly without `copy_queue`.
     direct_uploaded: bool,
     /// Whether a non-readback taken ring buffer's copy is persistently CPU-mapped
-    /// in `D3D12_HEAP_TYPE_GPU_UPLOAD` memory (`data` non-null) so `taken_written`
-    /// writes directly without `copy_queue`.
+    /// in `CUSTOM WRITE_BACK L0` or `GPU_UPLOAD` memory (`data` non-null) so
+    /// `taken_written` writes directly without `copy_queue`.
     direct_taken: bool,
+    /// True when `direct_taken` is backed by `CUSTOM WRITE_BACK L0` (cached CPU
+    /// reads for AVX-512 `diff_copy_wb` so unchanged ring bytes are never touched).
+    direct_taken_wb: bool,
     /// Serializes direct CPU writes to this copy when two threads touch the same
     /// buffer concurrently (e.g., `tex_unlock` vs open-lock submit).
     direct_lock: Mutex<()>,
@@ -1441,9 +1444,9 @@ static ZEROCOPY_BUFOBJ_WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]
 /// the last frame line (count, scanned bytes, changed bytes written,
 /// zero-scratch direct count, elapsed microseconds).
 static DIRECT_BUFOBJ_WRITES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// Direct-mapped UMA `GPU_UPLOAD` `taken` ring updates since the last frame
-/// line (count, bytes, elapsed microseconds).
-static DIRECT_TAKEN_WRITES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Direct-mapped UMA `WB L0` / `GPU_UPLOAD` `taken` ring updates since the last
+/// frame line (count, scanned bytes, changed bytes written, elapsed microseconds).
+static DIRECT_TAKEN_WRITES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Maximum byte length of a first-use upload written directly under `BUFFERS`
 /// write lock (~15 us at 29 GB/s); larger objects use `first_sends`.
@@ -1653,14 +1656,15 @@ pub(crate) fn uma_direct_line(frames: f64) {
     let zn = ZEROCOPY_BUFOBJ_WRITES[0].swap(0, Ordering::Relaxed);
     let zb = ZEROCOPY_BUFOBJ_WRITES[1].swap(0, Ordering::Relaxed);
     let tn = DIRECT_TAKEN_WRITES[0].swap(0, Ordering::Relaxed);
-    let tb = DIRECT_TAKEN_WRITES[1].swap(0, Ordering::Relaxed);
-    let tu = DIRECT_TAKEN_WRITES[2].swap(0, Ordering::Relaxed);
+    let ts = DIRECT_TAKEN_WRITES[1].swap(0, Ordering::Relaxed);
+    let tw = DIRECT_TAKEN_WRITES[2].swap(0, Ordering::Relaxed);
+    let tu = DIRECT_TAKEN_WRITES[3].swap(0, Ordering::Relaxed);
     if bn == 0 && zn == 0 && tn == 0 {
         return;
     }
     let direct_pct = if bn > 0 { (bd as f64 / bn as f64) * 100.0 } else { 0.0 };
     tracing::info!(
-        "uma direct writes per frame (LARP_CARD_TIMES): bufobj zero-copy {:.1} calls ({:.2} MB skipped, 0.00 ms CPU), bufobj WB L0 {:.1} calls ({:.2} ms CPU, {:.0}% zero-scratch, {:.2} MB scanned -> {:.2} MB changed written), taken GPU_UPLOAD {:.1} calls ({:.2} ms CPU, {:.2} MB); 0 copy-queue transfers",
+        "uma direct writes per frame (LARP_CARD_TIMES): bufobj zero-copy {:.1} calls ({:.2} MB skipped, 0.00 ms CPU), bufobj WB L0 {:.1} calls ({:.2} ms CPU, {:.0}% zero-scratch, {:.2} MB scanned -> {:.2} MB changed written), taken WB L0 {:.1} calls ({:.2} ms CPU, {:.2} MB scanned -> {:.2} MB changed written); 0 copy-queue transfers",
         zn as f64 / frames,
         zb as f64 / 1e6 / frames,
         bn as f64 / frames,
@@ -1670,7 +1674,8 @@ pub(crate) fn uma_direct_line(frames: f64) {
         bw as f64 / 1e6 / frames,
         tn as f64 / frames,
         tu as f64 / 1e3 / frames,
-        tb as f64 / 1e6 / frames,
+        ts as f64 / 1e6 / frames,
+        tw as f64 / 1e6 / frames,
     );
 }
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2277,6 +2282,7 @@ impl Shadow {
             uploaded: None,
             direct_uploaded: false,
             direct_taken: false,
+            direct_taken_wb: false,
             direct_lock: Mutex::new(()),
             direct_watch_since: AtomicU64::new(0),
             decommit_after_first: AtomicBool::new(false),
@@ -2336,23 +2342,41 @@ impl Shadow {
         let mut slab = None;
         let mut data = std::ptr::null_mut();
         let mut direct_taken = false;
+        let mut direct_taken_wb = false;
         let buffer = match pooled {
             Some(buffer) => buffer,
             None if is_taken && readback.is_none() && h.uma_direct_taken() => {
-                // Non-readback taken ring buffers on UMA: place in `GPU_UPLOAD`
+                // Non-readback taken ring buffers on UMA: prefer `CUSTOM WRITE_BACK L0`
                 // via Enhanced Barriers (`CreatePlacedResource2` / `CreateCommittedResource3`
-                // with `UNDEFINED` layout) so `taken_written` writes directly without
-                // staging or `copy_queue`.
-                let mapped = crate::copyheaps::buffer_gpu_upload(size, |heap, offset| {
+                // with `UNDEFINED` layout) so `taken_written` uses Zen 5 AVX-512 `diff_copy_wb`
+                // and only writes changed ring bytes (falling back to `GPU_UPLOAD` if refused).
+                let mapped_wb = crate::copyheaps::buffer_wb_l0(size, |heap, offset| {
                     h.owned_title_buffer(size, Some((heap, offset)))
                 })
                 .and_then(|buf| {
                     let mut p = std::ptr::null_mut();
-                    // SAFETY: placed in a live `GPU_UPLOAD` heap; persistent CPU map.
+                    // SAFETY: placed in a live `WB L0` heap; persistent CPU map.
                     unsafe { buf.Map(0, None, Some(&mut p)) }.ok()?;
                     (!p.is_null()).then_some((buf, p.cast::<u8>()))
                 })
-                .or_else(|| h.owned_title_gpu_upload_buffer(size));
+                .or_else(|| h.owned_title_wb_l0_buffer(size));
+
+                let mapped = match mapped_wb {
+                    Some(pair) => {
+                        direct_taken_wb = true;
+                        Some(pair)
+                    }
+                    None => crate::copyheaps::buffer_gpu_upload(size, |heap, offset| {
+                        h.owned_title_buffer(size, Some((heap, offset)))
+                    })
+                    .and_then(|buf| {
+                        let mut p = std::ptr::null_mut();
+                        // SAFETY: placed in a live `GPU_UPLOAD` heap; persistent CPU map.
+                        unsafe { buf.Map(0, None, Some(&mut p)) }.ok()?;
+                        (!p.is_null()).then_some((buf, p.cast::<u8>()))
+                    })
+                    .or_else(|| h.owned_title_gpu_upload_buffer(size)),
+                };
                 match mapped {
                     Some((buf, ptr)) => {
                         data = ptr;
@@ -2398,6 +2422,7 @@ impl Shadow {
         shadow.slab = slab;
         shadow.taken = is_taken;
         shadow.direct_taken = direct_taken;
+        shadow.direct_taken_wb = direct_taken_wb;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -4227,19 +4252,46 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
     DIRECT_BUFOBJ_WRITES[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
-/// Direct-writes a non-readback `taken` ring buffer (`GPU_UPLOAD`) from title
-/// memory into its persistent CPU mapping, skipping staging and `copy_queue`.
+/// Direct-writes a non-readback `taken` ring buffer (`CUSTOM WRITE_BACK L0` with
+/// Zen 5 AVX-512 `diff_copy_wb`, or `GPU_UPLOAD` fallback) from title memory into
+/// its persistent CPU mapping, skipping staging, `copy_queue`, and redundant writes.
 fn direct_taken_upload(shadow: &Shadow, why: Upload) {
+    const CHUNK: usize = 16 << 10;
     let began = std::time::Instant::now();
     let _guard = shadow.direct_lock.lock().unwrap_or_else(|e| e.into_inner());
     let n = shadow.len as usize;
-    // SAFETY: `shadow.data` is a live persistent `GPU_UPLOAD` mapping of at
-    // least `n` bytes, serialized by `shadow.direct_lock`.
+    let start = shadow.start as usize;
+    // SAFETY: `shadow.data` is a live persistent `WB L0` or `GPU_UPLOAD` mapping of
+    // at least `n` bytes, serialized by `shadow.direct_lock`.
     let dst = unsafe { std::slice::from_raw_parts_mut(shadow.data, n) };
-    if !crate::host::read_title(shadow.start as *const u8, dst) {
-        dst.fill(0);
-    }
-    wc_flush();
+    let written = if shadow.direct_taken_wb {
+        if crate::regions::in_committed_heap(start, n) {
+            // SAFETY: `in_committed_heap` guarantees committed `PAGE_READWRITE` RAM.
+            let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
+            diff_copy_wb(dst, src)
+        } else {
+            let mut buf = [0u8; CHUNK];
+            let mut written = 0usize;
+            let mut off = 0usize;
+            while off < n {
+                let step = (n - off).min(CHUNK);
+                let slice = &mut buf[..step];
+                if !crate::host::read_title((start + off) as *const u8, slice) {
+                    slice.fill(0);
+                }
+                written += diff_copy_wb(&mut dst[off..off + step], slice);
+                off += step;
+            }
+            written
+        }
+    } else {
+        if !crate::host::read_title(shadow.start as *const u8, dst) {
+            dst.fill(0);
+        }
+        wc_flush();
+        n
+    };
+    std::sync::atomic::fence(Ordering::Release);
     if !matches!(why, Upload::Readback) {
         let i = why as usize * 2;
         OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
@@ -4247,7 +4299,8 @@ fn direct_taken_upload(shadow: &Shadow, why: Upload) {
     }
     DIRECT_TAKEN_WRITES[0].fetch_add(1, Ordering::Relaxed);
     DIRECT_TAKEN_WRITES[1].fetch_add(shadow.len, Ordering::Relaxed);
-    DIRECT_TAKEN_WRITES[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    DIRECT_TAKEN_WRITES[2].fetch_add(written as u64, Ordering::Relaxed);
+    DIRECT_TAKEN_WRITES[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:

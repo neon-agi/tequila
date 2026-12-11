@@ -66,9 +66,9 @@ unsafe extern "C" {
 /// 32 MiB blocks halve fragmented free-block slack across the 3 `d3d12ma` pools
 /// (`681 MB` streamed free in Run 13) and release empty blocks back sooner.
 pub(crate) const BLOCK: u64 = 64 << 20;
-const BLOCK_UMA: u64 = 32 << 20;
+const BLOCK_UMA: u64 = 16 << 20;
 
-fn block_bytes(host: &crate::host::Host) -> u64 {
+pub(crate) fn block_bytes(host: &crate::host::Host) -> u64 {
     if host.is_uma() { BLOCK_UMA } else { BLOCK }
 }
 

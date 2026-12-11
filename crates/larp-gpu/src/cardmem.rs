@@ -125,6 +125,9 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
+        if crate::host::host().is_some_and(|h| h.is_uma()) {
+            return 128 << 20;
+        }
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 }
@@ -162,11 +165,13 @@ fn look() -> (Option<Figures>, u64) {
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
         let (system, used) = if h.is_uma() {
-            // On Windows UMA (e.g. 32 GB Strix Halo), own_budget already spans most of
-            // the unified pool (~17-19 GB), which lets kept mips push OS RAM to 95-97%.
-            // Cap the UMA card budget to dedicated + shared/3 (~12 GB on 32 GB systems)
-            // so Windows + larp host RAM always keep comfortable headroom.
-            let uma_cap = h.adapter_memory().saturating_add(h.adapter_shared_memory() / 3);
+            // On Windows UMA (e.g. 32 GB Strix Halo: 8,014 MB dedicated L1 + 12,107 MB
+            // shared L0), DXGI reports ~19.3 GB under segment 0 (`own_budget`), which
+            // previously let `d3d12ma` accumulate >800 MB of empty `streamed free` blocks
+            // past the physical L1 carveout before `Store::trim` recycled `kept_mips`.
+            // Cap the UMA card budget to `dedicated + shared / 8` (~9.5 GB -> ~8.93 GB
+            // target) so `kept_mips` trims into existing 16 MiB `d3d12ma` blocks early.
+            let uma_cap = h.adapter_memory().saturating_add(h.adapter_shared_memory() / 8);
             let combined = own_budget.saturating_add(shared_budget / 2);
             let budget = if uma_cap > 0 { combined.min(uma_cap) } else { combined };
             (budget, own_used.saturating_add(shared_used))
@@ -256,7 +261,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+    let limit = if crate::host::host().is_some_and(|h| h.is_uma()) {
+        f.target()
+    } else {
+        f.budget / 10 * 8
+    };
+    reserve_placement(&PLACED_SINCE, f.used, limit, bytes)
 }
 
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
@@ -286,7 +296,14 @@ pub(crate) fn share_pool() -> bool {
         // Keep alias-pool texture sharing off on >10 GiB UMA (e.g. Strix Halo 32 GB)
         // to avoid RDNA 3.5 aliased RT/DCC blue edge halos; `pack_copies` still packs
         // small non-overlapping buffers.
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| {
+            *BY_BUDGET.get_or_init(|| {
+                let eff = crate::host::host()
+                    .filter(|h| h.is_uma())
+                    .map_or(f.budget, |h| h.effective_gpu_memory().max(f.budget));
+                eff < SHARE_UNDER
+            })
+        }),
     })
 }
 
@@ -375,10 +392,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
+    let block_mb = crate::host::host().map_or(mb(crate::texheap::BLOCK), |h| mb(crate::texheap::block_bytes(h)));
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            "; the streamed textures' heaps: {blocks} of {block_mb} MB, {} MB in heaps of one texture",
             mb(all.saturating_sub(pooled))
         )
     });

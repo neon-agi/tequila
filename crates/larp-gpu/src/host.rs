@@ -15116,6 +15116,73 @@ impl Host {
         }
     }
 
+    /// Like [`Host::owned_title_gpu_upload_buffer`], placing a UMA non-readback
+    /// `taken` ring buffer in `CUSTOM WRITE_BACK L0` with Enhanced Barriers
+    /// `D3D12_BARRIER_LAYOUT_UNDEFINED` so `direct_taken_upload` reads cached
+    /// CPU memory at full speed for Zen 5 AVX-512 `diff_copy_wb` (writing only
+    /// changed ring bytes while shaders read at native LPDDR5X/MALL speed).
+    #[track_caller]
+    pub(crate) fn owned_title_wb_l0_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.is_uma() {
+            return None;
+        }
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        crate::made::at("card buffer (WB L0)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain committed WB L0 buffer with Enhanced Barriers UNDEFINED layout.
+        let made = unsafe {
+            device
+                .CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        match made {
+            Ok(()) if !data.is_null() => {
+                let buffer = buffer?;
+                crate::hostmem::committed(Pool::Copies, &heap, &buffer);
+                crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Elevated);
+                note_buffer("unordered access (UMA WB L0)", &buffer, size);
+                Some((buffer, data.cast()))
+            }
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no WB L0 title buffer");
+                None
+            }
+        }
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its
     /// own in the card's memory, `lead + size` bytes, running to its end,
