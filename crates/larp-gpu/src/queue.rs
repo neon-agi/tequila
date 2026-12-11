@@ -56,6 +56,29 @@ enum Held {
     Signal(usize, u64),
 }
 
+/// Tracks which host queues (`crate::queues::GRAPHICS` / `COMPUTE`) have ever
+/// received a title submission or fence wait. While `other(queue)` is inactive
+/// (e.g. `async compute off`), `Host::submit` skips splitting graphics
+/// `ExecuteCommandLists` batches at intermediate bottom-of-pipe write marks.
+static ACTIVE_HOST_QUEUES: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+#[inline]
+pub(crate) fn host_queue_active(host_queue: usize) -> bool {
+    ACTIVE_HOST_QUEUES
+        .get(host_queue)
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+#[inline]
+fn mark_host_queue_active(kind: u32) {
+    let hq = crate::queues::for_kind(kind);
+    if let Some(flag) = ACTIVE_HOST_QUEUES.get(hq)
+        && !flag.load(Ordering::Relaxed)
+    {
+        flag.store(true, Ordering::Release);
+    }
+}
+
 /// The queues that hold something (their addresses). A queue is taken off
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
@@ -232,7 +255,9 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    mark_host_queue_active(queue(this).kind);
+    let coalesce_parts = crate::perf_flags::opt_coalesce_parts() && crate::host::late();
+    let mut first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -240,6 +265,13 @@ fn submit_cut(this: This, lists: &[This]) {
     } else {
         0
     };
+    // When `lists` contains a cut list (`first < lists.len()`), detaching the
+    // whole slice together merges `lists[..first]` with the pre-wait prefix of
+    // `lists[first]` and lets `drain_held` coalesce all already-met parts into
+    // one `host.execute_late` submission instead of splitting at `first`.
+    if coalesce_parts && first > 0 && first < lists.len() {
+        first = 0;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
@@ -378,7 +410,54 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
+                        if crate::perf_flags::opt_coalesce_parts() {
+                            loop {
+                                let mut k = 0usize;
+                                let mut extra_after = [0u64; 2];
+                                let can_merge = loop {
+                                    match held.get(k) {
+                                        Some(&Held::Wait(fence, value)) => {
+                                            if all || crate::fence::value(fence as This) >= value {
+                                                k += 1;
+                                            } else {
+                                                break false;
+                                            }
+                                        }
+                                        Some(Held::Value(w)) => match value_met(w) {
+                                            Some(met_after) => {
+                                                for (ea, ma) in extra_after.iter_mut().zip(met_after) {
+                                                    *ea = (*ea).max(ma);
+                                                }
+                                                k += 1;
+                                            }
+                                            None => break false,
+                                        },
+                                        Some(Held::Run(..)) => break true,
+                                        None | Some(Held::Signal(..)) => break false,
+                                    }
+                                };
+                                if !can_merge {
+                                    break;
+                                }
+                                #[cfg(feature = "diagnostics")]
+                                if k > 0 {
+                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                }
+                                for _ in 0..k {
+                                    let _ = held.remove(0);
+                                }
+                                let Held::Run(next_lists, next_order, next_after) = held.remove(0) else {
+                                    unreachable!();
+                                };
+                                let base = lists.len();
+                                lists.extend(next_lists);
+                                order.extend(next_order.into_iter().map(|idx| base + idx));
+                                for i in 0..2 {
+                                    after[i] = after[i].max(extra_after[i]).max(next_after[i]);
+                                }
+                            }
+                        }
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -809,6 +888,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
+        mark_host_queue_active(queue(this).kind);
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
         {

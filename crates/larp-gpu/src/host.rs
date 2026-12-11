@@ -9797,9 +9797,16 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
-        // the group its list is in.
+        // the group its list is in. Intermediate write-mark splits only order
+        // `other(queue)` against mid-flight bottom-of-pipe writes (`late_met`),
+        // so skip splitting `ExecuteCommandLists` while `other(queue)` is unused.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let other_q = crate::queues::other(queue);
+        let split_write_marks = late
+            && (!crate::perf_flags::opt_coalesce_parts()
+                || submitted[other_q] != 0
+                || crate::queue::host_queue_active(other_q));
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -9871,7 +9878,7 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            if split_write_marks && list.ends_at_write() {
                 ends.push(lists.len());
             }
         }

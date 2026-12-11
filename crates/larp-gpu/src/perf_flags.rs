@@ -77,6 +77,16 @@ pub(crate) fn opt_coalesce_exec() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_coalesce_parts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COALESCE_PARTS",
+        "coalesce already-met cut submission parts and single-queue write marks",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

@@ -381,6 +381,18 @@ fn hoist_entry_enabled() -> bool {
     ov.unwrap_or_else(crate::emit::amd_fast_lower)
 }
 
+fn hoist_loop_enabled() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("LARP_OPT_HOIST_LOOP").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            Some("0" | "off" | "false" | "no") => Some(false),
+            _ => None,
+        }
+    });
+    ov.unwrap_or_else(crate::emit::amd_fast_lower)
+}
+
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
 fn opposite(p: u8) -> u8 {
@@ -549,10 +561,17 @@ impl Module {
                     break;
                 }
             }
-            if passes & REUSE != 0 && hoist_entry_enabled() {
+            let do_loop = passes & REUSE != 0 && hoist_loop_enabled();
+            let do_entry = passes & REUSE != 0 && hoist_entry_enabled();
+            if do_loop || do_entry {
                 for _ in 0..2 {
-                    let mut moved = self.hoist_entry_invariants();
-                    moved |= self.hoist_loop_invariants();
+                    let mut moved = false;
+                    if do_loop {
+                        moved |= self.hoist_loop_invariants();
+                    }
+                    if do_entry {
+                        moved |= self.hoist_entry_invariants();
+                    }
                     if !moved {
                         break;
                     }
@@ -687,11 +706,180 @@ impl Module {
         }
     }
 
+    /// Blocks that post-dominate entry block `0` (every path from entry block `0`
+    /// to any reachable exit block with no successors must pass through `b`, and
+    /// no `discard`/`demote` lies ahead of `b`). Instructions in blocks where
+    /// `postdom_of_entry[b]` is `false` (conditional `if/else` arms or behind an
+    /// early `return`/`discard`, such as `if (out_v == 0) return;` in culled mesh
+    /// shaders) must NEVER be hoisted into entry block `0`.
+    fn postdom_of_entry(&self, tree: &Tree) -> Vec<bool> {
+        let n = self.blocks.len();
+        let mut postdom = vec![false; n];
+        if n == 0 {
+            return postdom;
+        }
+        let mut reached = vec![false; n];
+        for &b in &tree.order {
+            reached[b] = true;
+        }
+        let mut block_has_kill = vec![false; n];
+        for &b in &tree.order {
+            block_has_kill[b] = self.blocks[b].body.iter().any(|&i| {
+                if let Op::Call(f, _) = &self.insts[i as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                    name == "discard" || name.starts_with("demote")
+                } else {
+                    false
+                }
+            });
+        }
+        // Reverse CFG rooted at virtual exit node `exit = n`.
+        let exit = n;
+        let mut rsuccs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for &b in &tree.order {
+            let succs = successors(self.blocks[b].term);
+            if succs.is_empty() {
+                rsuccs[exit].push(b);
+            } else {
+                for &s in succs.iter() {
+                    if reached[s] {
+                        rsuccs[s].push(b);
+                    }
+                }
+            }
+        }
+        if rsuccs[exit].is_empty() {
+            postdom[0] = true;
+            return postdom;
+        }
+        let mut seen = vec![false; n + 1];
+        let mut post = Vec::with_capacity(n + 1);
+        let mut stack = vec![(exit, 0usize)];
+        seen[exit] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match rsuccs[b].get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        if !seen[0] {
+            postdom[0] = true;
+            return postdom;
+        }
+        post.reverse();
+        let rorder = post;
+        let mut rnum = vec![usize::MAX; n + 1];
+        for (k, &b) in rorder.iter().enumerate() {
+            rnum[b] = k;
+        }
+        let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for &b in &rorder {
+            for &s in &rsuccs[b] {
+                rpreds[s].push(b);
+            }
+        }
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[exit] = exit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &rorder[1..] {
+                let mut new = usize::MAX;
+                for &p in &rpreds[b] {
+                    if ipdom[p] == usize::MAX {
+                        continue;
+                    }
+                    if new == usize::MAX {
+                        new = p;
+                        continue;
+                    }
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while rnum[x] > rnum[y] {
+                            x = ipdom[x];
+                        }
+                        while rnum[y] > rnum[x] {
+                            y = ipdom[y];
+                        }
+                    }
+                    new = x;
+                }
+                if ipdom[b] != new {
+                    ipdom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        let mut cur = 0;
+        while cur < n {
+            postdom[cur] = true;
+            if block_has_kill[cur] {
+                break;
+            }
+            let next = ipdom[cur];
+            if next == cur || next >= n {
+                break;
+            }
+            cur = next;
+        }
+        postdom
+    }
+
+    /// Blocks belonging to at least one natural loop in `tree`.
+    fn natural_loop_blocks(&self, tree: &Tree) -> Vec<bool> {
+        let n = self.blocks.len();
+        let mut in_any_loop = vec![false; n];
+        for &h in &tree.order[1..] {
+            let latches: Vec<usize> = tree.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| dominates(&tree.idom, h, p))
+                .collect();
+            if latches.is_empty() {
+                continue;
+            }
+            let mut in_loop = vec![false; n];
+            in_loop[h] = true;
+            let mut work = Vec::new();
+            for l in latches {
+                if !in_loop[l] {
+                    in_loop[l] = true;
+                    work.push(l);
+                }
+            }
+            while let Some(x) = work.pop() {
+                for &p in &tree.preds[x] {
+                    if tree.idom[p] != usize::MAX && !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            for (b, &flag) in in_loop.iter().enumerate() {
+                if flag {
+                    in_any_loop[b] = true;
+                }
+            }
+        }
+        in_any_loop
+    }
+
     /// Hoists entry-invariant pure expressions, host table reads (`t252`/`t253`/`t255`),
     /// wave-uniform `WaveReadLaneFirst`, wave-uniform `createHandleFromHeap`, and
     /// read-only `ByteAddressBuffer` CBV loads (for handles already read in entry
-    /// block `0`, ahead of any `rawBufferStore`/`atomic`) out of loops/branches into
-    /// entry block `0` so `merge` and `coalesce_raw_loads` deduplicate and vectorize them.
+    /// block `0`, ahead of any `rawBufferStore`/`atomic`) out of post-dominating
+    /// natural loops into entry block `0` (never hoisting out of conditional `if`
+    /// branches, early-return blocks, or non-loop join blocks).
     fn hoist_entry_invariants(&mut self) -> bool {
         if self.blocks.len() <= 1 {
             return false;
@@ -699,6 +887,11 @@ impl Module {
         let effects = self.effects();
         let ff = self.fixed_funcs();
         let tree = self.dominator_tree();
+        let postdom_entry = self.postdom_of_entry(&tree);
+        let in_any_loop = self.natural_loop_blocks(&tree);
+        if !tree.order[1..].iter().any(|&b| postdom_entry[b] && in_any_loop[b]) {
+            return false;
+        }
         let n_blocks = self.blocks.len();
         let n_insts = self.insts.len();
 
@@ -824,6 +1017,9 @@ impl Module {
 
         let mut hoisted = 0usize;
         for &b in &tree.order[1..] {
+            if !postdom_entry[b] || !in_any_loop[b] {
+                continue;
+            }
             let raw_dirty_at_start = raw_store_reaches[b] || seen_entry_raw_write;
             let mut seen_raw_write = raw_dirty_at_start;
             let body = std::mem::take(&mut self.blocks[b].body);
@@ -929,6 +1125,97 @@ impl Module {
                 }
                 for &i in &self.blocks[b].body {
                     def_block[i as usize] = b;
+                }
+            }
+
+            let is_ro_byte_buffer = |m: &Self, h: V| -> bool {
+                let V::Inst(a) = h else { return false };
+                let Op::Call(f, args) = &m.insts[a as usize].op else { return false };
+                if m.funcs[*f as usize].name != "dx.op.annotateHandle" {
+                    return false;
+                }
+                let Some(&V::Const(props)) = args.get(2) else { return false };
+                let Const::Aggregate(fields) = &m.consts[props as usize].1 else { return false };
+                matches!(
+                    (
+                        fields.first().map(|&k| &m.consts[k as usize].1),
+                        fields.get(1).map(|&c| &m.consts[c as usize].1),
+                    ),
+                    (Some(Const::Int(11)), Some(Const::Int(0)))
+                )
+            };
+
+            let any_module_buf_write = tree.order.iter().any(|&b| {
+                self.blocks[b].body.iter().any(|&i| match &self.insts[i as usize].op {
+                    Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                    Op::Call(f, _) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        name.starts_with("rawBufferStore")
+                            || name.starts_with("bufferStore")
+                            || name.starts_with("atomic")
+                    }
+                    _ => false,
+                })
+            });
+
+            let is_op_wu = |wu: &[bool], v: V| -> bool {
+                match v {
+                    V::Const(_) | V::Global(_) | V::Func(_) => true,
+                    V::Inst(d) => wu.get(d as usize).copied().unwrap_or(false),
+                }
+            };
+            let compute_wu = |m: &Self, i: u32, wu: &[bool]| -> bool {
+                let mut all_u = true;
+                for_each_operand(&m.insts[i as usize].op, |v| {
+                    all_u &= is_op_wu(wu, v);
+                });
+                match &m.insts[i as usize].op {
+                    Op::Bin(..)
+                    | Op::Cast(..)
+                    | Op::Cmp(..)
+                    | Op::Select(..)
+                    | Op::Extract(..)
+                    | Op::Gep(..) => all_u,
+                    Op::Load(_) => all_u && m.class(&effects, i) == Effect::Pure,
+                    Op::Call(f, args) => {
+                        let name = m.funcs[*f as usize].name.as_str();
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        if name == "groupId.i32" {
+                            true
+                        } else if name.starts_with("waveReadLaneFirst.")
+                            || name.starts_with("cbufferLoadLegacy.")
+                            || name.starts_with("getDimensions")
+                            || name == "createHandleFromBinding"
+                            || name == "annotateHandle"
+                            || name.starts_with("binary.")
+                            || name.starts_with("unary.")
+                            || name.starts_with("tertiary.")
+                            || name == "legacyF16ToF32"
+                            || name == "legacyF32ToF16"
+                            || name == "dot2"
+                            || name == "dot3"
+                            || name == "dot4"
+                        {
+                            all_u
+                        } else if name == "createHandleFromHeap" {
+                            all_u && args.get(3).and_then(|&nu| m.int_k(nu)) == Some((1, 0))
+                        } else if name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad") {
+                            all_u
+                                && (m.fixed_read(i, false, &ff)
+                                    || (!any_module_buf_write
+                                        && args.get(1).is_some_and(|&h| is_ro_byte_buffer(m, h))))
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            };
+            let mut wave_uniform = vec![false; self.insts.len()];
+            for &b in &tree.order {
+                for &i in &self.blocks[b].body {
+                    wave_uniform[i as usize] = compute_wu(self, i, &wave_uniform);
                 }
             }
 
@@ -1055,6 +1342,30 @@ impl Module {
                     })
                     .collect();
 
+                // Read-only ByteAddressBuffer handles already dereferenced in a block
+                // dominating every outside predecessor of this loop (when the module
+                // performs no buffer writes/atomics): safe to hoist even from inner
+                // conditional blocks inside the loop.
+                let mut pre_validated_ro_raw = std::collections::HashSet::new();
+                if !any_module_buf_write && !loop_has_buf_write {
+                    for &db in &tree.order {
+                        if lp.in_loop[db]
+                            || !lp.outside_preds.iter().all(|&op| dominates(&tree.idom, db, op))
+                        {
+                            continue;
+                        }
+                        for &i in &self.blocks[db].body {
+                            if let Op::Call(f, args) = &self.insts[i as usize].op
+                                && self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad")
+                                && let Some(&h) = args.get(1)
+                                && is_ro_byte_buffer(self, h)
+                            {
+                                pre_validated_ro_raw.insert(h);
+                            }
+                        }
+                    }
+                }
+
                 let mut hoisted_set = vec![false; self.insts.len()];
                 let mut hoisted_list: Vec<u32> = Vec::new();
 
@@ -1132,7 +1443,15 @@ impl Module {
                                     true
                                 } else if name == "createHandleFromHeap" {
                                     args.get(3).and_then(|&nu| self.int_k(nu)) == Some((1, 0))
+                                } else if name.starts_with("waveReadLaneFirst.") {
+                                    args.get(1).is_some_and(|&v| is_op_wu(&wave_uniform, v))
                                 } else if self.fixed_read(i, false, &ff) {
+                                    true
+                                } else if !any_module_buf_write
+                                    && !loop_has_buf_write
+                                    && name.starts_with("rawBufferLoad")
+                                    && args.get(1).is_some_and(|h| pre_validated_ro_raw.contains(h))
+                                {
                                     true
                                 } else if must_run_iter0
                                     && !loop_has_buf_write
@@ -1154,6 +1473,7 @@ impl Module {
                         };
                         if can_hoist {
                             hoisted_set[i as usize] = true;
+                            wave_uniform[i as usize] = compute_wu(self, i, &wave_uniform);
                             hoisted_list.push(i);
                         } else {
                             kept.push(i);
@@ -7300,5 +7620,69 @@ mod tests {
         assert_eq!(sel2, 0, "at bits=2, rsqrt(FMax(x,eps)) * sampleCmp must fold to plain fmul");
         assert_eq!(cmp2, 0);
         let _ = f_unk2;
+    }
+
+    #[test]
+    fn postdom_entry_keeps_early_out_clean_while_loop_preheader_hoists_wave_read_lane_first() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let cb_ret = k.m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+        let cb_ty = k.m.func_ty(cb_ret, vec![i32t, i32t, i32t]);
+        k.m.ptr(cb_ty);
+        let cb_fn = k.m.function("dx.op.cbufferLoadLegacy.i32", cb_ty, Some(Attr::ReadOnly), false);
+        let wrl_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        k.m.ptr(wrl_ty);
+        let wrl_fn = k.m.function("dx.op.waveReadLaneFirst.i32", wrl_ty, Some(Attr::NoUnwind), false);
+
+        let (z0, z1, z4, op_cb, op_wrl) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59), k.m.i32(118));
+        // Block 0 (entry): early-out branch (`if (flag == 0) goto exit_early; else goto pre_loop;`)
+        let flag = k.m.call(k.b, k.reads, vec![z0, z0]);
+        let is_zero = k.m.cmp(k.b, pred::EQ, flag, z0);
+        let exit_early = k.m.new_block();
+        let pre_loop = k.m.new_block();
+        let loop_hdr = k.m.new_block();
+        let loop_exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(is_zero, exit_early, pre_loop));
+
+        k.m.terminate(exit_early, Term::Ret);
+        k.m.terminate(pre_loop, Term::Br(loop_hdr));
+
+        // Loop body (`loop_hdr`): loop counter `idx` + loop-invariant `cbufferLoadLegacy` -> `waveReadLaneFirst`
+        let phi_idx = k.m.phi(loop_hdr, i32t);
+        let phi_acc = k.m.phi(loop_hdr, i32t);
+        let cb_val = k.m.call(loop_hdr, cb_fn, vec![op_cb, z0, z1]);
+        let cb_x = k.m.extract(loop_hdr, cb_val, 0);
+        let uni_x = k.m.call(loop_hdr, wrl_fn, vec![op_wrl, cb_x]);
+        let next_acc = k.m.bin(loop_hdr, Bin::Add, phi_acc, uni_x);
+        let next_idx = k.m.bin(loop_hdr, Bin::Add, phi_idx, z1);
+        k.m.set_phi(phi_idx, vec![(z0, pre_loop), (next_idx, loop_hdr)]);
+        k.m.set_phi(phi_acc, vec![(z0, pre_loop), (next_acc, loop_hdr)]);
+        let cont = k.m.cmp(loop_hdr, pred::ULT, next_idx, z4);
+        k.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, loop_exit));
+
+        k.m.call(loop_exit, k.writes, vec![next_acc, z0]);
+        k.m.terminate(loop_exit, Term::Ret);
+
+        let tree = k.m.dominator_tree();
+        let pdom = k.m.postdom_of_entry(&tree);
+        assert!(pdom[k.b]);
+        assert!(!pdom[pre_loop], "pre_loop behind early return must NOT post-dominate entry");
+        assert!(!pdom[loop_hdr], "loop_hdr behind early return must NOT post-dominate entry");
+
+        // Run natural-loop LICM + post-dominator entry hoist directly.
+        assert!(k.m.hoist_loop_invariants());
+        assert!(!k.m.hoist_entry_invariants(), "must never hoist across early-return branch into entry");
+
+        let has_call = |blk: usize, target: V| -> bool {
+            k.m.blocks[blk]
+                .body
+                .iter()
+                .any(|&id| matches!(k.m.insts[id as usize].op, Op::Call(f, _) if V::Func(f) == target))
+        };
+        assert!(!has_call(k.b, cb_fn), "cbufferLoadLegacy must NOT be hoisted ahead of early-out in Block 0");
+        assert!(!has_call(k.b, wrl_fn), "waveReadLaneFirst must NOT be hoisted ahead of early-out in Block 0");
+        assert!(has_call(pre_loop, cb_fn), "cbufferLoadLegacy must hoist into pre_loop");
+        assert!(has_call(pre_loop, wrl_fn), "waveReadLaneFirst must hoist into pre_loop");
+        assert!(!has_call(loop_hdr, wrl_fn), "waveReadLaneFirst must leave loop_hdr");
     }
 }
