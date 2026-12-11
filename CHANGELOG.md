@@ -3,6 +3,17 @@
 TEQUILA (**AMD Strix Halo & RDNA 3.5 Direct-UMA Runtime**) release history, built on top of `iceboerg00/larp-amd` (`amd-4.6.1`) and `larpcity/larp` (`amd-v1.3.1`).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v2.11.1 — TEQUILA] – 2026-12-11
+
+### Changed & Optimized
+- **Zero-Spike F9 Performance Overlay (`overlay/perf.rs`, `overlay/painted.rs`, `overlay/painted/{canvas.rs, small.rs}`, `overlay.rs`):**
+  - Offloaded **both** Small (Mini) and Medium F9 telemetry sampling (`frame_lows_into` with reused scratch buffer, `GetProcessMemoryInfo`, DXGI `QueryVideoMemoryInfo`, `hostmem::now()`) and bitmap rasterization completely off the Present thread onto dedicated background worker threads at a crisp **500 ms (2 Hz)** cadence, eliminating per-refresh Present spikes and pixel `.clone()` allocations (`Arc<Picture>`).
+  - Pre-baked the 5-pass text drop-shadow halo into the GDI glyph cache (blits in 1 fast integer pass instead of 6 nested float loops), shrunk the GDI scratch DIB `10x` (`4096x512` `8 MB` -> `1024x192` `768 KB`), tightened the Small bar canvas (`1400 -> 900` ref width), fused `shade + straight` into a single integer pass, and halved idle F9 polling syscalls (`50 -> 100 ms`).
+  - Tailored F9 telemetry for **TEQUILA (AMD Strix Halo UMA)**: added `TEQUILA` badge & compact `L1 x.xG` readout to the Mini bar, `TEQUILA v2.11.1` header + `RAM` + `UMA L1` labels to the Medium panel, and a selectable **`Tequila`** dark carbon/amber-gold panel theme.
+- **Ultra-Fast TEQUILA F10 Settings Menu (`settings/look.rs`, `overlay.rs`, `locales/en.json`):**
+  - Eliminated the throwaway `320x180` double-paint on every keypress (`OnceLock` GDI probe), capped internal F10 painting to aspect-preserving `1920x1080` (**4x fewer pixels, 4x less RAM/upload bandwidth on 4K: `8.3 MB` vs `33.2 MB`**) with hardware-speed GPU bilinear upscaling in `overlay::blend`, and reused a persistent GDI `Canvas` + precomputed integer background gradient buffer across keypresses (freed immediately on F10 close via `release_cache()`).
+  - Applied the **TEQUILA Obsidian & Amber-Gold** theme (`TEQUILA SETTINGS`, `Default (TEQUILA)`), moved `antilag2` into `Frames -> Latency`, and automatically hid NVIDIA-only options (`*heap`, `nvapi_cvv`, `+fg_backend`, `+mfg_unlocker`, `reflex`) on AMD GPUs.
+
 ## [v2.11.0 — TEQUILA] – 2026-12-11
 
 ### Added

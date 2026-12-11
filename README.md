@@ -18,7 +18,7 @@ Built on top of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`amd-4.6
 - **Driver:** AMD Software: Adrenalin Edition **26.11+**
 
 ### Guided Install (Recommended)
-1. Download and extract **`TEQUILA-v2.11.0-windows-amd.zip`** from [Releases](https://github.com/neon-agi/tequila/releases).
+1. Download and extract **`TEQUILA-v2.11.1-windows-amd.zip`** from [Releases](https://github.com/neon-agi/tequila/releases).
 2. Double-click **`TEQUILA-Setup.exe`** (native zero-dependency Windows GUI wizard):
    - **Auto-detects your GPU, L1/L0 VRAM, and Strix Halo UMA carveout** via DXGI and recommends the optimal preset.
    - **Links your existing game folder without copying 100+ GB** (writes the path to `runner\game_dir.txt`, or automatically uses `game\game_scarlett_master.exe` if placed inside the install folder).

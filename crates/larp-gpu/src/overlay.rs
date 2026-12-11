@@ -166,11 +166,35 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, a picture painted by its owner,
+/// or a pre-rasterized picture prepared on a background worker thread (zero
+/// CPU rasterization or pixel cloning on the Present thread).
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Ready {
+        picture: std::sync::Arc<Picture>,
+        inset: u32,
+        output: (u32, u32),
+    },
+}
+
+/// Last swap-chain output dimensions seen by [`record`] / [`prepare`], packed
+/// as `(width << 32) | height` (0 before first present).
+static LAST_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn last_output() -> (u32, u32) {
+    match LAST_OUTPUT.load(Ordering::Relaxed) {
+        0 => (1920, 1080),
+        v => ((v >> 32) as u32, v as u32),
+    }
+}
+
+pub(crate) fn note_output(width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        LAST_OUTPUT.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    }
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -218,12 +242,41 @@ pub fn hide() {
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
+#[allow(dead_code)]
 pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
 }
 
+/// Shows a pre-rasterized `picture` in the corner (built on a background
+/// worker thread so the Present thread never blocks on text/bitmap layout).
+pub(crate) fn show_ready_in_corner(picture: Picture, inset: u32, output: (u32, u32)) {
+    put_content(
+        Place::Corner,
+        Content::Ready {
+            picture: std::sync::Arc::new(picture),
+            inset,
+            output,
+        },
+    );
+}
+
+/// Rasterizes a corner [`Panel`] off-thread for output `(width, height)`,
+/// applying aspect squeeze and returning `(Picture, inset)` ready for
+/// [`show_ready_in_corner`].
+pub(crate) fn rasterize_corner_panel(panel: &Panel, width: u32, height: u32) -> Option<(Picture, u32)> {
+    let look = Look::corner(copy::corner_scale(height));
+    let (w, h) = size(panel, &look);
+    (look.px(w + 2 * copy::CORNER_INSET) <= width && look.px(h + 2 * copy::CORNER_INSET) <= height)
+        .then_some(())?;
+    let sq = squeeze_of(width, height);
+    let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+    let pic = squeeze(raster(panel, look), fx, fy);
+    Some((pic, look.px(copy::CORNER_INSET)))
+}
+
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
 }
@@ -290,22 +343,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
+const BACKGROUND: [u8; 3] = [12, 15, 22];
+const BORDER: [u8; 3] = [78, 66, 48];
+const TITLE_BAND: [u8; 3] = [20, 26, 38];
+const SELECTED_BAND: [u8; 3] = [38, 48, 68];
+const RULE: [u8; 3] = [42, 50, 66];
 const MARK: [u8; 3] = [238, 241, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [246, 248, 252],
+        Tone::Text => [218, 224, 234],
+        Tone::Dim => [132, 144, 162],
+        Tone::Value => [136, 214, 255],
+        Tone::Fixed => [245, 180, 68],
+        Tone::Now => [124, 214, 152],
+        Tone::Later => [232, 178, 96],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -614,7 +667,7 @@ fn picture(
     squeeze_by: (f32, f32),
     need_rgb: bool,
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, std::sync::Arc<Picture>, u32)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -626,6 +679,23 @@ fn picture(
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
+            Some((number, std::sync::Arc::new(picture), inset))
+        }
+        Content::Ready { picture, inset, output: painted_for } => {
+            if painted_for != output || picture.width == 0 || picture.height == 0 {
+                return None;
+            }
+            if need_rgb && picture.pixels.is_empty() {
+                let rgba = picture.rgba.as_ref()?;
+                let rgb = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+                let owned = Picture {
+                    width: picture.width,
+                    height: picture.height,
+                    pixels: rgb,
+                    rgba: None,
+                };
+                return Some((number, std::sync::Arc::new(owned), inset));
+            }
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
@@ -640,7 +710,7 @@ fn picture(
                 Vec::new()
             };
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, std::sync::Arc::new(squeeze(picture, squeeze_by.0, squeeze_by.1)), 0))
         }
     }
 }
@@ -798,8 +868,8 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; uint dst_w; uint dst_h; };
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -808,17 +878,33 @@ static const float3x3 BT709_TO_BT2020 = {
     0.0690973, 0.9195404, 0.0113623,
     0.0163914, 0.0880133, 0.8955953,
 };
+float4 unpack(uint word) {
+    return float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+}
 [RootSignature(RS)]
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
 }
 [RootSignature(RS)]
 float4 shade(float4 at : SV_Position) : SV_Target {
-    // Kept inside the picture: helper lanes past its edge must not read
-    // outside the buffer (a root view has no bounds check).
-    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
-    uint word = picture.Load(p.y * pitch + p.x * 4);
-    float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    float4 c;
+    if (dst_w == wide && dst_h == high) {
+        // Kept inside the picture: helper lanes past its edge must not read
+        // outside the buffer (a root view has no bounds check).
+        uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
+        c = unpack(picture.Load(p.y * pitch + p.x * 4));
+    } else {
+        // Bilinear upscale (e.g. 1080p F10 menu on 4K back buffer: 4x less CPU & bandwidth).
+        float2 uv = (at.xy - float2(left, top)) * float2(wide, high) / float2(dst_w, dst_h) - 0.5;
+        int2 p0 = clamp(int2(floor(uv)), int2(0, 0), int2(wide, high) - 1);
+        int2 p1 = min(p0 + 1, int2(wide, high) - 1);
+        float2 f = saturate(uv - float2(p0));
+        float4 c00 = unpack(picture.Load(uint(p0.y) * pitch + uint(p0.x) * 4));
+        float4 c10 = unpack(picture.Load(uint(p0.y) * pitch + uint(p1.x) * 4));
+        float4 c01 = unpack(picture.Load(uint(p1.y) * pitch + uint(p0.x) * 4));
+        float4 c11 = unpack(picture.Load(uint(p1.y) * pitch + uint(p1.x) * 4));
+        c = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+    }
     if (linear_light != 0) {
         float3 lo = c.rgb / 12.92;
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
@@ -917,8 +1003,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
     }
 
-    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
+    /// Records `picture` (RGBA rows `pitch` bytes apart, `src_size` pixels)
+    /// blended over `back` (a copy destination, left so) at `at` scaled to `dst_size`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         host: &Host,
@@ -929,7 +1015,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         picture: &ID3D12Resource,
         pitch: u32,
         at: (u32, u32),
-        size: (u32, u32),
+        src_size: (u32, u32),
+        dst_size: (u32, u32),
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
@@ -939,12 +1026,23 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let words = [
+            at.0,
+            at.1,
+            pitch,
+            linear,
+            src_size.0.max(1),
+            src_size.1.max(1),
+            pq,
+            crate::hdr::paper_white().to_bits(),
+            dst_size.0.max(1),
+            dst_size.1.max(1),
+        ];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
-            right: (at.0 + size.0).min(width) as i32,
-            bottom: (at.1 + size.1).min(height) as i32,
+            right: (at.0 + dst_size.0).min(width) as i32,
+            bottom: (at.1 + dst_size.1).min(height) as i32,
         };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
@@ -1065,7 +1163,7 @@ mod copy {
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
-    const CORNER_INSET: u32 = 16;
+    pub(super) const CORNER_INSET: u32 = 16;
 
     /// The scale the corner's panel is drawn at: the monitor's scale for
     /// text (its DPI over 96) times how much the picture is stretched into
@@ -1073,7 +1171,7 @@ mod copy {
     /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
     /// are 18 pixels, a little above the system's own text. In eighths, so
     /// that the panel's edges fall the same from one drawing to the next.
-    fn corner_scale(back_height: u32) -> f32 {
+    pub(super) fn corner_scale(back_height: u32) -> f32 {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
@@ -1142,6 +1240,7 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<PreparedPanels> {
+        super::note_output(width, height);
         let texel = texel(format)?;
         let mut out = Vec::new();
         for &place in &PLACES {
@@ -1237,6 +1336,7 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
+        super::note_output(width, height);
         let texel = texel(format)?;
         let buffers: Vec<Held> = PLACES
             .iter()
@@ -1368,7 +1468,11 @@ mod copy {
         Some(Held(Arc::clone(slot)))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over the output. For `Place::Middle`
+    /// (the F10 settings menu), a lower-resolution canvas (e.g. `1920x1080` on a
+    /// `3840x2160` 4K output) is bilinearly stretched by the GPU to cover the
+    /// full output when it matches the output's aspect ratio, saving 75% CPU
+    /// paint cost and upload bandwidth.
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1384,12 +1488,39 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        let (at, dst_size) = match place {
+            Place::Corner => (
+                super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+                (f.Width, f.Height),
+            ),
+            Place::Middle => {
+                // Stretch full-screen F10 menu canvas cleanly to the output size
+                // (preserves exact aspect when the painter capped at 1080p).
+                let scaled = (f.Width < width || f.Height < height)
+                    && (u64::from(f.Width) * u64::from(height))
+                        .abs_diff(u64::from(f.Height) * u64::from(width))
+                        <= u64::from(width.max(height)) * 2;
+                if scaled {
+                    ((0, 0), (width, height))
+                } else {
+                    (((width - f.Width) / 2, (height - f.Height) / 2), (f.Width, f.Height))
+                }
+            }
+            Place::Top => (((width - f.Width) / 2, (height - f.Height) / 2), (f.Width, f.Height)),
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(Arc::clone(slot)))
+        super::blend::draw(
+            host,
+            list,
+            back,
+            format,
+            (width, height),
+            &slot.resource,
+            f.RowPitch,
+            at,
+            (f.Width, f.Height),
+            dst_size,
+        )
+        .then(|| Held(Arc::clone(slot)))
     }
 
 }

@@ -56,23 +56,26 @@ impl Canvas {
         }
     }
 
-    /// `color` at `alpha` over what is there, at one pixel.
-    fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
-        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha <= 0.0 {
+    /// Fast integer premultiplied alpha composite over pixel `(x, y)` (zero
+    /// per-pixel float rounding).
+    #[inline]
+    fn put_u8(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], a: u8) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || a == 0 {
             return;
         }
-        let a = alpha.min(1.0);
         let i = ((y as u32 * self.w + x as u32) * 4) as usize;
-        let keep = 1.0 - a;
+        let a32 = u32::from(a);
+        let inv = 255 - a32;
         let p = &mut self.px[i..i + 4];
-        p[0] = (f32::from(r) * a + f32::from(p[0]) * keep).round() as u8;
-        p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
-        p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
-        p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+        p[0] = ((u32::from(r) * a32 + u32::from(p[0]) * inv + 127) / 255) as u8;
+        p[1] = ((u32::from(g) * a32 + u32::from(p[1]) * inv + 127) / 255) as u8;
+        p[2] = ((u32::from(b) * a32 + u32::from(p[2]) * inv + 127) / 255) as u8;
+        p[3] = ((255 * a32 + u32::from(p[3]) * inv + 127) / 255) as u8;
     }
 
-    /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
-    /// its cell's top at `y`; returns its width.
+    /// `text` in Segoe UI/Verdana/Bahnschrift of `size` pixels and `weight`,
+    /// its cell's top at `y`; returns its width. Uses pre-baked halo masks so
+    /// each cached string blits in a single fast integer pass (6x fewer loops).
     #[allow(clippy::too_many_arguments)]
     pub fn text(
         &mut self,
@@ -91,25 +94,23 @@ impl Canvas {
         } else {
             size
         };
+        let off = (size / 14.0).round().max(1.0) as i32;
         let Some(found) = GDI.with(|g| {
             let mut g = g.borrow_mut();
             let g = g.get_or_insert_with(Gdi::new);
-            // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
             g.choose(if weight >= 600 {
                 Face::Names
             } else {
                 self.face
             });
-            g.cached(size, weight, text)
+            g.cached(size, weight, off, text)
         }) else {
             return 0.0;
         };
-        let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
         }
         .round() as i32;
-        // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
         let lower = if narrow_here(if weight >= 600 {
             Face::Names
         } else {
@@ -120,32 +121,28 @@ impl Canvas {
             0.0
         };
         let y0 = (y + lower).round() as i32;
-        // A dark halo first (below and to the right, and a lighter one on the other sides), so that
-        // small text reads over a bright picture and over a grey one (no backdrop).
-        let off = (size / 14.0).round().max(1.0) as i32;
-        for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
-            (0, 0, color, alpha),
-        ] {
-            for yy in 0..h {
-                for xx in 0..w {
-                    let m = mask[(yy * w + xx) as usize];
-                    if m > 0 {
-                        self.put(
-                            x0 + xx as i32 + dx,
-                            y0 + yy as i32 + dy,
-                            c,
-                            a * f32::from(m) / 255.0,
-                        );
-                    }
+        let pad = found.pad as i32;
+        let bw = found.bw as i32;
+        let bh = found.bh as i32;
+        let a_scale = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+        for yy in 0..bh {
+            let row = (yy * bw) as usize;
+            let dst_y = y0 + yy - pad;
+            for xx in 0..bw {
+                let idx = row + xx as usize;
+                let sh = found.shadow[idx];
+                if sh > 0 {
+                    let sa = ((u32::from(sh) * a_scale + 127) / 255) as u8;
+                    self.put_u8(x0 + xx - pad, dst_y, [0, 0, 0], sa);
+                }
+                let fg = found.fg[idx];
+                if fg > 0 {
+                    let fa = ((u32::from(fg) * a_scale + 127) / 255) as u8;
+                    self.put_u8(x0 + xx - pad, dst_y, color, fa);
                 }
             }
         }
-        w as f32
+        found.advance as f32
     }
 }
 
@@ -175,6 +172,16 @@ thread_local! {
     static GDI: RefCell<Option<Gdi>> = const { RefCell::new(None) };
 }
 
+/// Pre-baked glyph mask + 5-pass drop-shadow halo cached once per string.
+struct BakedText {
+    advance: u32,
+    pad: u32,
+    bw: u32,
+    bh: u32,
+    fg: Vec<u8>,
+    shadow: Vec<u8>,
+}
+
 /// A memory device context with a 32-bit picture to draw text into, and the fonts made so far.
 struct Gdi {
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
@@ -187,7 +194,7 @@ struct Gdi {
     face: Face,
     found: std::collections::HashMap<Face, bool>,
     /// Texts drawn before (labels repeat every picture; numbers often do).
-    cache: std::collections::HashMap<(Face, u32, i32, String), std::rc::Rc<(u32, u32, Vec<u8>)>>,
+    cache: std::collections::HashMap<(Face, u32, i32, i32, String), std::rc::Rc<BakedText>>,
 }
 
 impl Drop for Gdi {
@@ -209,7 +216,8 @@ impl Drop for Gdi {
 impl Gdi {
     fn new() -> Gdi {
         use windows_sys::Win32::Graphics::Gdi::*;
-        let (bw, bh) = (4096u32, 512u32);
+        // 1024x192 (768 KiB instead of 8 MiB): fits 4x supersampled small-bar glyphs cleanly.
+        let (bw, bh) = (1024u32, 192u32);
         // SAFETY: a memory DC and a DIB section of our own, selected into it for the run.
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -327,26 +335,78 @@ impl Gdi {
         (places, x.max(0) as u32)
     }
 
-    /// [`Gdi::draw`], kept: a text drawn before is not drawn again.
+    /// [`Gdi::draw`], kept with pre-baked drop-shadow halo: a text drawn before
+    /// is never re-rasterized or re-blurred.
     fn cached(
         &mut self,
         size: f32,
         weight: i32,
+        off: i32,
         text: &str,
-    ) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
+    ) -> Option<std::rc::Rc<BakedText>> {
         let key = (
             self.face,
             (size * 4.0).round() as u32,
             weight,
+            off,
             text.to_owned(),
         );
         if let Some(found) = self.cache.get(&key) {
             return Some(found.clone());
         }
-        if self.cache.len() > 2000 {
+        if self.cache.len() > 1024 {
             self.cache.clear();
         }
-        let made = std::rc::Rc::new(self.draw(size, weight, text)?);
+        let (w, h, mask) = self.draw(size, weight, text)?;
+        let pad = off.max(0) as u32;
+        let (bw, bh) = (w + 2 * pad, h + 2 * pad);
+        let len = (bw * bh) as usize;
+        let mut fg = vec![0u8; len];
+        let mut shadow = vec![0u8; len];
+        for yy in 0..h {
+            let src_row = (yy * w) as usize;
+            let dst_row = ((yy + pad) * bw + pad) as usize;
+            fg[dst_row..dst_row + w as usize].copy_from_slice(&mask[src_row..src_row + w as usize]);
+        }
+        // Pre-bake the 5 dark halo taps once into `shadow` (over-composited in alpha space).
+        for (dx, dy, weight_u32) in [
+            (off, off, 204u32), // 0.80
+            (off, 0, 140u32),   // 0.55
+            (0, off, 140u32),   // 0.55
+            (-off, 0, 77u32),   // 0.30
+            (0, -off, 77u32),   // 0.30
+        ] {
+            for yy in 0..h {
+                let dst_y = yy as i32 + pad as i32 + dy;
+                if dst_y < 0 || dst_y >= bh as i32 {
+                    continue;
+                }
+                let src_row = (yy * w) as usize;
+                let dst_row = (dst_y as u32 * bw) as usize;
+                for xx in 0..w {
+                    let m = u32::from(mask[src_row + xx as usize]);
+                    if m == 0 {
+                        continue;
+                    }
+                    let dst_x = xx as i32 + pad as i32 + dx;
+                    if dst_x < 0 || dst_x >= bw as i32 {
+                        continue;
+                    }
+                    let a = (m * weight_u32 + 127) / 255;
+                    let idx = dst_row + dst_x as usize;
+                    let old = u32::from(shadow[idx]);
+                    shadow[idx] = (a + (old * (255 - a) + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        let made = std::rc::Rc::new(BakedText {
+            advance: w,
+            pad,
+            bw,
+            bh,
+            fg,
+            shadow,
+        });
         self.cache.insert(key, made.clone());
         Some(made)
     }

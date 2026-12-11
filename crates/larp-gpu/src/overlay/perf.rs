@@ -1,19 +1,15 @@
-//! The performance panel, in a corner of the output: the title's frame rate and frame time over
-//! the last second (with the rate frame generation presents at, while it runs, in brackets after
-//! the title's) and a graph of the last frames' times, the same pair for the slowest hundredth and
-//! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
-//! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
-//! textures / budget), what of the card's memory each of the layer's pools holds
-//! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
-//! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
-//! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
-//! beside it.
+//! The TEQUILA performance overlay (`F9`), in a corner of the output:
+//! - **Small** (`Size::Small`): sleek one-line painted bar (`TEQUILA · FPS · ms · 1% · L1`)
+//! - **Medium** (`Size::Medium`): full telemetry panel (FPS, frametime sparkline, 1%/0.1%/max lows,
+//!   GPU busy%, resident RAM, UMA L1 / VRAM pool breakdown, pipelines, and `TEQUILA <version>`).
 //!
-//! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
-//! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
-//! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
-//! queries; no lock of the submission path is taken.
+//! **Zero-spike Present architecture:**
+//! - Hidden: `frame()` checks one relaxed atomic (and polls F9 at most every 100 ms).
+//! - Shown (Small or Medium): `frame()` ONLY records one `f32` frame time into a tiny staging
+//!   vector and drains it every **500 ms** (2 Hz) to a dedicated background worker thread.
+//!   All `frame_lows` partitioning (reusing a scratch buffer), `GetProcessMemoryInfo`, DXGI
+//!   `QueryVideoMemoryInfo`, `hostmem` snapshots, `Panel::fit`, and bitmap rasterization run
+//!   completely off the Present thread.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -71,8 +67,7 @@ pub fn key(held: bool) {
 }
 
 /// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
-/// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
-/// press is held for longer than that, and the queries are system calls: not made at each present.)
+/// poll its input at every moment (at the start, while it loads), and a press then was lost.
 fn poll_key() {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -96,16 +91,18 @@ fn poll_key() {
     }
 }
 
-/// The time between two readings of F9 by [`poll_key`].
-const POLL_EVERY_MS: u64 = 50;
+/// The time between two readings of F9 by [`poll_key`] (10 Hz cuts idle Win32
+/// syscall overhead in half while remaining instant for human presses).
+const POLL_EVERY_MS: u64 = 100;
 
 /// The next size: small, medium, off, and small again.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
     let _sampler = sampler::lock();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    if now != Size::Medium {
+        sampler::stop_unlocked();
+    }
     if now == Size::Off {
         super::hide_corner();
     }
@@ -121,6 +118,9 @@ pub fn set_size(size: Size) {
         return;
     }
     TOGGLES.store(t + ahead, Ordering::Release);
+    if size != Size::Medium {
+        sampler::stop_unlocked();
+    }
     if size == Size::Off {
         super::hide_corner();
     }
@@ -130,13 +130,11 @@ pub fn set_size(size: Size) {
 /// Sessions of the panel so far: one more each time it shows after being off, so that its history
 /// starts anew then but not from size to size.
 fn session(t: u32) -> u32 {
-    // Each round of three presses is one session; the start size counts as the first round's.
     t / 3
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
+/// AMD's (one added to each), and whether Streamline presents the generated frames.
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     match crate::dlssfg::running() {
         Some(g) => (
@@ -175,21 +173,36 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 
 pub(crate) use sampler::frame;
 
-/// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
-/// panels use the mean duration of the slowest fraction of title frames.
-pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+/// Zero-allocation frame-lows calculation using a caller-owned `scratch` buffer:
+/// returns `[1% low ms, 0.1% low ms, longest ms]` once at least 100 frames exist.
+pub(super) fn frame_lows_into(
+    scratch: &mut Vec<f32>,
+    times: impl ExactSizeIterator<Item = f32>,
+) -> Option<[f32; 3]> {
     let count = times.len();
     if count < 100 {
         return None;
     }
-    let mut samples: Vec<_> = times.collect();
+    scratch.clear();
+    scratch.extend(times);
     let one = count.div_ceil(100);
     let tenth = count.div_ceil(1000);
     let descending = |a: &f32, b: &f32| b.total_cmp(a);
-    samples.select_nth_unstable_by(one - 1, descending);
-    let tail = &mut samples[..one];
+    scratch.select_nth_unstable_by(one - 1, descending);
+    let tail = &mut scratch[..one];
     tail.sort_unstable_by(descending);
-    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+    Some([
+        tail.iter().sum::<f32>() / one as f32,
+        tail[..tenth].iter().sum::<f32>() / tenth as f32,
+        tail[0],
+    ])
+}
+
+/// Convenience wrapper for tests.
+#[cfg(test)]
+pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    let mut scratch = Vec::with_capacity(times.len());
+    frame_lows_into(&mut scratch, times)
 }
 
 #[cfg(test)]
@@ -210,60 +223,64 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
+    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
-    use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use crate::hostmem::{Place, Pool};
 
-    /// The panel's width in characters with English labels: its values are
-    /// laid against it, and [`Panel::fit`] widens the panel when a
-    /// translated label needs more. The graph has a bar for each three
-    /// pixels of the width before scaling ([`graph`] frames).
     const COLUMNS: u16 = 30;
-    /// The frames the graph has bars for at a panel `columns` wide.
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
     }
-    /// How often the panel is made anew.
-    const REFRESH: Duration = Duration::from_millis(250);
-    /// The frames the rate and the time are of: the last second's.
+    /// Refresh cadence: 500 ms (2 Hz) cuts CPU & memory-query overhead in half
+    /// compared to 250 ms while keeping live numbers crisp and readable.
+    const REFRESH: Duration = Duration::from_millis(500);
     const RATE_OVER_MS: f32 = 1000.0;
-    /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
-    /// The samples of the presents' count the presented rate is over (the
-    /// last second's, at [`REFRESH`]).
-    const PRESENT_SAMPLES: usize = 5;
+    const PRESENT_SAMPLES: usize = 3;
 
-    /// What the panel is made from, kept while it shows.
-    pub(super) struct Sampler {
-        /// The [`session`] it was started in: shown again, it starts anew.
+    struct MediumBatch {
         session: u32,
-        last: Instant,
-        /// The last frames' times, milliseconds, oldest first.
-        times: VecDeque<f32>,
-        /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
-        /// and their sum.
-        minute: VecDeque<f32>,
-        minute_ms: f32,
-        refreshed: Option<Instant>,
-        /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
-        /// The widest the panel was made while it shows: it does not
-        /// narrow again as a row comes and goes or a figure loses a digit,
-        /// which would move every value at the refresh.
-        columns: u16,
+        now: Instant,
+        presents: u64,
+        samples: Vec<f32>,
     }
 
-    static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+    /// Minimal Present-thread staging state: zero syscalls, zero sorting, zero rasterization.
+    pub(super) struct PresentSampler {
+        session: u32,
+        last: Instant,
+        refreshed: Option<Instant>,
+        pending: Vec<f32>,
+        to_worker: Sender<MediumBatch>,
+    }
 
-    pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
+    static SAMPLER: Mutex<Option<PresentSampler>> = Mutex::new(None);
+    /// Serializes hide/toggle against the background worker's final `show_ready_in_corner`.
+    static WORKER_GATE: Mutex<()> = Mutex::new(());
+
+    pub(super) fn lock() -> MutexGuard<'static, Option<PresentSampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One of the title's frames reached the host's present (on either
-    /// path).
+    /// Called under `SAMPLER` lock when leaving `Size::Medium` so the background
+    /// thread drops cleanly and cannot publish stale frames after toggle.
+    pub(super) fn stop_unlocked() {
+        let _gate = WORKER_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn spawn_worker() -> Sender<MediumBatch> {
+        let (to, from) = std::sync::mpsc::channel::<MediumBatch>();
+        let _ = std::thread::Builder::new()
+            .name("tequila-f9-med".into())
+            .spawn(move || worker_loop(from));
+        to
+    }
+
+    /// One of the title's frames reached the host's present (on either path).
     pub(crate) fn frame() {
         super::poll_key();
         let size = Size::of(toggles());
@@ -271,53 +288,112 @@ mod sampler {
             return;
         }
         if size == Size::Small {
-            // (The small panel is painted: its record is `painted`'s.)
             super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
         if Size::of(t) != Size::Medium {
+            *held = None;
             return;
         }
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.session != session(t)) {
-            *held = Some(Sampler {
-                session: session(t),
+        let cur_session = session(t);
+        if held.as_ref().is_none_or(|s| s.session != cur_session) {
+            *held = Some(PresentSampler {
+                session: cur_session,
                 last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
                 refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
+                pending: Vec::with_capacity(64),
+                to_worker: spawn_worker(),
             });
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            while s.times.len() > graph(s.columns) {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
-            }
+            s.pending.push(ms);
         }
         s.last = now;
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        if s.presents.len() > PRESENT_SAMPLES {
-            s.presents.pop_front();
+        let samples = std::mem::replace(&mut s.pending, Vec::with_capacity(64));
+        let _ = s.to_worker.send(MediumBatch {
+            session: cur_session,
+            now,
+            presents: PRESENTS.load(Ordering::Relaxed),
+            samples,
+        });
+    }
+
+    /// Off-Present worker owning all history rings, scratch sort buffer, OS/DXGI
+    /// memory queries, `Panel` layout, and bitmap rasterization.
+    struct MediumWorker {
+        session: u32,
+        times: VecDeque<f32>,
+        minute: VecDeque<f32>,
+        minute_ms: f32,
+        presents: VecDeque<(Instant, u64)>,
+        columns: u16,
+        scratch: Vec<f32>,
+    }
+
+    impl MediumWorker {
+        fn new(session: u32) -> Self {
+            Self {
+                session,
+                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
+                minute: VecDeque::with_capacity(4096),
+                minute_ms: 0.0,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                columns: COLUMNS,
+                scratch: Vec::with_capacity(4096),
+            }
         }
-        let panel = s.panel().fit(s.columns);
-        s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+
+        fn ingest(&mut self, batch: MediumBatch) {
+            if batch.session != self.session {
+                *self = Self::new(batch.session);
+            }
+            for ms in batch.samples {
+                self.times.push_back(ms);
+                while self.times.len() > graph(self.columns) {
+                    self.times.pop_front();
+                }
+                self.minute.push_back(ms);
+                self.minute_ms += ms;
+                while self.minute.len() > 1 && self.minute_ms - self.minute[0] >= LOWS_OVER_MS {
+                    self.minute_ms -= self.minute.pop_front().unwrap_or(0.0);
+                }
+            }
+            self.presents.push_back((batch.now, batch.presents));
+            if self.presents.len() > PRESENT_SAMPLES {
+                self.presents.pop_front();
+            }
+        }
+    }
+
+    fn worker_loop(from: Receiver<MediumBatch>) {
+        let mut w = MediumWorker::new(u32::MAX);
+        while let Ok(batch) = from.recv() {
+            w.ingest(batch);
+            while let Ok(newer) = from.try_recv() {
+                w.ingest(newer);
+            }
+            if Size::of(TOGGLES.load(Ordering::Acquire)) != Size::Medium {
+                continue;
+            }
+            let panel = w.panel().fit(w.columns);
+            w.columns = panel.columns;
+            let (out_w, out_h) = super::super::last_output();
+            if let Some((pic, inset)) = super::super::rasterize_corner_panel(&panel, out_w, out_h) {
+                let _gate = WORKER_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                if Size::of(TOGGLES.load(Ordering::Acquire)) == Size::Medium {
+                    super::super::show_ready_in_corner(pic, inset, (out_w, out_h));
+                }
+            }
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -328,13 +404,11 @@ mod sampler {
         }
     }
 
-    /// A span that ends at the panel's right edge.
     fn right(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
-    /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
         Row {
             band: Band::Plain,
@@ -342,9 +416,6 @@ mod sampler {
         }
     }
 
-    /// A frame time as the rate it makes and itself, in the columns every
-    /// such row shares: "<rate> fps  <time> ms", the time with a decimal
-    /// under 100 ms.
     fn rate_and_time(ms: f32) -> String {
         let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
         format!("{:>3.0} fps {time:>6} ms", 1000.0 / ms.max(0.001))
@@ -354,14 +425,10 @@ mod sampler {
         bytes as f64 / f64::from(1u32 << 30)
     }
 
-    /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
-    /// else MB.
     fn size(bytes: u64) -> String {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// A pool's colour, distinct from the others' on the panel's dark
-    /// ground.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
             Pool::Streamed => [86, 156, 255],
@@ -380,26 +447,12 @@ mod sampler {
         }
     }
 
-    /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
-
-    /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
-    /// together, and the card's memory no pool names.
+    const GENERATED: [u8; 3] = [94, 212, 218];
     const FREE: [u8; 3] = [112, 132, 162];
     const OTHER: [u8; 3] = [136, 140, 150];
     const UNNAMED: [u8; 3] = [84, 92, 110];
-
-    /// A pool with less than this on the card has no row of its own.
     const ROW_LEAST: u64 = 64 << 20;
 
-    /// The card's memory by the layer's pools, under the `VRAM` row: a bar
-    /// of the pools and the free space of the layer's heaps stacked,
-    /// largest first, and the memory no pool names after them, on a scale
-    /// whose whole width is the larger of `budget` and `used` (or of what
-    /// the pools hold), with a mark at the budget; then, largest first, a
-    /// row for each of these of [`ROW_LEAST`] or more, its name in its
-    /// colour and its size, with a bar of its share of the same scale
-    /// under it; the smaller ones, whatever they are, in one row.
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
@@ -428,8 +481,6 @@ mod sampler {
             parts.push((larp_core::i18n::text("perf.smaller_pools"), small, OTHER));
         }
         for (name, bytes, c) in parts {
-            // The remainder's name in the panel's dim tone: its colour is
-            // dimmer, as its bar's place is.
             let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
             let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
             rows.push(Row { band: Band::Plain, spans });
@@ -437,11 +488,8 @@ mod sampler {
         }
     }
 
-    impl Sampler {
-        fn panel(&self) -> Panel {
-            // The title's frames: the last second's rate, large, and its
-            // frame time; after the rate, in brackets, what the swap chain
-            // was given while frame generation runs.
+    impl MediumWorker {
+        fn panel(&mut self) -> Panel {
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -451,7 +499,6 @@ mod sampler {
             }
             let (each, _, _, streamline) = super::generation();
             let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
                 match (self.presents.front(), self.presents.back()) {
@@ -479,13 +526,22 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
-            // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let version = option_env!("LARP_VERSION").unwrap_or("source");
+            let mut rows = vec![
+                Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        span(0, "TEQUILA", Tone::Fixed),
+                        right(version, Tone::Dim),
+                    ],
+                },
+                Row { band: Band::Head, spans: head },
+            ];
+            // Frametime bar graph using reused scratch buffer (zero per-refresh Vec alloc).
+            self.scratch.clear();
+            self.scratch.extend(self.times.iter().copied());
+            self.scratch.sort_by(f32::total_cmp);
+            let median = self.scratch.get(self.scratch.len() / 2).copied().unwrap_or(0.0);
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
@@ -499,10 +555,7 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
-            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+            if let Some([one, tenth, longest]) = super::frame_lows_into(&mut self.scratch, self.minute.iter().copied()) {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
@@ -511,35 +564,27 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            let [busy, copied] =
-                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !copied.is_nan() {
                 let busy = if busy.is_nan() {
                     "-".to_owned()
                 } else {
                     format!("{busy:.0}%")
                 };
-                rows.push(line(
-                    "GPU",
-                    format!("{busy}  {copied:.0} MB/frame"),
-                    Tone::Value,
-                ));
+                rows.push(line("GPU", format!("{busy}  {copied:.0} MB/frame"), Tone::Value));
             }
-            // Memory: the process's committed private memory, labelled
-            // Commit, not RAM: it counts pages committed whether in the PC's
-            // physical memory or not, so it reads above the resident figure
-            // (`crate::host::private_bytes`: one counter, no walk of the
-            // working set on the present thread); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            if let Some(host) = crate::host::host()
+                && let Some(g) = host.video_memory_groups()
+            {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                let vram_label = if host.is_uma() { "UMA L1" } else { "VRAM" };
+                rows.push(line(
+                    vram_label,
+                    format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])),
+                    over(g[0]),
+                ));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
@@ -549,9 +594,6 @@ mod sampler {
                     ));
                 }
             }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
@@ -562,11 +604,6 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
-            rows.push(line(
-                "version",
-                format!("TEQUILA {}", option_env!("LARP_VERSION").unwrap_or("source")),
-                Tone::Dim,
-            ));
             Panel { columns: COLUMNS, rows }
         }
     }

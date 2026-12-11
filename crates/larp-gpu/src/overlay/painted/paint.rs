@@ -1,7 +1,9 @@
-// Ported from the author's own panels for VIctory and Darner (their `hud.rs`): the palette.
+// Ported from the author's own panels for VIctory and Darner (their `hud.rs`),
+// tuned for TEQUILA (AMD Strix Halo Direct-UMA).
 //! What a painted panel is drawn from: the figures of the moment ([`Snapshot`]) and the palette.
 
-/// The figures a painted panel is drawn from, taken every half second.
+/// The figures a painted panel is drawn from, taken every half second on the
+/// background overlay thread (never on the Present thread).
 #[derive(Clone)]
 pub(super) struct Snapshot {
     /// The title's frame rate, its frame time and the 1 % low's rate.
@@ -12,12 +14,14 @@ pub(super) struct Snapshot {
     pub(super) generation: (u32, bool),
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
+    /// Dedicated VRAM / UMA L1 usage in GiB (queried on the worker thread).
+    pub(super) vram_l1_gb: Option<f32>,
     /// Whether any frame counts yet (until then the figures show "--").
     pub(super) counted: bool,
-    pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
-pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+// TEQUILA obsidian / amber-gold / agave-teal palette (sRGB 0..255).
+pub(super) const O_WHITE: [u8; 3] = [248, 250, 254];
+pub(super) const O_LABEL: [u8; 3] = [164, 178, 198];
+pub(super) const O_AMBER: [u8; 3] = [245, 180, 68];
+pub(super) const O_CYAN: [u8; 3] = [94, 212, 218];

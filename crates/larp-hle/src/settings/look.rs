@@ -122,7 +122,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["antilag2", "reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -151,7 +151,11 @@ fn untested_tab(key: &str) -> usize {
 }
 
 /// The tabs with the options there are, every option in one of them.
+/// On AMD GPUs (`larp_gpu::is_amd()`), NVIDIA-only options (`*heap`,
+/// `nvapi_cvv`, `+fg_backend`, `+mfg_unlocker`, `reflex`) are hidden to keep
+/// the TEQUILA menu clean and focused.
 fn tabs(s: &State) -> Vec<Tab> {
+    let amd = larp_gpu::is_amd();
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -165,6 +169,17 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| {
+                            if amd
+                                && matches!(
+                                    k,
+                                    "*heap" | "nvapi_cvv" | "+fg_backend" | "+mfg_unlocker" | "reflex"
+                                )
+                            {
+                                if let Some(o) = find(k) {
+                                    placed[o] = true;
+                                }
+                                return None;
+                            }
                             if k == "*style" {
                                 return Some(Item::Style);
                             }
@@ -1004,18 +1019,48 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
     }
 }
 
+/// Cached check of whether GDI DIB painting works (tested once per process
+/// instead of painting a throwaway 320x180 menu on every F10 keypress).
+static GDI_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn gdi_available() -> bool {
+    *GDI_AVAILABLE.get_or_init(|| Canvas::new(16, 16, false).is_some())
+}
+
+/// Releases the cached F10 GDI canvas & background gradient buffer when the
+/// menu closes so zero bytes stay resident during gameplay.
+pub(super) fn release_cache() {
+    if let Ok(mut guard) = CACHED_CANVAS.lock() {
+        *guard = None;
+    }
+}
+
+/// Caps the internal F10 paint resolution to at most `1920x1080` while
+/// preserving exact aspect ratio (e.g. `3840x2160 -> 1920x1080`, 4x fewer
+/// pixels on 4K; GPU bilinearly stretches to full output in `overlay::blend`).
+fn paint_target_size(w: u32, h: u32) -> (u32, u32) {
+    const MAX_W: u32 = 1920;
+    const MAX_H: u32 = 1080;
+    if w <= MAX_W && h <= MAX_H {
+        return (w, h);
+    }
+    let scale = (MAX_W as f64 / w as f64).min(MAX_H as f64 / h as f64);
+    let pw = ((w as f64 * scale).round() as u32).clamp(64, MAX_W);
+    let ph = ((h as f64 * scale).round() as u32).clamp(36, MAX_H);
+    (pw, ph)
+}
+
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
 pub(super) fn show(s: &mut State) -> bool {
-    if s.opts.is_empty() {
+    if s.opts.is_empty() || !gdi_available() {
         return false;
     }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
-        return false;
-    }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
+        let (pw, ph) = paint_target_size(w, h);
+        paint(&v, pw, ph)
+    }));
     true
 }
 
@@ -1023,16 +1068,17 @@ pub(super) fn show(s: &mut State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+// TEQUILA Obsidian & Amber-Gold Palette (high contrast, clean Strix Halo aesthetic).
+const PLUM_TL: Rgb = (0x0E, 0x13, 0x1D);
+const PLUM_BL: Rgb = (0x0A, 0x0E, 0x16);
+const PLUM_TR: Rgb = (0x1D, 0x27, 0x3A);
+const PLUM_BR: Rgb = (0x12, 0x18, 0x24);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+const IVORY: Rgb = (0xFA, 0xF5, 0xEC);
+const LILAC: Rgb = (0xE5, 0xC1, 0x7A);
+const INK: Rgb = (0x10, 0x15, 0x20);
+const PINK: Rgb = (0xF5, 0xB4, 0x44);
+const DIM: Rgb = (0x94, 0xA4, 0xBA);
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1112,7 +1158,9 @@ type Font = (&'static str, u32, i32);
 
 /// A DIB section to paint on: shapes into its pixels, text with GDI as it
 /// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
-/// [`Canvas::finish`] makes solid).
+/// [`Canvas::finish_rgba`] makes solid). Reused across F10 keypresses via
+/// [`CACHED_CANVAS`] along with the precomputed background gradient buffer so
+/// navigation never recreates GDI handles or recomputes millions of pixels.
 struct Canvas {
     dc: *mut c_void,
     bitmap: *mut c_void,
@@ -1122,7 +1170,16 @@ struct Canvas {
     h: i32,
     fonts: HashMap<Font, *mut c_void>,
     chinese: bool,
+    bg_alpha: u8,
+    bg_px: Vec<u8>,
 }
+
+// SAFETY: `Canvas` is owned exclusively behind `CACHED_CANVAS` mutex and all
+// GDI calls (`SelectObject`, `TextOutW`, `GdiFlush`, `DeleteObject`) execute
+// under that mutex on one thread at a time.
+unsafe impl Send for Canvas {}
+
+static CACHED_CANVAS: std::sync::Mutex<Option<Canvas>> = std::sync::Mutex::new(None);
 
 impl Canvas {
     fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
@@ -1156,7 +1213,59 @@ impl Canvas {
             }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT);
-            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), chinese })
+            Some(Canvas {
+                dc,
+                bitmap,
+                old,
+                bits: bits.cast(),
+                w: w as i32,
+                h: h as i32,
+                fonts: HashMap::new(),
+                chinese,
+                bg_alpha: 0,
+                bg_px: Vec::new(),
+            })
+        }
+    }
+
+    /// Fills the DIB with the cached background gradient (recomputing only
+    /// when dimensions or transparency `alpha` change) using fast integer row
+    /// interpolation, then copies into the live DIB via `copy_from_slice`.
+    fn fill_background(&mut self, alpha: u8) {
+        let len = (self.w * self.h * 4) as usize;
+        if self.bg_px.len() != len || self.bg_alpha != alpha {
+            self.bg_px.resize(len, 0);
+            let w = self.w as usize;
+            let h = self.h as usize;
+            let fh = (h.max(2) - 1) as f32;
+            let fw = (w.max(2) - 1) as f32;
+            for y in 0..h {
+                let t = y as f32 / fh;
+                let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+                let mut cur = [i32::from(l.2) << 16, i32::from(l.1) << 16, i32::from(l.0) << 16];
+                let step = [
+                    ((f32::from(r.2) - f32::from(l.2)) / fw * 65536.0) as i32,
+                    ((f32::from(r.1) - f32::from(l.1)) / fw * 65536.0) as i32,
+                    ((f32::from(r.0) - f32::from(l.0)) / fw * 65536.0) as i32,
+                ];
+                let row = &mut self.bg_px[y * w * 4..(y + 1) * w * 4];
+                for p in row.chunks_exact_mut(4) {
+                    p[0] = (cur[0] >> 16) as u8;
+                    p[1] = (cur[1] >> 16) as u8;
+                    p[2] = (cur[2] >> 16) as u8;
+                    p[3] = alpha;
+                    cur[0] += step[0];
+                    cur[1] += step[1];
+                    cur[2] += step[2];
+                }
+            }
+            self.bg_alpha = alpha;
+        }
+        // SAFETY: `self.bits` is valid for `len` bytes of the live DIB section;
+        // `GdiFlush` ensures any prior GDI calls have finished before copying.
+        unsafe {
+            GdiFlush();
+            std::ptr::copy_nonoverlapping(self.bg_px.as_ptr(), self.bits, len);
         }
     }
 
@@ -1246,19 +1355,25 @@ impl Canvas {
     }
 
     /// `rgb` over pixel `(x, y)` by `a`; `solid`: the pixel becomes as solid as that much of it.
+    /// Uses fast fixed-point integer math (zero per-pixel `f32::round()`).
+    #[inline]
     fn put(px: &mut [u8], w: i32, h: i32, x: i32, y: i32, (r, g, b): Rgb, a: f32, solid: bool) {
         if x < 0 || y < 0 || x >= w || y >= h || a <= 0.0 {
             return;
         }
-        let a = a.min(1.0);
+        let a8 = (a.min(1.0) * 255.0 + 0.5) as u32;
+        if a8 == 0 {
+            return;
+        }
+        let inv = 255 - a8;
         let i = (y * w + x) as usize * 4;
         let p = &mut px[i..i + 4];
-        p[0] = mix(p[0], b, a);
-        p[1] = mix(p[1], g, a);
-        p[2] = mix(p[2], r, a);
+        p[0] = ((u32::from(p[0]) * inv + u32::from(b) * a8 + 127) / 255) as u8;
+        p[1] = ((u32::from(p[1]) * inv + u32::from(g) * a8 + 127) / 255) as u8;
+        p[2] = ((u32::from(p[2]) * inv + u32::from(r) * a8 + 127) / 255) as u8;
         if solid {
-            let old = if p[3] == 0 { 255.0 } else { f32::from(p[3]) };
-            p[3] = (old + (255.0 - old) * a).round().clamp(1.0, 255.0) as u8;
+            let old = if p[3] == 0 { 255 } else { u32::from(p[3]) };
+            p[3] = (old + ((255 - old) * a8 + 127) / 255).clamp(1, 255) as u8;
         }
     }
 
@@ -1348,8 +1463,9 @@ impl Canvas {
         self.line((x + w / 2.0, y), (x - w / 2.0, y + h / 2.0), t, rgb);
     }
 
-    /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
-    fn finish(mut self) -> Vec<[u8; 4]> {
+    /// Copies the DIB pixels as straight RGBA without dropping the cached canvas:
+    /// GDI's letters (alpha left at 0) are made solid.
+    fn finish_rgba(&mut self) -> Vec<[u8; 4]> {
         self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
     }
 }
@@ -1494,29 +1610,23 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
-/// The picture of `v` for an output `w` x `h`.
+/// The picture of `v` for an output `w` x `h` (reusing `CACHED_CANVAS` & its
+/// precomputed background gradient buffer across menu keypresses).
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
-    let mut c = Canvas::new(w, h, v.chinese)?;
+    let mut guard = CACHED_CANVAS.lock().unwrap_or_else(|e| e.into_inner());
+    let need_new = guard.as_ref().is_none_or(|c| c.w != w as i32 || c.h != h as i32 || c.chinese != v.chinese);
+    if need_new {
+        *guard = None;
+        *guard = Canvas::new(w, h, v.chinese);
+    }
+    let c = guard.as_mut()?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
-    {
-        let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
-        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
-        let px = c.px();
-        for y in 0..h as usize {
-            let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
-            for x in 0..w as usize {
-                let col = mix_rgb(l, r, x as f32 / fw);
-                let i = (y * w as usize + x) * 4;
-                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
-            }
-        }
-    }
+    let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
+    c.fill_background(alpha);
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
@@ -1652,7 +1762,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                draw_control(c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
             }
         }
     }
@@ -1725,7 +1835,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
-        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        right = foot_button(c, geo, right, foot_mid, word, *key, v.pad, foot_px);
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1738,7 +1848,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x16, 0x1E, 0x2D), 1.0, true);
         let big = (HEAD_FACE, geo.px(80.0), 400);
         let mut yy = 448.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
@@ -1746,18 +1856,18 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
+        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x16, 0x1E, 0x2D), 0.8));
         let mut ty = ly + 45.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
             c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
             ty += 39.0;
         }
         let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+        right = foot_button(c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
         right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
     }
-    Some((w, h, c.finish()))
+    Some((w, h, c.finish_rgba()))
 }
 
 #[cfg(test)]

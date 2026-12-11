@@ -744,6 +744,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("panel_color", "LARP_PANEL_COLOR", |v| match v {
+            "tequila" => Some("tequila"),
             "plum" => Some("plum"),
             "graphite" => Some("graphite"),
             "navy" => Some("navy"),

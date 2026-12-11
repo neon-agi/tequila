@@ -556,6 +556,7 @@ pub(super) fn close(s: &mut State) {
         Instant::now(),
     ));
     overlay::hide();
+    super::look::release_cache();
 }
 
 fn keep_cursor_in_view(s: &mut State) {
