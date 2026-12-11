@@ -18,7 +18,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoDir = Join-Path $WorkspaceRoot "larp-strixhalo"
+$RepoDir = Join-Path $WorkspaceRoot "tequila"
 $RunnerDir = Join-Path $WorkspaceRoot "runner"
 
 if ([string]::IsNullOrWhiteSpace($Version)) {

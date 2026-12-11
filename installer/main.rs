@@ -553,6 +553,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, dry_run: bool, files_copied: &mut 
 fn resolve_preset_path(source_root: &Path, filename: &str) -> Option<PathBuf> {
     let candidates = [
         source_root.join("presets").join(filename),
+        source_root.join("tequila").join("presets").join(filename),
         source_root.join("larp-strixhalo").join("presets").join(filename),
     ];
     candidates.into_iter().find(|p| p.is_file())
