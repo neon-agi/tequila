@@ -1,13 +1,18 @@
 // 456f02b52910aabc, pixel: full-screen 3840x2160 Depth-of-Field / bokeh bicubic B-spline pass
-// (paired with vertex program e732a8b4bea4c0dd).
+// (paired with vertex program e732a8b4bea4c0dd; single PSO: BlendEnable=true, Src=SRC_ALPHA,
+// Dst=INV_SRC_ALPHA, Op=ADD, WriteMask=0x7 RGB, R16G16B16A16_FLOAT, DepthEnable=false).
 //
 // Preserves 100% of the console/translator NaN-safe legacy_mul, med3, and descriptor clamping
-// semantics while restoring two exact early-outs before loading secondary CBVs, blue-noise, depth,
-// or the 4 bicubic SampleLevel taps whenever the pixel's output blend alpha (`v401`) is 0:
-//   1. When DoF focal range is inactive (`v60 >= v61`, normal gameplay) and mask `v22 >= 0.5`,
-//      `v401` is identically 0 and output is `float4(0, 0, 0, 0)` after 1 raw load and 1 sample.
-//   2. When DoF is active (`v60 < v61`) and the pixel is in focus (`!(v401 > 0)`), returns
-//      `float4(0, 0, 0, 0)` before loading CBV2, frame counter, blue-noise buffer, or 4 blur taps.
+// semantics while eliminating redundant 4K texture fetches, CBV loads, and 132.7 MB/frame of 4K
+// R16G16B16A16_FLOAT ROP read-modify-write blend bandwidth whenever blend alpha (`v401`) is 0:
+//   1. Exact mask early-out: for any finite `v64 = v22 - 1` in `[-0.5, 0.5]`, `abs(v394) >= 0`
+//      implies `min(v64, abs(v394))` is in `[-0.5, 0.5]`, so `v401` is identically `0` regardless
+//      of depth or CBVs — `discard` immediately after `tex_mask`, before `raw_b0`, `cb1`, or
+//      `tex_depth`.
+//   2. Exact post-CoC early-out: whenever `!(v401 > 0)`, `discard` before `cb2`, `raw_a192`,
+//      blue-noise buffer, 4 bicubic `tex_blur` taps, and ROP alpha blend.
+//   3. `keep-translation-views`: decodes packed 2-bit raw-view shift directly from `t252` bits
+//      28..29 and scalarizes all uniform table/CBV reads via `WaveReadLaneFirst`.
 
 #include "view_heap_layout.hlsli"
 
@@ -17,7 +22,6 @@ cbuffer UserData : register(b0, space0)
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
-ByteAddressBuffer t_shifts : register(t253, space1);
 
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
@@ -42,47 +46,63 @@ float med3_clamp(float x, float lo, float hi)
 
 uint tex_slot(uint table_byte)
 {
-    uint w = t_tables.Load((table_byte >> 5u) << 2u) & 0xcfffffffu;
-    return min(WaveReadLaneFirst(w), NULL_SLOT);
+    uint w = WaveReadLaneFirst(t_tables.Load((table_byte >> 5u) << 2u)) & 0xcfffffffu;
+    return min(w, NULL_SLOT);
 }
 
 void cbv_open(uint table_byte, out ByteAddressBuffer buf, out uint base)
 {
-    uint w = t_tables.Load((table_byte >> 5u) << 2u);
+    uint w = WaveReadLaneFirst(t_tables.Load((table_byte >> 5u) << 2u));
     bool in_heap = (w & 0x80000000u) != 0u;
     uint slot = in_heap ? HEAP_VIEW_SLOT : (w & 0x0fffffffu);
     base = in_heap ? (w << 4u) : 0u;
-    buf = ResourceDescriptorHeap[min(WaveReadLaneFirst(slot), NULL_SLOT)];
+    buf = ResourceDescriptorHeap[min(slot, NULL_SLOT)];
 }
 
 void raw_open(uint table_byte, out ByteAddressBuffer buf, out uint base)
 {
-    uint w = t_tables.Load((table_byte >> 5u) << 2u);
+    uint w = WaveReadLaneFirst(t_tables.Load((table_byte >> 5u) << 2u));
     bool in_heap = (w & 0x80000000u) != 0u;
-    uint raw_slot = w & 0x0fffffffu;
-    uint slot = min(WaveReadLaneFirst(in_heap ? HEAP_VIEW_SLOT : raw_slot), NULL_SLOT);
-    base = in_heap ? (w << 4u) : (t_shifts.Load(min(raw_slot, 2097151u) << 2u) & 12u);
-    buf = ResourceDescriptorHeap[slot];
+    uint slot = in_heap ? HEAP_VIEW_SLOT : (w & 0x0fffffffu);
+    base = in_heap ? (w << 4u) : ((w >> 26u) & 12u);
+    buf = ResourceDescriptorHeap[min(slot, NULL_SLOT)];
+}
+
+uint4 s_load4(ByteAddressBuffer buf, uint addr)
+{
+    uint4 u = buf.Load4(addr);
+    return uint4(
+        WaveReadLaneFirst(u.x),
+        WaveReadLaneFirst(u.y),
+        WaveReadLaneFirst(u.z),
+        WaveReadLaneFirst(u.w)
+    );
 }
 
 float4 main(PSInput inp) : SV_Target0
 {
     float uv_x = inp.uv.x;
     float uv_y = inp.uv.y;
-    uint tab_a = ud[2].x;
-    uint tab_b = ud[2].y;
+    uint tab_a = WaveReadLaneFirst(ud[2].x);
+    uint tab_b = WaveReadLaneFirst(ud[2].y);
 
     Texture2D<float4> tex_mask = ResourceDescriptorHeap[tex_slot(tab_b + 96u)];
     float v22 = tex_mask.SampleLevel(s0, float2(uv_x, uv_y), 0.0f).x;
     float v64 = v22 - 1.0f;
 
+    [branch]
+    if (v64 >= -0.5f && v64 <= 0.5f)
+    {
+        discard;
+    }
+
     ByteAddressBuffer raw_b0;
     uint base_b0;
     raw_open(tab_b, raw_b0, base_b0);
     uint3 b0_u = raw_b0.Load3(base_b0 + 4u);
-    float v60 = asfloat(b0_u.x);
-    float v83 = asfloat(b0_u.y);
-    float v61 = asfloat(b0_u.z);
+    float v60 = asfloat(WaveReadLaneFirst(b0_u.x));
+    float v83 = asfloat(WaveReadLaneFirst(b0_u.y));
+    float v61 = asfloat(WaveReadLaneFirst(b0_u.z));
 
     bool v62 = (v60 >= v61);
     bool v63 = (v60 < v61);
@@ -103,7 +123,7 @@ float4 main(PSInput inp) : SV_Target0
         [branch]
         if (!(v401 > 0.0f))
         {
-            return float4(0.0f, 0.0f, 0.0f, 0.0f);
+            discard;
         }
     }
     else
@@ -112,14 +132,14 @@ float4 main(PSInput inp) : SV_Target0
         uint base_cb1;
         cbv_open(tab_b + 192u, cb1, base_cb1);
 
-        uint4 r0 = cb1.Load4(base_cb1);
-        uint4 r80 = cb1.Load4(base_cb1 + 80u);
-        uint4 r144 = cb1.Load4(base_cb1 + 144u);
-        uint4 r160 = cb1.Load4(base_cb1 + 160u);
-        uint4 r176 = cb1.Load4(base_cb1 + 176u);
-        uint4 r208 = cb1.Load4(base_cb1 + 208u);
-        uint4 r224 = cb1.Load4(base_cb1 + 224u);
-        uint4 r240 = cb1.Load4(base_cb1 + 240u);
+        uint4 r0 = s_load4(cb1, base_cb1);
+        uint4 r80 = s_load4(cb1, base_cb1 + 80u);
+        uint4 r144 = s_load4(cb1, base_cb1 + 144u);
+        uint4 r160 = s_load4(cb1, base_cb1 + 160u);
+        uint4 r176 = s_load4(cb1, base_cb1 + 176u);
+        uint4 r208 = s_load4(cb1, base_cb1 + 208u);
+        uint4 r224 = s_load4(cb1, base_cb1 + 224u);
+        uint4 r240 = s_load4(cb1, base_cb1 + 240u);
 
         float v184 = asfloat(r0.z);
         float v183 = asfloat(r0.w);
@@ -218,7 +238,7 @@ float4 main(PSInput inp) : SV_Target0
         [branch]
         if (!(v401 > 0.0f))
         {
-            return float4(0.0f, 0.0f, 0.0f, 0.0f);
+            discard;
         }
     }
 
@@ -231,16 +251,16 @@ float4 main(PSInput inp) : SV_Target0
     ByteAddressBuffer cb2;
     uint base_cb2;
     cbv_open(tab_b + 224u, cb2, base_cb2);
-    uint4 c2_0 = cb2.Load4(base_cb2);
-    uint4 c2_16 = cb2.Load4(base_cb2 + 16u);
-    uint4 c2_32 = cb2.Load4(base_cb2 + 32u);
+    uint4 c2_0 = s_load4(cb2, base_cb2);
+    uint4 c2_16 = s_load4(cb2, base_cb2 + 16u);
+    uint4 c2_32 = s_load4(cb2, base_cb2 + 32u);
 
     float v433 = saturate((abs(v418) - 8.0f) * asfloat(0x3d888889u));
 
     ByteAddressBuffer raw_a192;
     uint base_a192;
     raw_open(tab_a + 192u, raw_a192, base_a192);
-    uint v436 = raw_a192.Load(base_a192 + 1520u);
+    uint v436 = WaveReadLaneFirst(raw_a192.Load(base_a192 + 1520u));
 
     float v434 = float(c2_32.w);
     float v437 = float(c2_32.z);

@@ -2668,6 +2668,23 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Effective D3D12 acceleration-structure build flags: when `fast_dynamic_blas` is active,
+/// per-frame dynamic updatable non-compacted bottom-level structures (`!top`, `ALLOW_UPDATE`,
+/// without `ALLOW_COMPACTION` — skinned characters, cloth, deforming vehicles) use
+/// `PREFER_FAST_BUILD` (clearing mutually exclusive `PREFER_FAST_TRACE`), while static/compacted
+/// BLASes, rehydrated world BLASes, and TLASes keep their original fast-trace SAH quality.
+#[inline]
+fn effective_build_flags(top: bool, flags: u32, fast_dynamic_blas: bool) -> u32 {
+    const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    if fast_dynamic_blas && !top && (flags & ALLOW_UPDATE != 0) && (flags & ALLOW_COMPACTION == 0) {
+        (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2677,6 +2694,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = effective_build_flags(top, flags, crate::perf_flags::opt_rt_fast_dynamic_blas());
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3054,6 +3072,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let coalesce_rt = crate::perf_flags::opt_rt_fast_dynamic_blas();
+    let mut instances_bound = false;
+    let mut dispatched_arrays: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3080,7 +3101,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        let need_uav_barrier = if !coalesce_rt {
+            ready.copies.instances.bind(l);
+            true
+        } else if !instances_bound {
+            ready.copies.instances.bind(l);
+            instances_bound = true;
+            dispatched_arrays.push(array.at);
+            true
+        } else if dispatched_arrays.contains(&array.at) {
+            true
+        } else {
+            dispatched_arrays.push(array.at);
+            false
+        };
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
@@ -3100,7 +3134,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
             // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            if need_uav_barrier {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3109,16 +3145,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         tables.push((k, out.clone(), holds, ranges));
         written.push(out);
     }
-    if !written.is_empty() {
+    for w in &written {
+        l.keep(w);
+    }
+    if !written.is_empty() && !coalesce_rt {
         let mut barriers = vec![uav_barrier()];
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
-        }
     }
     // The builds.
     let mut descs = Vec::new();
@@ -3383,10 +3419,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
+    // One barrier for the decoded/instance inputs, the builds, and the copies of the positions:
+    // both read what shaders wrote earlier on this list (skinned vertices), and a copy written
+    // again in place may have been read by a dispatch before it.
     let mut before = vec![uav_barrier()];
+    if coalesce_rt && !written.is_empty() {
+        before.extend(written.iter().map(|w| {
+            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        }));
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
@@ -3415,12 +3456,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        if coalesce_rt && let Some(p) = &post {
+            l4.ResourceBarrier(&[
+                uav_barrier(),
+                transition(
+                    &p.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+            ]);
+            l.keep(&p.resource);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, post.as_ref(), &jobs, &descs, coalesce_rt);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -3457,8 +3510,9 @@ fn give_sizes(
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    already_transitioned: bool,
 ) {
-    if let Some(post) = post {
+    if !already_transitioned && let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds,
         // and `record_jobs` already emitted a global UAV barrier immediately
         // before calling `give_sizes`, so only the `post` state transition is
@@ -5099,5 +5153,46 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn effective_build_flags_upgrades_only_dynamic_non_compacted_blas() {
+        use super::*;
+        const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+        const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        const MIN_MEM: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+        const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+
+        // Dynamic updatable non-compacted BLAS: clears FAST_TRACE and sets FAST_BUILD, preserving update/min_mem bits.
+        assert_eq!(
+            effective_build_flags(false, ALLOW_UPDATE | FAST_TRACE, true),
+            ALLOW_UPDATE | FAST_BUILD
+        );
+        assert_eq!(
+            effective_build_flags(false, ALLOW_UPDATE | FAST_TRACE | MIN_MEM | PERFORM_UPDATE, true),
+            ALLOW_UPDATE | FAST_BUILD | MIN_MEM | PERFORM_UPDATE
+        );
+        // Never sets mutually exclusive FAST_TRACE and FAST_BUILD simultaneously.
+        let dyn_flags = effective_build_flags(false, ALLOW_UPDATE | FAST_TRACE, true);
+        assert_eq!(dyn_flags & (FAST_TRACE | FAST_BUILD), FAST_BUILD);
+
+        // Compacted BLAS, non-updatable static/rehydrated BLAS, and TLAS keep original FAST_TRACE.
+        assert_eq!(
+            effective_build_flags(false, ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE, true),
+            ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE
+        );
+        assert_eq!(effective_build_flags(false, FAST_TRACE, true), FAST_TRACE);
+        assert_eq!(
+            effective_build_flags(true, ALLOW_UPDATE | FAST_TRACE, true),
+            ALLOW_UPDATE | FAST_TRACE
+        );
+
+        // Disabled switch leaves all flags untouched.
+        assert_eq!(
+            effective_build_flags(false, ALLOW_UPDATE | FAST_TRACE, false),
+            ALLOW_UPDATE | FAST_TRACE
+        );
     }
 }

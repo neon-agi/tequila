@@ -87,6 +87,16 @@ pub(crate) fn opt_coalesce_parts() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_rt_fast_dynamic_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_RT_FAST_DYNAMIC_BLAS",
+        "prefer fast BVH build for dynamic updatable non-compacted BLASes and coalesce RT batch barriers",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
