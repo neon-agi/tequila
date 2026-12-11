@@ -18,7 +18,7 @@ Built on top of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`amd-4.6
 - **Driver:** AMD Software: Adrenalin Edition **26.11+**
 
 ### Guided Install (Recommended)
-1. Download and extract **`TEQUILA-v2.10.1-windows-amd.zip`** from [Releases](https://github.com/neon-agi/tequila/releases).
+1. Download and extract **`TEQUILA-v2.11.0-windows-amd.zip`** from [Releases](https://github.com/neon-agi/tequila/releases).
 2. Double-click **`TEQUILA-Setup.exe`** (native zero-dependency Windows GUI wizard):
    - **Auto-detects your GPU, L1/L0 VRAM, and Strix Halo UMA carveout** via DXGI and recommends the optimal preset.
    - **Links your existing game folder without copying 100+ GB** (writes the path to `runner\game_dir.txt`, or automatically uses `game\game_scarlett_master.exe` if placed inside the install folder).
@@ -45,10 +45,10 @@ Double-clicking **`launch.exe`** starts **Xbox Series X** mode with `-skipToIIS`
 .\launch.exe --intro      # Keep the intro video
 ```
 
-### In-Game Hotkeys
+### In-Game Hotkeys & Controls
 - **`F9`** — Toggle **TEQUILA** performance overlay (FPS, frame-time graph, RAM, VRAM pools, version).
-- **`F10`** — Open **TEQUILA Settings** menu (live upscaler mode, FSR 2x Frame Gen, sharpening, shadows/GI).
-- **`F6`** — Toggle native 1:1 mouse camera capture (`[` / `]` adjust sensitivity; keys in `runner\bindings.ini`).
+- **`F10`** — Open **TEQUILA Settings** menu (live upscaler mode, FSR 2x Frame Gen, sharpening, shadows/GI, and the live **Controls** tab with configurable **Right-Stick keyboard keys** `I/K/J/L`, `Mouse1`–`Mouse5` bindings, and `Classic` / `Modern` / `Custom` profiles saved to `runner\controls.ini`).
+- **`F6`** — Toggle native 1:1 mouse camera capture (`[` / `]` adjust sensitivity; world-map cursor/drag/scroll zoom, keyboard driving, and live auto-switching KB+M / PlayStation / Xbox button prompts enabled out of the box).
 - **`F7`** — Toggle first-person view.
 
 ---
@@ -89,7 +89,7 @@ TEQUILA automatically scales its memory caps and geometry placement (`cardmem::u
 
 ---
 
-## TEQUILA Architecture & Optimizations (`v2.0.0` → `v2.10.1`)
+## TEQUILA Architecture & Optimizations (`v2.0.0` → `v2.11.0`)
 
 ### 1. Direct Strix Halo UMA Memory Engine
 - **Lock-Free Parallel Direct `GPU_UPLOAD` Fed Graphics Heap (`LARP_UMA_DIRECT_HEAP=1`):** Maps the `174 MB` fed heap persistently for all 12 Zen 5 cores (`_mm_sfence()`), eliminating ~11,457 `CopyBufferRegion`s/frame and cutting copy-queue GPU stalls by **`-92%`**.

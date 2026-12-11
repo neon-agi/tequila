@@ -13683,7 +13683,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(Some(card_clock_line(frames, ms)), copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -13953,7 +13953,7 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let raw_target = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let raw_target = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         let current_hwnd = {
             let raw = SHOWN_IN.load(Ordering::Acquire);
             (raw != 0).then(|| HWND(raw as *mut _)).or_else(title_window)
@@ -15916,17 +15916,84 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// Callback installed by the runtime (`larp-hle`) to observe and optionally
+/// consume Win32 messages delivered to the host presenter window.
+pub type WindowMessageHandler = fn(*mut std::ffi::c_void, u32, usize, isize) -> bool;
+
+static ON_PRESENTER_MESSAGE: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[inline]
+fn decode_presenter_message_handler(raw: *mut ()) -> Option<WindowMessageHandler> {
+    if raw.is_null() {
+        None
+    } else {
+        // SAFETY: `ON_PRESENTER_MESSAGE` only stores null or a valid
+        // `WindowMessageHandler` function pointer cast to `*mut ()`.
+        Some(unsafe { std::mem::transmute::<*mut (), WindowMessageHandler>(raw) })
+    }
+}
+
+/// Atomically installs (or clears) the presenter window message handler,
+/// returning any previously installed handler.
+pub fn on_presenter_message(
+    handler: Option<WindowMessageHandler>,
+) -> Option<WindowMessageHandler> {
+    let next = handler.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    decode_presenter_message_handler(ON_PRESENTER_MESSAGE.swap(next, Ordering::AcqRel))
+}
+
+/// Dispatches a presenter window message to the registered [`WindowMessageHandler`],
+/// returning `true` when the handler consumed the message.
+pub fn dispatch_presenter_message(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    decode_presenter_message_handler(ON_PRESENTER_MESSAGE.load(Ordering::Acquire))
+        .is_some_and(|handler| handler(hwnd, message, wparam, lparam))
+}
+
+fn handle_presenter_window_proc(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    // Suppress keyboard menu activation (Alt / F10) so Windows never stalls
+    // the presenter window thread in a modal menu loop (mirroring `lifecycle.rs`).
+    if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
+        return true;
+    }
+    if alt_enter(hwnd, message, wparam, lparam) {
+        return true;
+    }
+    dispatch_presenter_message(hwnd, message, wparam, lparam)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
+    if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// What the layer does after Alt+Enter switched the shown window, given
+/// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
+/// menu's row shows it and the next start opens in it). Only the key calls
+/// it: the menu's own switch ([`set_borderless`]) and the start's do not.
+static ON_ALT_ENTER: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets what Alt+Enter's switch is followed by.
+pub fn on_alt_enter(switched: fn(bool)) {
+    let _ = ON_ALT_ENTER.set(switched);
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or
@@ -15940,11 +16007,32 @@ extern "system" fn window_proc(
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+/// The window back as it was, if it is borderless ([`set_borderless`]).
+const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+
+/// Makes the shown window borderless over its monitor (`on`) or puts it
+/// back as it was, as Alt+Enter does, on the window's own thread. False if
+/// no window is shown yet.
+pub fn set_borderless(on: bool) -> bool {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return false;
+    }
+    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
+    // SAFETY: a plain post to the window the swap chain was made for.
+    unsafe { PostMessageW(Some(HWND(hwnd as *mut std::ffi::c_void)), message, WPARAM(0), LPARAM(0)).is_ok() }
+}
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     // The startup display mode (`LARP_DISPLAY_MODE`): borderless once, on the window's thread.
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            switch_borderless(HWND(hwnd));
+        }
+        return true;
+    }
+    if message == WM_APP_WINDOWED {
+        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             switch_borderless(HWND(hwnd));
         }
         return true;
@@ -16002,6 +16090,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         let now = BORDERLESS_NOW.load(Ordering::Relaxed);
         if BORDERLESS_ASKED.load(Ordering::Relaxed) != 0 {
             BORDERLESS_ASKED.store(if now { 2 } else { 1 }, Ordering::Relaxed);
+        }
+        if let Some(switched) = ON_ALT_ENTER.get() {
+            switched(now);
         }
     }
     true

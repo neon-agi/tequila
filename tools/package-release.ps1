@@ -58,6 +58,7 @@ $StageRunner = Join-Path $StageDir "runner"
 New-Item -ItemType Directory -Path $StageRunner -Force | Out-Null
 Copy-Item (Join-Path $RunnerDir "bin") (Join-Path $StageRunner "bin") -Recurse -Force
 Copy-Item (Join-Path $RepoDir "presets\options.ini") (Join-Path $StageRunner "options.ini") -Force
+Copy-Item (Join-Path $RepoDir "presets\controls.ini") (Join-Path $StageRunner "controls.ini") -Force
 Copy-Item (Join-Path $RepoDir "presets\bindings.ini") (Join-Path $StageRunner "bindings.ini") -Force
 Copy-Item (Join-Path $RunnerDir "BUILD.txt") (Join-Path $StageRunner "BUILD.txt") -Force
 

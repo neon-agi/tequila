@@ -173,6 +173,10 @@ fn run() -> Result<i32, String> {
     cmd.env("LARP_DESCRIPTOR_STRIPES", "1");
     cmd.env("LARP_COPY_MEMO", "1");
     cmd.env("LARP_TEXTURE_AT_CACHE", "1");
+    // Modern KB+M defaults (live auto-switch with gamepad + F10 Controls right-stick bindings).
+    cmd.env("LARP_MOUSE_CAMERA", "direct");
+    cmd.env("LARP_KEYBOARD_DRIVING", "1");
+    cmd.env("LARP_VEHICLE_AUTO_CENTER", "0");
 
     if opt(&opts, "shader_replace", "on") == "off" {
         let none_dir = bin_dir.join("shader-replace-none");
@@ -207,8 +211,52 @@ fn run() -> Result<i32, String> {
     set_if_not_default(&mut cmd, "amd_fast_lower", "LARP_AMD_FAST_LOWER", "default");
     set_if_not_default(&mut cmd, "audio_gain", "LARP_DSP_GAIN", "default");
 
-    if opt(&opts, "darner_mouse", "default") == "on" {
-        cmd.env("LARP_MNK", "1");
+    match opt(&opts, "controls", "default") {
+        "mnk" => {
+            cmd.env("LARP_CONTROLS", "mnk");
+        }
+        "pad" => {
+            cmd.env("LARP_CONTROLS", "pad");
+        }
+        "auto" => {
+            cmd.env("LARP_CONTROLS", "auto");
+        }
+        _ => match opt(&opts, "darner_mouse", "default") {
+            "on" => {
+                cmd.env("LARP_CONTROLS", "mnk");
+            }
+            "off" => {
+                cmd.env("LARP_CONTROLS", "pad");
+            }
+            _ => {}
+        },
+    }
+    match opt(&opts, "mouse_camera", "default") {
+        "stick" => {
+            cmd.env("LARP_MOUSE_CAMERA", "stick");
+        }
+        "direct" => {
+            cmd.env("LARP_MOUSE_CAMERA", "direct");
+        }
+        _ => {}
+    }
+    match opt(&opts, "keyboard_driving", "default") {
+        "off" | "0" => {
+            cmd.env("LARP_KEYBOARD_DRIVING", "0");
+        }
+        "on" | "1" => {
+            cmd.env("LARP_KEYBOARD_DRIVING", "1");
+        }
+        _ => {}
+    }
+    match opt(&opts, "vehicle_auto_center", "default") {
+        "on" | "1" => {
+            cmd.env("LARP_VEHICLE_AUTO_CENTER", "1");
+        }
+        "off" | "0" => {
+            cmd.env("LARP_VEHICLE_AUTO_CENTER", "0");
+        }
+        _ => {}
     }
     if opt(&opts, "uma_zerocopy", "off") == "on" {
         cmd.env("LARP_UMA_ZEROCOPY", "1");

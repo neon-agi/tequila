@@ -81,14 +81,17 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod hud_layout;
 pub(crate) mod hudless;
 mod host;
+pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod output_mode;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -131,7 +134,12 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{
+    WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message,
+    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    set_borderless,
+};
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

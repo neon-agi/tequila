@@ -218,11 +218,15 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            if execute {
+            let (stream_budget, card_budget) = if execute {
+                let budgets = run::menu_choices(&exe, stream_budget, card_budget);
                 advisor::check();
                 mods::load_mfg();
                 mods::load_mods();
-            }
+                budgets
+            } else {
+                (stream_budget, card_budget)
+            };
             run::run(
                 &exe,
                 unimplemented,

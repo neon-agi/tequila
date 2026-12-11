@@ -30,12 +30,15 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
+pub mod inputnames;
+pub mod mapmouse;
 pub mod modules;
 pub mod mousehook;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -110,4 +113,17 @@ impl ImportResolver for HleResolver {
             None => Resolution::Missing,
         }
     }
+}
+
+/// A hook's after stub (`mapmouse`, `vehicle`, `mousehook`) ran on a thread
+/// with no call of the hooked function pending: the return address it would
+/// put back is lost, so the title cannot go on.
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    let text = format!(
+        "TEQUILA: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
+        std::thread::current().name().unwrap_or("?")
+    );
+    tracing::error!("{text}");
+    larp_loader::log_crash(&text);
+    std::process::abort();
 }

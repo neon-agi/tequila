@@ -696,8 +696,8 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
         copy_file_safe(&build_txt, &dst_runner.join("BUILD.txt"), cfg.dry_run)?;
     }
 
-    // Install options.ini and bindings.ini if not already present (preserves user tweaks on upgrade).
-    for name in ["options.ini", "bindings.ini"] {
+    // Install options.ini, controls.ini, and bindings.ini if not already present (preserves user tweaks on upgrade).
+    for name in ["options.ini", "controls.ini", "bindings.ini"] {
         let dst = dst_runner.join(name);
         if !dst.is_file() {
             let src = cfg

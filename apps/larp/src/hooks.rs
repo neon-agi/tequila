@@ -269,7 +269,7 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (range allocator): its race can hang the title");
         return;
     };
-    for (i, rva) in [r.lock_fn, r.unlock_fn, r.lock].into_iter().enumerate() {
+    for (i, rva) in [r.lock, r.unlock, r.lock_object].into_iter().enumerate() {
         RANGE_LOCK[i].store(base + rva, Ordering::Release);
     }
     let f = r.slot_ensure;

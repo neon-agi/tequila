@@ -3,6 +3,16 @@
 TEQUILA (**AMD Strix Halo & RDNA 3.5 Direct-UMA Runtime**) release history, built on top of `iceboerg00/larp-amd` (`amd-4.6.1`) and `larpcity/larp` (`amd-v1.3.1`).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v2.11.0 — TEQUILA] – 2026-12-11
+
+### Added
+- **Modern Mouse & Keyboard + Live F10 Controls Stack (Zero Shader-Cache Invalidation):**
+  - Ported `larpcity/main`'s unified KB+M input engine (`mouse.rs`, `taps.rs`, `mapmouse.rs`, `vehicle.rs`, `mousehook.rs`, `inputnames.rs`, `haptics.rs`, `ps5_trigger.rs`, `touchpad.rs`, `settings/*`) replacing the legacy Darner `mnk.rs` backend.
+  - **Configurable Right-Stick Keyboard & Mouse-Button Bindings (`runner\controls.ini` + live `F10 -> Controls`):** Bind `right_stick_up/down/left/right` (default `I/K/J/L`), mouse buttons (`Mouse1`–`Mouse5`) on any action, and two-stick puzzle/hotwiring drag (`left_stick_drag = MOUSE4`, `right_stick_drag = R, MOUSE5`) — all editable live in F10 without restarting.
+  - **World-Map Mouse & Native Vehicle/Flight Handling:** Direct mouse cursor, drag panning, and scroll-wheel zoom on the world map; live keyboard driving toggle (`W/S` gas/brake, `A/D` steer, `Space` handbrake, `Shift/Ctrl` lean), free vehicle camera (`LARP_VEHICLE_AUTO_CENTER=0`), classic PC pilot-seat flight keys, and hitch-proof tap delivery.
+  - **Live Auto-Switching Button Prompts (`LARP_CONTROLS=auto`, `LARP_PROMPTS=auto`):** Prompts automatically switch live between PC keycaps (matching your custom `controls.ini` keys), PlayStation DualSense/DS4 symbols, and Xbox icons based on the last device used.
+  - **Upgraded F9 Painted Overlay & F10 Menu:** Added `menu_choices` persistence for F10 layer settings and kept `TEQUILA <version>` + `TEQUILA Settings` branding intact across overlay and menu.
+
 ## [v2.10.1 — TEQUILA] – 2026-12-11
 
 ### Added
