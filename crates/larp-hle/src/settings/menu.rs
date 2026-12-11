@@ -256,22 +256,44 @@ pub(super) fn switch_style(s: &mut State) {
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
+/// Curated AMD-only Picture tab rows shown in F10 (fits cleanly on one screen,
+/// zero NVIDIA-specific options or rarely-touched clutter; other keys in
+/// `settings.ini` continue to be honoured normally).
+const AMD_PICTURE_KEYS: &[&str] = &[
+    "resolution",
+    "frame_rate",
+    "upscaler",
+    "upscaler_mode",
+    "upscaler_sharpening",
+    "frame_generation",
+    "exposure",
+    "gamma",
+    "taa",
+    "motion_blur",
+    "texture_detail",
+    "first_person",
+];
+
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    let target = match page {
-        TAB_PICTURE => Page::Picture,
-        TAB_UNTESTED => Page::Untested,
-        _ => return Vec::new(),
-    };
-    let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
-        .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
-    if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+    match page {
+        TAB_PICTURE => {
+            let mut list: Vec<usize> = AMD_PICTURE_KEYS
+                .iter()
+                .filter_map(|&key| {
+                    s.opts
+                        .iter()
+                        .position(|o| o.def.page == Page::Picture && o.def.key == key)
+                })
+                .collect();
+            list.push(STYLE_ROW);
+            list
+        }
+        TAB_UNTESTED => (0..s.opts.len())
+            .filter(|&i| s.opts[i].def.page == Page::Untested)
+            .collect(),
+        _ => Vec::new(),
     }
-    list
 }
 
 /// The menu's style as a row of the classic panel (not one of the options).

@@ -73,24 +73,22 @@ struct Tab {
     sections: Vec<Section>,
 }
 
-/// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*style` is the menu's style.
+/// Clean AMD-only layout for the optional full-screen style (`M` key):
+/// only settings actually used on AMD Strix Halo, zero NVIDIA rows.
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.language", &["language"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.output", &["resolution", "frame_rate", "+display_mode", "*console"]),
+            ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation"]),
+            ("look.section.image", &["exposure", "gamma", "taa", "motion_blur", "texture_detail", "first_person"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
@@ -98,32 +96,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.hud",
         &[
-            ("look.section.indicators", &["+advisor"]),
             (
                 "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail"],
             ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
-        ],
-    ),
-    (
-        "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
-        &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
-        ],
-    ),
-    (
-        "look.tab.frames",
-        &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["antilag2", "reflex"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
         ],
     ),
 ];
@@ -150,14 +127,12 @@ fn untested_tab(key: &str) -> usize {
     }
 }
 
-/// The tabs with the options there are, every option in one of them.
-/// On AMD GPUs (`larp_gpu::is_amd()`), NVIDIA-only options (`*heap`,
-/// `nvapi_cvv`, `+fg_backend`, `+mfg_unlocker`, `reflex`) are hidden to keep
-/// the TEQUILA menu clean and focused.
+/// Clean AMD-only tabs: strictly honors `LAYOUT` (zero NVIDIA rows, zero
+/// unrequested `"Other"` spillovers, and hides DualSense rows when no
+/// PlayStation controller is connected).
 fn tabs(s: &State) -> Vec<Tab> {
-    let amd = larp_gpu::is_amd();
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
-    let mut placed = vec![false; s.opts.len()];
+    let has_ps_pad = crate::modules::gameinput::playstation_pad_present();
     let mut tabs: Vec<Tab> = LAYOUT
         .iter()
         .map(|(name, sections)| Tab {
@@ -169,15 +144,16 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| {
-                            if amd
+                            if !has_ps_pad
                                 && matches!(
                                     k,
-                                    "*heap" | "nvapi_cvv" | "+fg_backend" | "+mfg_unlocker" | "reflex"
+                                    "+ds_triggers"
+                                        | "+ds_trigger_strength"
+                                        | "+ds_lightbar"
+                                        | "+ds_haptics"
+                                        | "+haptics_gain"
                                 )
                             {
-                                if let Some(o) = find(k) {
-                                    placed[o] = true;
-                                }
                                 return None;
                             }
                             if k == "*style" {
@@ -189,17 +165,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*text" {
                                 return Some(Item::Text);
                             }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
-                            }
                             if k == "*restart" {
                                 return Some(Item::Restart);
-                            }
-                            if k == "*export" {
-                                return Some(Item::Export);
-                            }
-                            if k == "*import" {
-                                return Some(Item::Import);
                             }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
@@ -211,7 +178,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Console);
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
-                            placed[o] = true;
                             Some(Item::Opt(o))
                         })
                         .collect(),
@@ -219,12 +185,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
-    // Tested options this layout does not name: under "Other" in the first tab.
-    let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
-        .map(Item::Opt)
-        .collect();
-    tabs[0].sections.push(Section { title: "look.section.other", items: other });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
         if opt.def.page == Page::Untested {

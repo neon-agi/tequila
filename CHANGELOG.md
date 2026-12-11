@@ -3,6 +3,15 @@
 TEQUILA (**AMD Strix Halo & RDNA 3.5 Direct-UMA Runtime**) release history, built on top of `iceboerg00/larp-amd` (`amd-4.6.1`) and `larpcity/larp` (`amd-v1.3.1`).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v2.11.2 — TEQUILA] – 2026-12-11
+
+### Changed & Fixed
+- **Restored Full F9 Telemetry & Applied-Settings Footer on Zero-Spike Background Worker (`overlay/perf.rs`):**
+  - Restored the hardware summary (`CPU`, `RAM %`, `GPU`), `version: TEQUILA v2.11.2`, `session` timer, and crucial applied-settings footer (`RT`, `upscaler`, `mode`, `resolution`, `frame gen`, `ANTI-LAG 2`, `pipelines`) on the first F9 press (`Off -> Full -> Mini -> Off`), while keeping all OS/DXGI memory queries, `frame_lows_into`, and bitmap rasterization off the Present thread at 2 Hz (`500 ms`).
+- **Clean AMD-Only F10 Settings Menu (`menu.rs`, `look.rs`, `larp-game/src/settings.rs`, `locales/en.json`):**
+  - Restored plain **`Settings`** heading (no brand name clutter in the Settings title).
+  - Stripped all NVIDIA-specific options and choices permanently (`NVIDIA Reflex`, `NVAPI CVV`, `NVIDIA Shader Heap`, `Streamline`, `Multi-Frame Gen`, `DLSS`, `DittoSR`, `MVFG`, `3x–6x` FG) and trimmed F10's Picture tab down to the 12 core AMD settings you actually change (fits cleanly on one screen with zero scrolling) alongside the `Controls` tab for live mouse/right-stick rebinding.
+
 ## [v2.11.1 — TEQUILA] – 2026-12-11
 
 ### Changed & Optimized

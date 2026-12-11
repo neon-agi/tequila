@@ -19,8 +19,9 @@ pub(super) fn scale(height: u32) -> f32 {
 /// worker thread.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
+    let version = option_env!("LARP_VERSION").unwrap_or("dev");
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        ("TEQUILA".into(), 600, O_AMBER),
+        (format!("TEQUILA {version}"), 600, O_AMBER),
         (format!("{:.0}", s.fps), 600, O_WHITE),
         ("FPS".into(), 400, O_LABEL),
     ];
