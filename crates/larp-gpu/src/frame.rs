@@ -34,20 +34,52 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// When the last frame began, for even pacing ([`even_pacing`]).
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+/// Per event kind (`ORIGIN`, `VBLANK`, `FLIP`): when the last blocking wait
+/// ended, for [`even_pacing`]. Kept per kind so a blocking `FLIP` wait and an
+/// `ORIGIN` wait never overwrite one another's schedule anchor.
+static LAST_BEGIN: [Mutex<Option<Instant>>; 3] = [const { Mutex::new(None) }; 3];
 
-/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+fn last_begin(kind: u32) -> &'static Mutex<Option<Instant>> {
+    &LAST_BEGIN[(kind as usize).min(LAST_BEGIN.len() - 1)]
+}
+
+/// Even frame-event pacing: blocking waits (`ORIGIN` or `FLIP`, including GTA
+/// VI's blocking pre-Present `FLIP` wait while `ORIGIN` is a `0 ms` poll) end
+/// at least one [`clock_interval`] apart, never sooner to catch up after a
+/// late frame. Defaults to [`crate::perf_flags::opt_pace_present`] (on);
+/// `LARP_EVEN_PACING=0|off` or `LARP_EVEN_PACING=1|on` overrides explicitly.
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        let on = match std::env::var("LARP_EVEN_PACING") {
+            Ok(v) => {
+                let t = v.trim();
+                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("off")
+            }
+            Err(_) => crate::perf_flags::opt_pace_present(),
+        };
         if on {
-            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+            tracing::info!(
+                "frame pacing: even (blocking frame events end at least one interval after the last, never sooner to catch up)"
+            );
         }
         on
     })
+}
+
+#[inline]
+fn compute_even_wait(begun: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now))
+}
+
+#[inline]
+fn advance_even_schedule(begun: Option<Instant>, woke_at: Instant, interval: Duration) -> Instant {
+    let target = begun.map_or(woke_at, |b| b + interval);
+    if woke_at.saturating_duration_since(target) < Duration::from_millis(2) {
+        target
+    } else {
+        woke_at
+    }
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -80,6 +112,9 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
+    for slot in &LAST_BEGIN {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     S_OK
 }
 
@@ -151,7 +186,8 @@ pub(crate) extern "system" fn wait(
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let interval = clock_interval();
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -161,15 +197,14 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    //
+    // Apply even pacing to any blocking frame-event wait (`ORIGIN` or `FLIP`),
+    // not only `ORIGIN`: GTA VI polls `ORIGIN` (`timeout_ms = 0` +
+    // `TOKEN_ON_TIMEOUT`) and paces on its blocking pre-Present `FLIP` wait.
+    let even = even_pacing() && limit >= interval;
     if even {
-        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
-        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        let begun = *last_begin(kind).lock().unwrap_or_else(|e| e.into_inner());
+        wait = compute_even_wait(begun, Instant::now(), interval);
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -187,9 +222,8 @@ pub(crate) extern "system" fn wait(
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
-            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
-            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+            let mut begun = last_begin(kind).lock().unwrap_or_else(|e| e.into_inner());
+            *begun = Some(advance_even_schedule(*begun, now, interval));
         }
         S_OK
     };
@@ -240,4 +274,34 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SIXTIETH, advance_even_schedule, compute_even_wait};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn even_wait_prevents_early_catchup_after_late_frame() {
+        let t0 = Instant::now();
+        let cap_30 = Duration::from_micros(33_333);
+        // Late frame ended at t0 + 45 ms: anchor resets to t1 = t0 + 45 ms.
+        let t1 = advance_even_schedule(Some(t0), t0 + Duration::from_millis(45), cap_30);
+        assert_eq!(t1, t0 + Duration::from_millis(45));
+        // Next frame finishes CPU early 14 ms later (t1 + 14 ms): must wait 19.333 ms, not rush at 0 ms.
+        let wait = compute_even_wait(Some(t1), t1 + Duration::from_millis(14), cap_30);
+        assert_eq!(wait, Duration::from_micros(19_333));
+    }
+
+    #[test]
+    fn even_schedule_absorbs_small_sleep_overshoot_without_drift_and_zero_waits_when_gpu_bound() {
+        let t0 = Instant::now();
+        // 0.6 ms sleep overshoot at 60 fps keeps exact 16.667 ms grid target (no cumulative drift).
+        let t1 = advance_even_schedule(Some(t0), t0 + SIXTIETH + Duration::from_micros(600), SIXTIETH);
+        assert_eq!(t1, t0 + SIXTIETH);
+        // At 4K 28 fps (35.5 ms > 16.667 ms), wait is zero and anchor advances to actual wake time.
+        let gpu_done = t1 + Duration::from_micros(35_500);
+        assert_eq!(compute_even_wait(Some(t1), gpu_done, SIXTIETH), Duration::ZERO);
+        assert_eq!(advance_even_schedule(Some(t1), gpu_done, SIXTIETH), gpu_done);
+    }
 }

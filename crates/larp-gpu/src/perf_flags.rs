@@ -97,6 +97,16 @@ pub(crate) fn opt_rt_fast_dynamic_blas() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_pace_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_PACE_PRESENT",
+        "GPU-completion present pacing and catch-up oscillation prevention",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

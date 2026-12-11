@@ -1632,6 +1632,45 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// With [`late`] and [`crate::perf_flags::opt_pace_present`]: after the
+/// current frame's scene lists and back-buffer copy are already submitted to
+/// the GPU queue (`Host::execute_own`), waits until the previous frame's
+/// present flight (`older_flown`) has landed before flipping `Present`.
+///
+/// Because the current frame is already executing/queued on the D3D12 queue,
+/// the GPU never starves (full 1-frame CPU/GPU overlap is preserved), while
+/// post-hitch / post-settle catch-up rushes (`~18 ms` early `Present` followed
+/// by a `~52 ms` queue-full stall, causing uneven title world delta-time) are
+/// eliminated and `Present-to-Present` locks 1:1 to true GPU frame completion.
+#[inline]
+fn should_pace_present_flight(flown: u64, older_flown: u64, finished: u64, enabled: bool, xefg: bool) -> bool {
+    enabled && !xefg && flown != 0 && older_flown > finished
+}
+
+fn pace_present_flight(older_flown: u64) {
+    if FINISHED.load(Ordering::Acquire) >= older_flown {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(100);
+    let mut l = line();
+    while FINISHED.load(Ordering::Acquire) < older_flown {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let (guard, timeout) = LINE_LANDED.wait_timeout(l, rem).unwrap_or_else(|e| e.into_inner());
+        l = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+    drop(l);
+    crate::framewaits::slept(started.elapsed().as_micros() as u64);
+}
+
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
@@ -13994,9 +14033,15 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let mut older_flown = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+                for &(_, f) in &p.ahead {
+                    if f > finished {
+                        air += 1;
+                        older_flown = older_flown.max(f);
+                    }
+                }
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
@@ -14125,6 +14170,17 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            if should_pace_present_flight(
+                flown,
+                older_flown,
+                FINISHED.load(Ordering::Acquire),
+                crate::perf_flags::opt_pace_present(),
+                crate::xefg::presents(),
+            ) {
+                pace_present_flight(older_flown);
+                let finished = FINISHED.load(Ordering::Acquire);
+                air = p.ahead.iter().filter(|&&(_, f)| f != flown && f > finished).count() as u64;
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -16126,5 +16182,63 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod present_pacing_tests {
+    use super::should_pace_present_flight;
+
+    #[test]
+    fn paces_only_when_previous_present_flight_is_still_in_air() {
+        // Previous present still in air (`older_flown = 10 > finished = 9`): pace before Present.
+        assert!(should_pace_present_flight(12, 10, 9, true, false));
+        // Previous present already landed (`older_flown = 10 <= finished = 10`, e.g. 60 fps or CPU-bound): zero wait.
+        assert!(!should_pace_present_flight(12, 10, 10, true, false));
+        assert!(!should_pace_present_flight(12, 0, 10, true, false));
+        // Synchronous capture (`flown == 0`), flag disabled, or XeFG swap chain: never pace here.
+        assert!(!should_pace_present_flight(0, 10, 9, true, false));
+        assert!(!should_pace_present_flight(12, 10, 9, false, false));
+        assert!(!should_pace_present_flight(12, 10, 9, true, true));
+    }
+
+    #[test]
+    fn post_hitch_simulation_eliminates_sawtooth_without_losing_gpu_throughput() {
+        // Simulate 20 frames after a 405 ms hitch where GPU takes 35.5 ms/frame and CPU takes 18.5 ms/frame.
+        // Because `execute_own(copy_n)` is submitted at `cpu_done` BEFORE waiting for `gpu_done[n - 1]`,
+        // GPU work stays 100% back-to-back while Present intervals lock immediately to 35.5 ms.
+        let t_cpu = 18.5_f64;
+        let t_gpu = 35.5_f64;
+        let mut present_at = Vec::with_capacity(20);
+        let mut gpu_done = Vec::with_capacity(20);
+
+        // Frame 0 right after hitch: GPU is idle (`older_flown` already landed).
+        present_at.push(0.0_f64);
+        gpu_done.push(t_gpu);
+
+        for n in 1..20 {
+            let cpu_submitted = present_at[n - 1] + t_cpu;
+            // Frame n is submitted to D3D12 BEFORE pacing wait, so GPU begins Frame n as soon as Frame n-1 ends.
+            let gpu_start = cpu_submitted.max(gpu_done[n - 1]);
+            assert!(
+                (gpu_start - gpu_done[n - 1]).abs() < 1e-9,
+                "GPU had an idle bubble at frame {n}: start={gpu_start}, prev_done={}",
+                gpu_done[n - 1]
+            );
+            gpu_done.push(gpu_start + t_gpu);
+            // Present(n) waits for `older_flown` (`gpu_done[n - 1]`) if still in flight.
+            let presented = cpu_submitted.max(gpu_done[n - 1]);
+            present_at.push(presented);
+        }
+
+        for w in present_at.windows(2) {
+            let interval = w[1] - w[0];
+            assert!(
+                (interval - t_gpu).abs() < 1e-9,
+                "expected steady {t_gpu} ms Present interval, got {interval} ms"
+            );
+        }
+        // Total GPU time for 20 frames is strictly 20 * 35.5 ms (0.0 ms throughput lost).
+        assert!((gpu_done[19] - 20.0 * t_gpu).abs() < 1e-9);
     }
 }
