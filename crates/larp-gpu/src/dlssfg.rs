@@ -80,8 +80,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12QueryHeap,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandList, ID3D12CommandQueue, ID3D12QueryHeap,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
@@ -839,11 +840,10 @@ struct Stamps {
 }
 
 impl Stamps {
-    fn new(host: &Host) -> Option<Stamps> {
+    fn new(host: &Host, compute_ticks: u64) -> Option<Stamps> {
         // First `STAMPED_LISTS` pairs for DIRECT lists, next `STAMPED_LISTS` pairs for COMPUTE lists.
         let count = STAMPED_LISTS as u32 * 4;
         let ticks = host.queue_clock(crate::queues::GRAPHICS)?.1.max(1);
-        let compute_ticks = host.queue_clock(crate::queues::COMPUTE).map_or(0, |c| c.1);
         let mut heap: Option<ID3D12QueryHeap> = None;
         let mut back: Option<ID3D12Resource> = None;
         let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -970,7 +970,11 @@ struct Presenting {
     /// The value last signalled behind a DIRECT list of ours.
     sent: u64,
     lists: Vec<OwnList>,
-    /// Dedicated fence and command lists for async-compute FSR frame generation.
+    /// Dedicated hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue, fence, and
+    /// command lists for async-compute FSR frame generation (`Host::queues[COMPUTE]`
+    /// is `D3D12_COMMAND_LIST_TYPE_DIRECT`, which rejects `COMPUTE` lists with
+    /// `DXGI_ERROR_INVALID_CALL`).
+    compute_queue: Option<ID3D12CommandQueue>,
     compute_fence: ID3D12Fence,
     compute_sent: u64,
     /// Latest `compute_fence` value that `queues::GRAPHICS` has not yet waited on.
@@ -1034,18 +1038,31 @@ impl Presenting {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let compute_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let compute_queue = crate::fsrfg::async_compute_enabled()
+            .then(|| unsafe {
+                host.device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+            })
+            .and_then(Result::ok);
+        let compute_ticks = compute_queue
+            .as_ref()
+            .and_then(|q| unsafe { q.GetTimestampFrequency().ok() })
+            .unwrap_or(0);
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
             fence,
             sent: 0,
             lists: Vec::new(),
+            compute_queue,
             compute_fence,
             compute_sent: 0,
             compute_unwaited: 0,
             compute_lists: Vec::new(),
             pictures_in_compute: None,
-            stamps: Stamps::new(host),
+            stamps: Stamps::new(host, compute_ticks),
             pictures: None,
             feature: None,
             refused: None,
@@ -1163,6 +1180,9 @@ impl Presenting {
         kind: Option<usize>,
         record: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> bool {
+        let Some(compute_queue) = self.compute_queue.clone() else {
+            return false;
+        };
         // SAFETY: our compute fence.
         let compute_finished = unsafe { self.compute_fence.GetCompletedValue() };
         let index = match self.compute_lists.iter().position(|l| l.sent <= compute_finished) {
@@ -1217,7 +1237,12 @@ impl Presenting {
                     own.stamped = Some(k);
                 }
                 own.list.Close()?;
-                host.run_own_compute(&self.fence, wait_gfx, &own.list, &self.compute_fence, self.compute_sent + 1)
+                if wait_gfx != 0 {
+                    compute_queue.Wait(&self.fence, wait_gfx)?;
+                }
+                let raw_list: ID3D12CommandList = own.list.cast()?;
+                compute_queue.ExecuteCommandLists(&[Some(raw_list)]);
+                compute_queue.Signal(&self.compute_fence, self.compute_sent + 1)
             })()
         };
         match ran {
@@ -1889,7 +1914,10 @@ fn queue_shown(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
-    let async_fsr = !amd_path && generator == Generator::Fsr && crate::fsrfg::async_compute_enabled();
+    let async_fsr = !amd_path
+        && generator == Generator::Fsr
+        && p.compute_queue.is_some()
+        && crate::fsrfg::async_compute_enabled();
     if async_fsr && feature.is_none() {
         // FSR context creation does not touch a command list (`Context::make`),
         // so create it upfront before splitting pre-copy (DIRECT) and generate (COMPUTE).

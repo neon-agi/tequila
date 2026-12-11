@@ -9491,29 +9491,6 @@ impl Host {
         Ok(())
     }
 
-    /// Runs `list`, a closed `COMPUTE` list of frame generation's
-    /// (`crate::dlssfg`), on the async compute queue behind `wait_fence`
-    /// (`wait_value`) and signals `signal_fence` with `signal_value` behind it.
-    pub(crate) fn run_own_compute(
-        &self,
-        wait_fence: &ID3D12Fence,
-        wait_value: u64,
-        list: &ID3D12GraphicsCommandList,
-        signal_fence: &ID3D12Fence,
-        signal_value: u64,
-    ) -> windows::core::Result<()> {
-        // SAFETY: a closed compute list, our compute queue, and the caller's fences.
-        unsafe {
-            if wait_value != 0 {
-                self.queues[crate::queues::COMPUTE].Wait(wait_fence, wait_value)?;
-            }
-            self.queues[crate::queues::COMPUTE].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::COMPUTE].Signal(signal_fence, signal_value)?;
-        }
-        self.card_sent(crate::queues::COMPUTE);
-        Ok(())
-    }
-
     /// Orders future graphics-queue work behind `fence` reaching `value`
     /// (used when frame generation transitions async-compute outputs back to
     /// graphics-only states on `queues::GRAPHICS`).
@@ -11099,10 +11076,12 @@ impl HostList {
         sub: [u32; 6],
     ) {
         let skip_unasked = Self::twin_skip_unasked();
-        if skip_unasked && !twin.colour_uav_bound() {
-            if twin.plane_uav_bound() {
-                self.holds_twin(twin);
-            }
+        // Only skip `twin_in` for unasked stencil (`twin.through.is_some()`) once
+        // at least one depth-plane UAV dispatch has already bound `twin.plane`
+        // without ever binding `twin.colour` (so Frame 1 of a single-plane depth
+        // UAV never skips `twin_in` before `note_twin_uav_bound` stages the view).
+        if skip_unasked && twin.through.is_some() && twin.plane_uav_bound() && !twin.colour_uav_bound() {
+            self.holds_twin(twin);
             return;
         }
         let key = std::sync::Arc::as_ptr(depth) as usize;
