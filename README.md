@@ -1,8 +1,8 @@
 # TEQUILA
 
-**A Direct-UMA compatibility runtime for AMD Strix Halo APUs, handhelds (ROG Ally / Ally X, Legion Go) and Radeon RDNA 2 / 3 / 3.5 / 4 GPUs on Windows 11.**
+**A Direct-UMA compatibility runtime for AMD Strix Halo APUs, handhelds and RDNA 2 / 3 / 3.5 / 4 GPUs on Windows 11.**
 
-Developed and benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S (40 CUs) · 32 GB unified LPDDR5X · Adrenalin 26.11+**.
+Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM**.
 
 > **Disclaimer:** this repository, its installer and its releases contain **no third-party application files, code or copyrighted assets**. You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`) and is not affiliated with or endorsed by any developer or publisher.
 
@@ -21,7 +21,7 @@ Developed and benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S (40 CUs) · 32 
 | **OS** | Windows 11 x64 |
 | **CPU** | x86-64-v3 (`AVX2`): AMD Zen 2–5 or Intel Core. AVX-512 is used automatically on Zen 4 / 5 |
 | **GPU** | DirectX 12 Ultimate with Ray Tracing Tier 1.1: `6 GB+` VRAM, or a `16 GB+` unified-memory APU |
-| **Driver** | AMD Adrenalin **26.11+** (or the current OEM driver for ROG Ally / RDNA 3+ handhelds) |
+| **Driver** | AMD Adrenalin **26.11+** (or the current OEM driver on handhelds) |
 
 ### Option 1: Installer (recommended)
 
@@ -33,7 +33,7 @@ Developed and benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S (40 CUs) · 32 
    - keep your saved data and shader cache (`runner\cache\`) on upgrades, and back up `settings.ini` to `settings.ini.bak` when you switch presets.
 3. Start with **`launch.exe`** (or **Save & Launch** in `GameSetup.exe`).
 
-> **First launch:** shaders compile once for your GPU (about 10–25 minutes, progress shown on screen). Every launch after that boots in roughly **8 seconds** (`102,664` warm pipelines).
+> **First launch:** shaders compile once for your GPU (about 10–25 minutes, progress shown on screen). Later launches boot in roughly **8 seconds**.
 
 ### Option 2: Portable ZIP
 
@@ -62,8 +62,8 @@ Fixed presets enforce their VRAM and RAM limits (check live in the **`F9`** over
 | Hardware | Preset | Target |
 | :-- | :-- | :-- |
 | Strix Halo (32–128 GB) | **UMA Auto** (or `16 GB 4K`) | 1440p / 4K FSR Quality |
-| 16 GB handhelds (Ally, Legion Go) | **UMA Auto** (or `6 GB`) | 1080p FSR Performance + `2x FG` |
-| 24–32 GB handhelds (Ally X) | **UMA Auto** (or `8 GB`) | 1080p FSR Balanced / Performance |
+| 16 GB handhelds | **UMA Auto** (or `6 GB`) | 1080p FSR Performance + `2x FG` |
+| 24–32 GB handhelds | **UMA Auto** (or `8 GB`) | 1080p FSR Balanced / Performance |
 | 6 GB | `6 GB / 12 GB RAM` | 1080p FSR Performance |
 | 8 GB | `8 GB / 16 GB RAM` | 1080p FSR Balanced / Quality |
 | 12 GB | `12 GB / 16 GB RAM` | 1440p FSR Performance / Balanced |
@@ -91,7 +91,7 @@ Auto-switching keyboard+mouse / PlayStation / Xbox button prompts are on by defa
 
 ## Benchmarks
 
-**Setup:** Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA (`16,206 MB` dedicated `L1`) · **FSR 3.1.6 Quality** · GI Medium · VRR `tearing=true` · **frame generation off** unless stated. Results come from `runner\logs\play.log`, grouped by draw calls per frame so scenes of equal complexity are compared.
+**Setup:** Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA · FSR 3.1.6 Quality · GI Medium · VRR · frame generation off unless stated. Scenes are grouped by draw calls per frame so equal complexity is compared.
 
 | Resolution | Internal → Output |
 | :-- | :-- |
@@ -144,21 +144,21 @@ TEQUILA works with `Auto` (512 MB), `8 GB` and `16 GB` BIOS UMA carveouts.
 ## How it works
 
 ### Direct Strix Halo UMA memory engine
-- **Parallel direct `GPU_UPLOAD` heap** (`TEQUILA_UMA_DIRECT_HEAP=1`): a persistently mapped `174 MB` fed heap written by all 12 Zen 5 cores removes about 11,457 `CopyBufferRegion` calls per frame and cuts copy-queue stalls by `92%`.
+- **Parallel direct `GPU_UPLOAD` heap** (`TEQUILA_UMA_DIRECT_HEAP=1`): a persistently mapped heap written by all Zen 5 cores removes thousands of `CopyBufferRegion` calls per frame and cuts copy-queue stalls by `92%`.
 - **AVX-512 diff-copy on `WRITE_BACK L0`** (`TEQUILA_UMA_DIRECT_BUFOBJ=1`, `TEQUILA_UMA_DIRECT_TAKEN=1`): dirty-page tracking plus masked diff-copy shows `95–99.8%` of copy traffic was unchanged bytes (`7.79 → 0.10–0.40 MB` per frame).
 - **Zero-slack pools:** sparse tiles in `8 MiB` card tiles, small copies packed into `256 KiB` copy heaps (about `1.1 GB` RAM saved), unused write-combined pages decommitted early (`274 MB` saved).
 
 ### RDNA 3.5 shader translator and curated SM 6.6 overrides
 - **Native fast lowering** (`TEQUILA_AMD_FAST_LOWER=1`): hardware `legacyF32ToF16` (1 op instead of 42), native `FMax` / `FMin` / `Frc` and NaN-safe constant `legacy_mul`, while variable-operand `legacy_mul` and `med3` stay exact.
 - **Entry hoisting and loop-preheader LICM:** uniform CBV and root-table reads move behind early-out branches, which removes VGPR bloat in culled mesh pipelines. Also: `dwordx4` load coalescing, 2-bit `t252` shift packing, AMD user-SGPR root signatures.
-- **Hand-tuned 4K overrides** (`88` usable, `refused = 0`): post-process early-outs for zero-alpha skipping, a wave-size-64 histogram pass that does `1×` instead of `64×` redundant loads, a final-output pass with 243 values scalarized via `WaveReadLaneFirst`, and the ray-tracing compute shaders upgraded to `float16_t` math and `Load4`.
+- **Hand-tuned 4K overrides:** post-process early-outs, a wave-size-64 histogram pass without redundant loads, a scalarized final-output pass, and ray-tracing compute shaders upgraded to `float16_t` math and `Load4`.
 
 ### Submission, ray tracing and frame pacing
 - **Fast dynamic BLAS and barrier coalescing** (`TEQUILA_OPT_RT_FAST_DYNAMIC_BLAS=1`): total RT builds take `0.58–1.05 ms`.
 - **Submission coalescing** (`TEQUILA_OPT_COALESCE_PARTS=1`, `TEQUILA_OPT_COALESCE_EXEC=1`): queue-wait cuts of `38–68%`.
-- **Warm PSO retention** (`DRAWN_CAP = 32,000`, `DRAWN_AGE = 512`): bake-time pixel shaders and up to 32,000 graphics PSOs are built at startup, so previously seen content stays hitch-free.
+- **Warm PSO retention:** pixel shaders and thousands of graphics PSOs are built at startup, so previously seen content stays hitch-free.
 - **GPU-completion present pacing** (`TEQUILA_OPT_PACE_PRESENT=1`): frame `N` is submitted first, then `Present` waits on frame `N-1`, giving `-51%` median jitter and `6–9 ms` tighter p99.
-- **Startup and memory:** tiered `.dxil` purge, `2,048 MB` kept-mip cache inside `16 GB` `L1`, about 100,000 skipped `CreateRootSignature` calls on warm boots, and compile workers trimmed from 16 to 5.
+- **Startup and memory:** tiered `.dxil` purge, `2,048 MB` kept-mip cache inside `16 GB` `L1`, many skipped `CreateRootSignature` calls on warm boots, and trimmed compile workers.
 - **Overlay and input:** F9 telemetry renders off-present at 2 Hz (no frame spikes); F10 stays focused on AMD essentials plus live controls rebinding.
 
 ---
