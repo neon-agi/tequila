@@ -1,0 +1,2 @@
+# Preserves packed 2-bit raw-view shifts and BYTES_IN_HEAP in t252 (eliminates t253 root SRV and CPU table stripping).
+keep-translation-views
