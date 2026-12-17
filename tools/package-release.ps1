@@ -6,17 +6,24 @@
       3. TEQUILA-<Version>-SHA256SUMS.txt           (SHA-256 checksums for GitHub Releases)
 
 .DESCRIPTION
-    Stages launch.exe, runner\bin\* (tequila.exe, FSR, D3D12 Agility SDK, shader-replace,
-    SDL3, VC runtime DLLs), presets\*, runner\options.ini, runner\controls.ini,
-    runner\bindings.ini, runner\BUILD.txt, README.md, CHANGELOG.md, and LICENSE.
-    Strictly excludes game files, user saves, logs, and local shader caches.
+    Stages launch.exe, GameSetup.exe, uninstall.exe and runner\bin\* (tequila.exe, FSR, D3D12
+    Agility SDK, shader-replace, SDL3, VC runtime DLLs) from the install folder, plus presets\*,
+    runner\options.ini, runner\controls.ini, runner\bindings.ini, README.md, CHANGELOG.md and
+    LICENSE from the repo, and runner\BUILD.txt with its release/build/date lines stamped with
+    -Version. Strictly excludes game files, user saves, logs, and local shader caches.
+
+    Layout: <WorkspaceRoot>\tequila (this repo), <WorkspaceRoot>\installed (-InstallDir),
+    <WorkspaceRoot>\dist (-OutDir). The installer stub (-StubExe) defaults to
+    tequila\target\installer\TEQUILA-Setup.exe, built from installer\main.rs.
 
 .EXAMPLE
-    .\tools\package-release.ps1 -Version v2.12.0
+    .\tools\package-release.ps1 -Version v2.13.1
 #>
 param(
     [string]$Version = "",
     [string]$WorkspaceRoot = "",
+    [string]$InstallDir = "",
+    [string]$StubExe = "",
     [string]$OutDir = ""
 )
 
@@ -28,8 +35,13 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $WorkspaceRoot "dist"
 }
 $RepoDir = Join-Path $WorkspaceRoot "tequila"
-$RunnerDir = Join-Path $WorkspaceRoot "runner"
-$StubExe = Join-Path $WorkspaceRoot "TEQUILA-Setup.exe"
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = Join-Path $WorkspaceRoot "installed"
+}
+$RunnerDir = Join-Path $InstallDir "runner"
+if ([string]::IsNullOrWhiteSpace($StubExe)) {
+    $StubExe = Join-Path $RepoDir "target\installer\TEQUILA-Setup.exe"
+}
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     Push-Location $RepoDir
@@ -47,7 +59,7 @@ $StandaloneExe = Join-Path $OutDir "TEQUILA-$Version-Setup.exe"
 $ChecksumsPath = Join-Path $OutDir "TEQUILA-$Version-SHA256SUMS.txt"
 
 if (-not (Test-Path $StubExe)) {
-    throw "Required installer stub missing: $StubExe (build installer\main.rs first)"
+    throw "Required installer stub missing: $StubExe (build installer\main.rs into it first, or pass -StubExe)"
 }
 
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
@@ -58,9 +70,9 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
 # 1. Top-level portable files & docs (note: no stub TEQUILA-Setup.exe inside the portable ZIP)
 $topFiles = @(
-    @{ Src = (Join-Path $WorkspaceRoot "launch.exe"); Dst = (Join-Path $StageDir "launch.exe") },
-    @{ Src = (Join-Path $WorkspaceRoot "GameSetup.exe"); Dst = (Join-Path $StageDir "GameSetup.exe") },
-    @{ Src = (Join-Path $WorkspaceRoot "uninstall.exe"); Dst = (Join-Path $StageDir "uninstall.exe") },
+    @{ Src = (Join-Path $InstallDir "launch.exe"); Dst = (Join-Path $StageDir "launch.exe") },
+    @{ Src = (Join-Path $InstallDir "GameSetup.exe"); Dst = (Join-Path $StageDir "GameSetup.exe") },
+    @{ Src = (Join-Path $InstallDir "uninstall.exe"); Dst = (Join-Path $StageDir "uninstall.exe") },
     @{ Src = (Join-Path $RepoDir "README.md"); Dst = (Join-Path $StageDir "README.md") },
     @{ Src = (Join-Path $RepoDir "CHANGELOG.md"); Dst = (Join-Path $StageDir "CHANGELOG.md") },
     @{ Src = (Join-Path $RepoDir "LICENSE"); Dst = (Join-Path $StageDir "LICENSE") }
@@ -79,7 +91,16 @@ Copy-Item (Join-Path $RunnerDir "bin") (Join-Path $StageRunner "bin") -Recurse -
 Copy-Item (Join-Path $RepoDir "presets\options.ini") (Join-Path $StageRunner "options.ini") -Force
 Copy-Item (Join-Path $RepoDir "presets\controls.ini") (Join-Path $StageRunner "controls.ini") -Force
 Copy-Item (Join-Path $RepoDir "presets\bindings.ini") (Join-Path $StageRunner "bindings.ini") -Force
-Copy-Item (Join-Path $RunnerDir "BUILD.txt") (Join-Path $StageRunner "BUILD.txt") -Force
+# BUILD.txt: stamp release/build/date with this version so a stale install copy never ships.
+$buildLines = Get-Content (Join-Path $RunnerDir "BUILD.txt")
+$today = (Get-Date).ToString("yyyy-MM-dd")
+$buildLines = $buildLines | ForEach-Object {
+    if ($_ -match '^release: ') { "release: $Version" }
+    elseif ($_ -match '^build: TEQUILA-\S+(.*)$') { "build: TEQUILA-$Version$($Matches[1])" }
+    elseif ($_ -match '^date: ') { "date: $today" }
+    else { $_ }
+}
+[System.IO.File]::WriteAllLines((Join-Path $StageRunner "BUILD.txt"), [string[]]$buildLines, (New-Object System.Text.UTF8Encoding $false))
 
 # 3. Verified Strix Halo presets
 Copy-Item (Join-Path $RepoDir "presets") (Join-Path $StageDir "presets") -Recurse -Force

@@ -6,7 +6,7 @@ Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM**.
 
 > **Disclaimer:** this repository, its installer and its releases contain **no third-party application files, code or copyrighted assets**. You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`) and is not affiliated with or endorsed by any developer or publisher.
 
-**[⬇ Download the latest release](https://github.com/neon-agi/tequila/releases)** (`v2.13.0`): a standalone installer (`TEQUILA-v2.13.0-Setup.exe`) or a portable ZIP (`TEQUILA-v2.13.0-portable-windows-amd.zip`).
+**[⬇ Download the latest release](https://github.com/neon-agi/tequila/releases)** (`v2.13.1`): a standalone installer (`TEQUILA-v2.13.1-Setup.exe`) or a portable ZIP (`TEQUILA-v2.13.1-portable-windows-amd.zip`).
 
 **Contents:** [Quick start](#quick-start) · [Which preset?](#which-preset-should-i-use) · [Launcher & hotkeys](#launcher-flags--hotkeys) · [Benchmarks](#benchmarks) · [BIOS UMA guide](#bios-uma-memory-guide-32-gb-strix-halo) · [How it works](#how-it-works) · [Stability rules](#stability-rules) · [Build](#build-from-source)
 
@@ -25,7 +25,7 @@ Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM**.
 
 ### Option 1: Installer (recommended)
 
-1. Download **`TEQUILA-v2.13.0-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases) and run it.
+1. Download **`TEQUILA-v2.13.1-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases) and run it.
 2. The installer will:
    - detect your GPU, VRAM and RAM (UMA or discrete) and pick the matching preset;
    - link your existing application folder **without copying 100+ GB**;
@@ -37,7 +37,7 @@ Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM**.
 
 ### Option 2: Portable ZIP
 
-1. Extract `TEQUILA-v2.13.0-portable-windows-amd.zip` anywhere (for example `D:\Games\TEQUILA\`).
+1. Extract `TEQUILA-v2.13.1-portable-windows-amd.zip` anywhere (for example `D:\Games\TEQUILA\`).
 2. Run `GameSetup.exe`, choose your application folder and preset.
 3. Run `launch.exe`.
 
@@ -47,10 +47,10 @@ Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM**.
 
 ```powershell
 # Show detected hardware tier and recommended preset
-.\TEQUILA-v2.13.0-Setup.exe --probe
+.\TEQUILA-v2.13.1-Setup.exe --probe
 
 # Install with a zero-copy link and a preset (uma-auto, 6gb, 8gb, 8gb-quality, 12gb, 16gb, 4k)
-.\TEQUILA-v2.13.0-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset uma-auto
+.\TEQUILA-v2.13.1-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset uma-auto
 ```
 
 ---
@@ -182,18 +182,18 @@ Verified on Strix Halo (Radeon 8060S):
 ```powershell
 # 1. Runtime (portable x86-64-v3 + runtime AVX-512; compiles the HLSL overrides via dxc)
 cargo build --offline --locked --release -p tequila
-Copy-Item target\release\tequila.exe ..\runner\bin\tequila.exe -Force
-Copy-Item target\shader-replace\* ..\runner\bin\shader-replace\ -Recurse -Force
+Copy-Item target\release\tequila.exe ..\installed\runner\bin\tequila.exe -Force
+Copy-Item target\shader-replace\* ..\installed\runner\bin\shader-replace\ -Recurse -Force
 
 # 2. Launcher, configurator, uninstaller, installer
 $flags = "--edition","2024","-C","opt-level=3","-C","target-cpu=x86-64-v3","-C","strip=symbols","-C","link-arg=/DEBUG:NONE","-D","warnings"
-rustc @flags launcher\main.rs    -o ..\launch.exe
-rustc @flags gamesetup\main.rs   -o ..\GameSetup.exe
-rustc @flags uninstaller\main.rs -o ..\uninstall.exe
-rustc @flags installer\main.rs   -o ..\TEQUILA-Setup.exe
+rustc @flags launcher\main.rs    -o ..\installed\launch.exe
+rustc @flags gamesetup\main.rs   -o ..\installed\GameSetup.exe
+rustc @flags uninstaller\main.rs -o ..\installed\uninstall.exe
+rustc @flags installer\main.rs   -o target\installer\TEQUILA-Setup.exe
 
 # 3. Package the installer, portable ZIP and SHA-256 checksums
-powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v2.13.0
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v2.13.1
 ```
 
 ---
