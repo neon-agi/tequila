@@ -2,6 +2,11 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v2.13.1 - TEQUILA] - 2026-12-17
+
+### Fixed
+- **Startup crash after controller detection (`gameinput.rs`):** the virtual input device ID copied the 7-byte name `tequila` into a 4-byte slice, panicking inside a non-unwinding callback and aborting the process. The slice is now 7 bytes.
+
 ## [v2.13.0 — TEQUILA] – 2026-12-14
 
 ### Added, Changed & Fixed
