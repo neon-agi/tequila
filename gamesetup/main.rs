@@ -131,7 +131,7 @@ struct BrowseInfoW {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
-    fn GetProcAddress(h_module: Hinstance, lp_proc_name: *const u8) -> *mut c_void;
+    fn GetProcAddress(h_module: Hinstance, lp_proc_name: *const u8) -> *const c_void;
     fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
