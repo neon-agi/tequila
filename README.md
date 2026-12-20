@@ -74,8 +74,8 @@ Everything TEQUILA writes, caches, logs, or captures stays **strictly inside you
     ├── cache\            # Warm shader cache, compiled pipeline blobs, dstorage, images, and ngx\ (DLSS data)
     ├── data\             # Saves & in-game settings.ini (protected on upgrades and optional uninstall keep)
     ├── logs\             # Per-run logs (runNNN-*.log), latest play.log mirror, runs.tsv, raw PresentMon CSVs
-    ├── bench\            # Preloaded `downtown` golden save, scripts, suites, history.jsonl & reports\
-    │   ├── golden\       # Isolated golden save snapshots (`downtown` preloaded; saves-only, no settings.xml)
+    ├── bench\            # Automated bench scripts, suites, golden snapshots, history.jsonl & reports\
+    │   ├── golden\       # Isolated golden saves (`downtown` preloaded by Setup.exe; saves-only, no settings.xml)
     │   ├── reports\      # Shareable bench-runNNN.md, portwatch-runNNN.md, *-pm.csv & proof PNGs
     │   └── suites\       # Custom A/B suite INI files
     ├── options.ini       # Runtime & overlay configuration
@@ -134,10 +134,16 @@ Measured via **`benchmark.exe`** (auto-selected preloaded **`downtown`** golden 
 
 `benchmark.exe` ships with every install (and can also be triggered directly from the in-game **`F9`** menu or **`launch.exe --benchmark`**). Out of the box, right after installation, it is:
 
-- **Preloaded with the clean `downtown` golden save** (`runner\bench\golden\downtown\7952987A\saves\`, saves-only with zero stale `settings.xml`), auto-selected unless you pass `--golden <name>` or `--fresh-boot`.
+- **Preloaded clean `downtown` golden save (`TEQUILA-v3.0.0-Setup.exe` only):** the standalone installer embeds the saves-only `downtown` snapshot (`runner\bench\golden\downtown\7952987A\saves\`, zero stale `settings.xml`) and auto-selects it unless you pass `--golden <name>` or `--fresh-boot`. Both the Git repository and **`TEQUILA-v3.0.0-portable-windows-x64.zip`** contain **zero save files**.
 - **PortWatch-compliant by default** (`RT = on`, `FG = off`, lossless Series X, `upscaler_sharpening = off`, `unprofiled` raw FPS, never mutates your real `runner\data\7952987A\settings.ini`). Pass `--custom-settings` to allow FG 2x or custom overrides.
 - **Cold-cache / first-run aware:** if `runner\cache\pipelines\` is cold after a fresh install, `benchmark.exe` automatically runs a **one-time warmup pass** (up to `--compile-timeout 3600s` pre-`r0s`) to compile shaders & pipelines — excluded from `history.jsonl` and PortWatch packs — then automatically runs the clean warm measured benchmark with a separate `240s` post-`r0s` watchdog.
 - **Isolated & self-contained:** bundles **PresentMon 2.6.0**, captures a mid-run proof PNG with the translucent Full Perf HUD visible, and **never touches your real saves**.
+
+### Creating your own golden save (Portable ZIP or custom scene)
+
+1. Run **`launch.exe`**, complete the intro/first-time setup, and load into the scene you want to benchmark (e.g., Downtown).
+2. Create a manual save in-game via the phone and close the game cleanly.
+3. Run **`.\benchmark.exe --save-golden downtown`** (copies only `saves\` into `runner\bench\golden\downtown\`, excluding `settings.xml` and `settings.ini`). Future `.\benchmark.exe` runs will auto-select it.
 
 ### Common commands (run from `<InstallDir>`)
 

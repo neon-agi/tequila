@@ -104,17 +104,15 @@ $buildLines = $buildLines | ForEach-Object {
 }
 [System.IO.File]::WriteAllLines((Join-Path $StageRunner "BUILD.txt"), [string[]]$buildLines, (New-Object System.Text.UTF8Encoding $false))
 
-# 3. Verified Strix Halo presets & automated benchmark scripts
+# 3. Verified presets & automated benchmark scripts (keep golden saves OUT of portable ZIP)
 Copy-Item (Join-Path $RepoDir "presets") (Join-Path $StageDir "presets") -Recurse -Force
-$StageBench = Join-Path $StageRunner "bench"
+$StagePresetsGolden = Join-Path $StageDir "presets\golden"
+if (Test-Path $StagePresetsGolden) { Remove-Item $StagePresetsGolden -Recurse -Force }
+$StageBench = Join-Path $StageDir "runner\bench"
 New-Item -ItemType Directory -Path $StageBench -Force | Out-Null
 Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot.script") (Join-Path $StageBench "fresh-boot.script") -Force
 Copy-Item (Join-Path $RepoDir "presets\bench-golden-save.script") (Join-Path $StageBench "golden-save.script") -Force
 Copy-Item (Join-Path $RepoDir "presets\bench-suite-example.ini") (Join-Path $StageBench "suite-example.ini") -Force
-$GoldenSrc = Join-Path $RepoDir "presets\golden"
-if (Test-Path $GoldenSrc) {
-    Copy-Item $GoldenSrc (Join-Path $StageBench "golden") -Recurse -Force
-}
 
 # Strip any stray .pdb debug files and enforce zero-PDB policy
 Get-ChildItem -Path $StageDir -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force
@@ -123,15 +121,19 @@ if ($leftoverPdbs.Count -gt 0) {
     throw "Safety violation: .pdb files found in release staging folder!"
 }
 
-# Safety check: guarantee zero game files, saves, logs, or caches slipped into the package
-$forbidden = @("game", "runner\cache", "runner\data", "runner\logs")
+# Safety check: guarantee zero game files, saves, logs, or caches slipped into the portable ZIP
+$forbidden = @("game", "runner\cache", "runner\data", "runner\logs", "presets\golden", "runner\bench\golden")
 foreach ($rel in $forbidden) {
     if (Test-Path (Join-Path $StageDir $rel)) {
-        throw "Safety violation: forbidden path '$rel' found in release staging folder!"
+        throw "Safety violation: forbidden path '$rel' found in portable staging folder!"
     }
 }
+$straySaves = @(Get-ChildItem -Path $StageDir -Recurse -Directory -Filter "saves" -ErrorAction SilentlyContinue)
+if ($straySaves.Count -gt 0) {
+    throw "Safety violation: 'saves' directory found in portable staging folder!"
+}
 
-# 4. Build clean Portable ZIP archive
+# 4. Build clean Portable ZIP archive (zero golden saves)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory(
     $StageDir,
@@ -141,24 +143,50 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 )
 
 # 5. Build Standalone self-contained TEQUILA-<Version>-Setup.exe:
-#    [TEQUILA-Setup.exe stub] + [Portable ZIP payload] + [8B magic "TQLAPKG1" | u64 offset | u64 length]
-$stubBytes = [System.IO.File]::ReadAllBytes($StubExe)
-$zipBytes = [System.IO.File]::ReadAllBytes($PortableZip)
-$payloadOffset = [uint64]$stubBytes.LongLength
-$payloadLen = [uint64]$zipBytes.LongLength
-
-$fs = [System.IO.File]::Create($StandaloneExe)
+#    If presets\golden\downtown\7952987A\saves exists locally, embed it ONLY inside Setup.exe
+#    (kept strictly out of Git source and out of the portable ZIP).
+$GoldenSrc = Join-Path $RepoDir "presets\golden"
+$SetupPayloadZip = $PortableZip
+$TempPayloadZip = $null
 try {
-    $fs.Write($stubBytes, 0, $stubBytes.Length)
-    $fs.Write($zipBytes, 0, $zipBytes.Length)
-    $magic = [System.Text.Encoding]::ASCII.GetBytes("TQLAPKG1")
-    $offBytes = [System.BitConverter]::GetBytes($payloadOffset)
-    $lenBytes = [System.BitConverter]::GetBytes($payloadLen)
-    $fs.Write($magic, 0, 8)
-    $fs.Write($offBytes, 0, 8)
-    $fs.Write($lenBytes, 0, 8)
+    if (Test-Path (Join-Path $GoldenSrc "downtown\7952987A\saves")) {
+        $StageBenchGolden = Join-Path $StageBench "golden"
+        Copy-Item $GoldenSrc $StageBenchGolden -Recurse -Force
+        Get-ChildItem -Path $StageBenchGolden -Recurse -Filter "settings.xml" -ErrorAction SilentlyContinue | Remove-Item -Force
+        $TempPayloadZip = Join-Path $OutDir ".setup-payload-$Version.zip"
+        if (Test-Path $TempPayloadZip) { Remove-Item $TempPayloadZip -Force }
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $StageDir,
+            $TempPayloadZip,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
+        $SetupPayloadZip = $TempPayloadZip
+    }
+
+    # [TEQUILA-Setup.exe stub] + [ZIP payload] + [8B magic "TQLAPKG1" | u64 offset | u64 length]
+    $stubBytes = [System.IO.File]::ReadAllBytes($StubExe)
+    $zipBytes = [System.IO.File]::ReadAllBytes($SetupPayloadZip)
+    $payloadOffset = [uint64]$stubBytes.LongLength
+    $payloadLen = [uint64]$zipBytes.LongLength
+
+    $fs = [System.IO.File]::Create($StandaloneExe)
+    try {
+        $fs.Write($stubBytes, 0, $stubBytes.Length)
+        $fs.Write($zipBytes, 0, $zipBytes.Length)
+        $magic = [System.Text.Encoding]::ASCII.GetBytes("TQLAPKG1")
+        $offBytes = [System.BitConverter]::GetBytes($payloadOffset)
+        $lenBytes = [System.BitConverter]::GetBytes($payloadLen)
+        $fs.Write($magic, 0, 8)
+        $fs.Write($offBytes, 0, 8)
+        $fs.Write($lenBytes, 0, 8)
+    } finally {
+        $fs.Dispose()
+    }
 } finally {
-    $fs.Dispose()
+    if ($TempPayloadZip -and (Test-Path $TempPayloadZip)) {
+        Remove-Item $TempPayloadZip -Force
+    }
 }
 
 # 6. Emit SHA-256 checksums for GitHub Releases

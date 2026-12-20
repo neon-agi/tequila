@@ -16,12 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Restored multi-vendor `upscaler` (`dlss`, `fsr`, `off`), `frame_generation` (`off`, `2x`, `3x`, `4x`), and `frame_generator` (`dlss`, `fsr`, plus `xess` in `GameSetup.exe`).
 - **Wave-Lane Guard for Shader Overrides (`shader_replace.rs`):**
   - Added `min-wave-lanes <N>` directive (`fd46520032208bed`, `f0c91b4d2578f5bf` require `64`) so wave64-only overrides skip cleanly on wave32 GPUs without incrementing `REFUSED`.
-- **Automated PortWatch-Compliant Benchmarking & Preloaded Golden Save (`benchmark.exe`, `presets/golden/downtown/`, `tools/package-release.ps1`, `installer/main.rs`):**
-  - Preloaded the clean saves-only **`downtown`** golden snapshot (~320 KB, zero stale `storage\settings\settings.xml`) inside `presets\golden\downtown\` and seeded automatically into `runner\bench\golden\downtown\` on install and portable extraction.
+- **Automated PortWatch-Compliant Benchmarking & Preloaded Golden Save (`benchmark.exe`, `tools/package-release.ps1`, `installer/main.rs`):**
+  - The clean saves-only **`downtown`** golden snapshot (~320 KB, zero stale `storage\settings\settings.xml`) is bundled exclusively inside **`TEQUILA-v3.0.0-Setup.exe`** (strictly excluded from Git source and from **`TEQUILA-v3.0.0-portable-windows-x64.zip`**) and seeded into `runner\bench\golden\downtown\` on install.
   - `benchmark.exe` is now **PortWatch-compliant by default** (`RT=on`, `FG=off`, lossless Series X, `upscaler_sharpening=off`, unprofiled raw FPS, `PortWatch Compliance` row in `portwatch-run<NNN>.md`), auto-selects `downtown` unless `--golden`/`--fresh-boot` is passed, adds `--portwatch-4k`, `--custom-settings`, `--fresh-boot`, `--profile`, `--compile-timeout <secs>`, and `--no-warmup`.
   - Added **cold shader/pipeline cache detection** with an automatic **one-time warmup pass** (excluded from `history.jsonl` and PortWatch packs) and a **two-phase watchdog** (`compile=3600s` pre-`r0s` + `active=240s` post-`r0s`), plus bumped `bench-golden-save.script` fallback to `r360.0s`.
-  - `benchmark.exe`, `runner\bench\` templates, preloaded `downtown` golden save, and bundled PresentMon 2.6.0 are now included in both `TEQUILA-v3.0.0-Setup.exe` and `TEQUILA-v3.0.0-portable-windows-x64.zip`.
-  - Added `README.md` multi-vendor matrix, 100% self-contained layout guarantee, `benchmark.exe` + sharing-reports guide, and v3.0.0 settings table.
+  - `benchmark.exe`, `runner\bench\` templates, and bundled PresentMon 2.6.0 are included in both `TEQUILA-v3.0.0-Setup.exe` and `TEQUILA-v3.0.0-portable-windows-x64.zip` (with `downtown` save inside `Setup.exe` only).
+  - Added `README.md` multi-vendor matrix, 100% self-contained layout guarantee, `benchmark.exe` + manual golden-save creation & sharing-reports guide, and v3.0.0 settings table.
 
 ### Changed
 - **100% Lossless Xbox Series X Presets (`presets/settings-*.ini`, `gamesetup/main.rs`):**
