@@ -36,6 +36,7 @@ struct Config {
     fresh_boot: bool,
     custom_settings: bool,
     strict_4k: bool,
+    current_res: bool,
     repeat: usize,
     script: Option<PathBuf>,
     settings: Option<PathBuf>,
@@ -160,6 +161,8 @@ MODES:
 OPTIONS:
   --golden <name>            Run against a fresh copy of golden snapshot <name>
   --fresh-boot               Force no-save fresh boot (skip auto-selected golden save)
+  --4k                       Run 4K Quality benchmark (3840x2160, RT=on, FG=off, Lossless Series X — default on >=8 GB GPUs)
+  --current-res              Benchmark your currently saved GameSetup resolution instead of defaulting to 4K
   --custom-settings          Disable default benchmark sanitization (allow FG 2x, custom presets, etc.)
   --label <name>             Custom label for --single (default: current or golden name)
   --repeat <N>               Repeat each config N times (default: 1)
@@ -189,6 +192,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         fresh_boot: false,
         custom_settings: false,
         strict_4k: false,
+        current_res: false,
         repeat: 1,
         script: None,
         settings: None,
@@ -254,6 +258,9 @@ fn parse_args() -> Result<Option<Config>, String> {
                 if !cfg.label_explicit {
                     cfg.label = "4k".to_owned();
                 }
+            }
+            "--current-res" => {
+                cfg.current_res = true;
             }
             "--label" => {
                 cfg.label = sanitize_label(&next_val(&mut i, "--label")?);
@@ -754,6 +761,7 @@ fn prepare_run_data(
     series_s: bool,
     custom_settings: bool,
     strict_4k: bool,
+    current_res: bool,
 ) -> Result<PathBuf, String> {
     let bench_dir = runner_dir.join("bench");
     let active_data = bench_dir.join("active_data");
@@ -2313,6 +2321,13 @@ fn execute() -> Result<(), String> {
     let pm_cli = (!cfg.no_presentmon).then(|| find_presentmon_cli(&runner_dir)).flatten();
     let (mut is_warm, cache_desc) = cache_warm_status(&runner_dir);
 
+    let banner_series_s = cfg.cli_console.unwrap_or_else(|| match opt(&base_opts, "console", "default") {
+        "series-s" | "seriess" | "s" => true,
+        "series-x" | "seriesx" | "x" => false,
+        _ => hw.prefer_series_s(),
+    });
+    let banner_use_4k = cfg.strict_4k
+        || (!cfg.custom_settings && cfg.settings.is_none() && !cfg.current_res && !banner_series_s);
     println!("================================================================");
     println!("  TEQUILA Automated Benchmark Runner");
     println!("  Runs planned : {} | Version: {}", expanded.len(), version);
@@ -2321,7 +2336,7 @@ fn execute() -> Result<(), String> {
         "  Compliance   : {}",
         if cfg.custom_settings {
             "CUSTOM (sanitization disabled via --custom-settings)"
-        } else if cfg.strict_4k {
+        } else if banner_use_4k {
             "4K STRICT (3840x2160 Quality, RT=on, FG=off, Lossless Series X)"
         } else {
             "STANDARD (RT=on, FG=off, Lossless Series X)"
@@ -2508,6 +2523,8 @@ fn execute() -> Result<(), String> {
             "series-x" | "seriesx" | "x" => false,
             _ => hw.prefer_series_s(),
         });
+        let use_4k = cfg.strict_4k
+            || (!cfg.custom_settings && cfg.settings.is_none() && !cfg.current_res && !series_s);
         let active_data = prepare_run_data(
             root,
             &runner_dir,
@@ -2516,7 +2533,7 @@ fn execute() -> Result<(), String> {
             &hw,
             series_s,
             cfg.custom_settings,
-            cfg.strict_4k,
+            use_4k,
         )?;
         let w_run_id = allocate_run_id(root, &logs_dir);
         let w_tag = build_run_tag("warmup", series_s, &base_opts, false);
@@ -2614,6 +2631,8 @@ fn execute() -> Result<(), String> {
             "series-x" | "seriesx" | "x" => false,
             _ => hw.prefer_series_s(),
         });
+        let use_4k = cfg.strict_4k
+            || (!cfg.custom_settings && cfg.settings.is_none() && !cfg.current_res && !series_s);
 
         let active_data = prepare_run_data(
             root,
@@ -2623,7 +2642,7 @@ fn execute() -> Result<(), String> {
             &hw,
             series_s,
             cfg.custom_settings,
-            cfg.strict_4k,
+            use_4k,
         )?;
         let run_id = allocate_run_id(root, &logs_dir);
         let run_tag = build_run_tag(&spec.label, series_s, &opts, profile);

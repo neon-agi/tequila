@@ -2,6 +2,21 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.0.1 — TEQUILA] - 2026-12-20
+
+### Fixed & Improved
+- **Per-Monitor V2 DPI & Display-Aware Window Scaling (`GameSetup.exe`, `TEQUILA-Setup.exe`, `uninstall.exe`):**
+  - Enabled Per-Monitor V2 DPI awareness with automatic `AdjustWindowRectExForDpi` sizing and `SPI_GETWORKAREA` clamping/centering so none of the native setup dialogs clip or go off-screen at 125%–200%+ Windows display scaling.
+  - Escaped all Win32 `&` groupbox/button mnemonics (`&&` instead of `_` underlines), widened hardware info banners and dropdowns to eliminate horizontal text clipping, and shortened verbose `hw_detect.rs` summary lines.
+- **Post-Install UX (`installer/main.rs`):**
+  - After installation succeeds, the **Install TEQUILA** button is disabled and hidden, and **Close** switches to **Finish** and takes focus (on error, **Install TEQUILA** re-enables for retry).
+- **4K-Default 70-Second Benchmarking (`benchmark.exe`):**
+  - `benchmark.exe` now defaults to the standardized **4K Quality lossless Series X profile** (`3840x2160`, `RT=on`, `FG=off`) on `>= 8 GB` / Series X setups with a **70-second** capture window (`w5.0s..w75.0s`) and adds `--current-res` to benchmark your saved `GameSetup.exe` resolution instead.
+  - Added `duration_s` reporting in `history.jsonl` and report packs, plus automatic migration of legacy 50 s default scripts.
+- **Display-Aware `UMA Auto` & Native `Motion Blur` Default (`gamesetup/main.rs`, `installer/main.rs`):**
+  - `UMA Auto` (`>= 28 GB` unified memory) now picks `1920x1080` on 1080p displays and `2560x1440` on 1440p/4K displays.
+  - Added `Default (Native Series X On)` to the `Motion Blur` dropdown in `GameSetup.exe` so saving options no longer silently flips native motion blur to `off`.
+
 ## [v3.0.0 — TEQUILA] - 2026-12-20
 
 ### Added

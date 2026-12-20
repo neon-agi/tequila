@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 //! Shared zero-dependency multi-vendor GPU + CPU hardware detection and
-//! lossless per-series auto-tuning engine for TEQUILA v3.0.0.
+//! lossless per-series auto-tuning engine for TEQUILA v3.0.1.
 //!
 //! Included by `launcher/main.rs`, `gamesetup/main.rs`, and `installer/main.rs`
 //! via `#[path = "../tools/hw_detect.rs"] mod hw_detect;`.
@@ -965,13 +965,11 @@ pub fn detect_hardware() -> HardwareReport {
     let mem_tag = if gpu.is_uma { "UMA Unified" } else { "Discrete" };
     let dxr_tag = if gpu.dxr_11 { "DXR 1.1" } else { "No DXR 1.1" };
     let summary_line = format!(
-        "GPU: {} [{} · {} · {}] ({:04X}:{:04X}) | L1: {} MB | L0: {} MB | RAM: {:.1} GB",
+        "GPU: {} [{} · {} · {}] | L1: {} MB | L0: {} MB | RAM: {:.1} GB",
         gpu.name,
         gpu.vendor.arch_label(),
         mem_tag,
         dxr_tag,
-        gpu.vendor_id,
-        gpu.device_id,
         gpu.dedicated_mb,
         gpu.shared_mb,
         os_ram_mb as f64 / 1024.0
@@ -985,7 +983,7 @@ pub fn detect_hardware() -> HardwareReport {
         cpu_tuning.compile_threads
     );
     let advice_line = format!(
-        "Detected Tier: {}  •  Preset: {} (customize anytime in GameSetup.exe or F10)",
+        "Detected Tier: {}  •  Preset: {} (editable in GameSetup or F10)",
         tier.label(),
         tier.preset_key()
     );

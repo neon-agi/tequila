@@ -151,6 +151,7 @@ struct WndClassExW {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Hmodule;
+    fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const u8) -> *mut c_void;
     fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
@@ -185,6 +186,8 @@ unsafe extern "system" {
     fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> Hcursor;
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
+    fn SetProcessDPIAware() -> i32;
+    fn AdjustWindowRectEx(lp_rect: *mut Rect, dw_style: u32, b_menu: i32, dw_ex_style: u32) -> i32;
     fn MessageBoxW(hwnd: Hwnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
 }
@@ -513,6 +516,61 @@ struct UiState {
     font_regular: Hfont,
     font_bold: Hfont,
     font_title: Hfont,
+    scale: f32,
+}
+
+fn sc(v: i32, scale: f32) -> i32 {
+    (v as f32 * scale).round() as i32
+}
+
+fn enable_dpi_awareness() -> u32 {
+    unsafe {
+        let user32_name = to_wide("user32.dll");
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        if !user32.is_null() {
+            let p_ctx = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+            if !p_ctx.is_null() {
+                let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_ctx);
+                if f(-4) == 0 {
+                    let _ = SetProcessDPIAware();
+                }
+            } else {
+                let _ = SetProcessDPIAware();
+            }
+            let p_dpi = GetProcAddress(user32, c"GetDpiForSystem".as_ptr().cast());
+            if !p_dpi.is_null() {
+                let f: unsafe extern "system" fn() -> u32 = std::mem::transmute(p_dpi);
+                let d = f();
+                if d >= 72 {
+                    return d;
+                }
+            }
+        } else {
+            let _ = SetProcessDPIAware();
+        }
+        96
+    }
+}
+
+fn adjust_window_size(client_w: i32, client_h: i32, style: u32, ex_style: u32, dpi: u32) -> (i32, i32) {
+    let mut rc = Rect { left: 0, top: 0, right: client_w, bottom: client_h };
+    unsafe {
+        let user32_name = to_wide("user32.dll");
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        let mut ok = false;
+        if !user32.is_null() {
+            let p_adj = GetProcAddress(user32, c"AdjustWindowRectExForDpi".as_ptr().cast());
+            if !p_adj.is_null() {
+                let f: unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32 =
+                    std::mem::transmute(p_adj);
+                ok = f(&raw mut rc, style, 0, ex_style, dpi) != 0;
+            }
+        }
+        if !ok {
+            let _ = AdjustWindowRectEx(&raw mut rc, style, 0, ex_style);
+        }
+    }
+    ((rc.right - rc.left).max(client_w), (rc.bottom - rc.top).max(client_h))
 }
 
 static UI: OnceLock<UiState> = OnceLock::new();
@@ -545,16 +603,17 @@ unsafe fn make_child(
 ) -> Hwnd {
     let wc = to_wide(class);
     let wt = to_wide(text);
+    let s = UI.get().map_or(1.0, |u| u.scale);
     let ctrl = unsafe {
         CreateWindowExW(
             ex_style,
             wc.as_ptr(),
             wt.as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            w,
-            h,
+            sc(x, s),
+            sc(y, s),
+            sc(w, s),
+            sc(h, s),
             parent,
             id as isize as Hmenu,
             hinst,
@@ -586,7 +645,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.0.0 — Uninstall",
+                    hwnd, hinst, "STATIC", "TEQUILA v3.0.1 — Uninstall",
                     SS_NOPREFIX, 0, 18, 14, 580, 28, 0, ui.font_title,
                 );
                 make_child(
@@ -701,17 +760,36 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 }
 
 fn run_gui(root: PathBuf) -> i32 {
+    let dpi = enable_dpi_awareness();
     unsafe {
+        let base_w = 620;
+        let base_h = 396;
+        let mut wa = Rect::default();
+        let (work_left, work_top, work_w, work_h) =
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) != 0 {
+                (wa.left, wa.top, (wa.right - wa.left).max(420), (wa.bottom - wa.top).max(320))
+            } else {
+                (0, 0, GetSystemMetrics(0).max(640), GetSystemMetrics(1).max(480))
+            };
+        let dpi_scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+        let scale = dpi_scale
+            .min((work_w - 32).max(420) as f32 / (base_w + 24) as f32)
+            .min((work_h - 32).max(320) as f32 / (base_h + 52) as f32)
+            .clamp(0.65, 3.0);
+
         let face = to_wide("Segoe UI");
-        let font_regular = CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-        let font_bold = CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-        let font_title = CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let fh = -(13.0 * scale).round() as i32;
+        let th = -(18.0 * scale).round() as i32;
+        let font_regular = CreateFontW(fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_bold = CreateFontW(fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_title = CreateFontW(th, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
 
         let _ = UI.set(UiState {
             root,
             font_regular,
             font_bold,
             font_title,
+            scale,
         });
 
         let hinst = GetModuleHandleW(null());
@@ -732,25 +810,19 @@ fn run_gui(root: PathBuf) -> i32 {
         };
         RegisterClassExW(&wc);
 
-        let win_w = 636;
-        let win_h = 430;
-        let mut wa = Rect::default();
-        let (x, y) = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) != 0 {
-            let ww = wa.right - wa.left;
-            let wh = wa.bottom - wa.top;
-            (wa.left + ((ww - win_w) / 2).max(12), wa.top + ((wh - win_h) / 2).max(12))
-        } else {
-            let sx = GetSystemMetrics(0);
-            let sy = GetSystemMetrics(1);
-            (((sx - win_w) / 2).max(20), ((sy - win_h) / 2).max(20))
-        };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let (raw_w, raw_h) = adjust_window_size(sc(base_w, scale), sc(base_h, scale), style, 0, dpi);
+        let win_w = raw_w.min((work_w - 16).max(320));
+        let win_h = raw_h.min((work_h - 16).max(240));
+        let x = work_left + ((work_w - win_w) / 2).max(4);
+        let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.0.0 — Uninstall");
+        let title = to_wide("TEQUILA v3.0.1 — Uninstall");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             x,
             y,
             win_w,

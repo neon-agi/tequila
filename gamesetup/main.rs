@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 //! GameSetup.exe — Native zero-dependency pre-launch game & runtime options configurator
-//! for TEQUILA v3.0.0 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
+//! for TEQUILA v3.0.1 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
@@ -131,6 +131,7 @@ struct BrowseInfoW {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+    fn GetProcAddress(h_module: Hinstance, lp_proc_name: *const u8) -> *mut c_void;
     fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
@@ -166,6 +167,8 @@ unsafe extern "system" {
     fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> Hcursor;
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
+    fn SetProcessDPIAware() -> i32;
+    fn AdjustWindowRectEx(lp_rect: *mut Rect, dw_style: u32, b_menu: i32, dw_ex_style: u32) -> i32;
     fn MessageBoxW(hwnd: Hwnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
 }
@@ -509,6 +512,70 @@ fn find_preset_file(root: &Path, filename: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn sc(v: i32, scale: f32) -> i32 {
+    (v as f32 * scale).round() as i32
+}
+
+fn enable_dpi_awareness() -> u32 {
+    unsafe {
+        let user32_name = to_wide("user32.dll");
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        if !user32.is_null() {
+            let p_ctx = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+            if !p_ctx.is_null() {
+                let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_ctx);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                if f(-4) == 0 {
+                    let _ = SetProcessDPIAware();
+                }
+            } else {
+                let _ = SetProcessDPIAware();
+            }
+            let p_dpi = GetProcAddress(user32, c"GetDpiForSystem".as_ptr().cast());
+            if !p_dpi.is_null() {
+                let f: unsafe extern "system" fn() -> u32 = std::mem::transmute(p_dpi);
+                let d = f();
+                if d >= 72 {
+                    return d;
+                }
+            }
+        } else {
+            let _ = SetProcessDPIAware();
+        }
+        96
+    }
+}
+
+fn adjust_window_size(client_w: i32, client_h: i32, style: u32, ex_style: u32, dpi: u32) -> (i32, i32) {
+    let mut rc = Rect { left: 0, top: 0, right: client_w, bottom: client_h };
+    unsafe {
+        let user32_name = to_wide("user32.dll");
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        let mut ok = false;
+        if !user32.is_null() {
+            let p_adj = GetProcAddress(user32, c"AdjustWindowRectExForDpi".as_ptr().cast());
+            if !p_adj.is_null() {
+                let f: unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32 =
+                    std::mem::transmute(p_adj);
+                ok = f(&raw mut rc, style, 0, ex_style, dpi) != 0;
+            }
+        }
+        if !ok {
+            let _ = AdjustWindowRectEx(&raw mut rc, style, 0, ex_style);
+        }
+    }
+    ((rc.right - rc.left).max(client_w), (rc.bottom - rc.top).max(client_h))
+}
+
+fn smart_uma_auto_resolution() -> Option<&'static str> {
+    let screen_h = unsafe { GetSystemMetrics(1) };
+    if screen_h > 0 && screen_h < 1440 {
+        Some("1920x1080")
+    } else {
+        None
+    }
+}
+
 fn apply_preset_to_disk(
     root: &Path,
     preset: PresetId,
@@ -527,7 +594,13 @@ fn apply_preset_to_disk(
     }
     fs::copy(&src, &dst_settings).map_err(|e| format!("Failed to apply {fname}: {e}"))?;
 
-    let (vendor_opts, vendor_settings) = hw_detect::vendor_and_cpu_overrides(&hw.gpu, hw.cpu_tuning);
+    let (vendor_opts, mut vendor_settings) = hw_detect::vendor_and_cpu_overrides(&hw.gpu, hw.cpu_tuning);
+    if preset == PresetId::UmaAuto
+        && hw.total_uma_mb >= 28_000
+        && let Some(res) = smart_uma_auto_resolution()
+    {
+        vendor_settings.push(("resolution", res));
+    }
     if !vendor_settings.is_empty() {
         upsert_ini_keys(&dst_settings, None, &vendor_settings)?;
     }
@@ -575,7 +648,7 @@ const CHOICES_UPSCALER_MODE: &[ChoiceMap] = &[
 
 const CHOICES_FSR_VERSION: &[ChoiceMap] = &[
     ChoiceMap { value: "default", label: "Auto / Newest (FSR 4 on RX 9000)" },
-    ChoiceMap { value: "3.1.6", label: "FSR 3.1.6 (Fastest on RDNA 2 / 3 / 3.5)" },
+    ChoiceMap { value: "3.1.6", label: "FSR 3.1.6 (RDNA 2 / 3 / 3.5 / APUs)" },
 ];
 
 const CHOICES_FRAME_GEN: &[ChoiceMap] = &[
@@ -586,10 +659,10 @@ const CHOICES_FRAME_GEN: &[ChoiceMap] = &[
 ];
 
 const CHOICES_FRAME_GENERATOR: &[ChoiceMap] = &[
-    ChoiceMap { value: "auto", label: "Auto (DLSS-G on RTX 40/50, FSR otherwise)" },
+    ChoiceMap { value: "auto", label: "Auto (DLSS-G RTX 40/50, else FSR)" },
     ChoiceMap { value: "dlss", label: "NVIDIA DLSS-G (RTX 40 / 50)" },
     ChoiceMap { value: "fsr", label: "AMD FSR 3.1 FG (All GPUs)" },
-    ChoiceMap { value: "xess", label: "Intel XeSS FG (via xess\\ DLLs)" },
+    ChoiceMap { value: "xess", label: "Intel XeSS FG (runner\\bin\\xess)" },
 ];
 
 const CHOICES_LOW_LATENCY: &[ChoiceMap] = &[
@@ -642,6 +715,7 @@ const CHOICES_FRAME_RATE: &[ChoiceMap] = &[
 ];
 
 const CHOICES_MOTION_BLUR: &[ChoiceMap] = &[
+    ChoiceMap { value: "default", label: "Default (Native Series X On)" },
     ChoiceMap { value: "off", label: "Off (Crisp)" },
     ChoiceMap { value: "on", label: "On" },
 ];
@@ -653,18 +727,18 @@ const CHOICES_CONSOLE: &[ChoiceMap] = &[
 ];
 
 const CHOICES_TEXTURE_DETAIL: &[ChoiceMap] = &[
-    ChoiceMap { value: "full", label: "Full Resolution (8 GB Quality & 12-16 GB or more)" },
-    ChoiceMap { value: "1 level down", label: "Medium — 1 Level Down (6-8 GB Saver)" },
-    ChoiceMap { value: "2 levels down", label: "Low — 2 Levels Down (Max VRAM Saver)" },
+    ChoiceMap { value: "full", label: "Full Resolution (Lossless Series X)" },
+    ChoiceMap { value: "1 level down", label: "Medium — 1 Level Down (6 GB Saver)" },
+    ChoiceMap { value: "2 levels down", label: "Low — 2 Levels Down (Max Saver)" },
 ];
 
 const CHOICES_CARD_BUDGET: &[ChoiceMap] = &[
-    ChoiceMap { value: "uma-auto", label: "UMA Auto (Full Unified Potential — BIOS Auto/512MB+)" },
+    ChoiceMap { value: "uma-auto", label: "UMA Auto (Full Unified — BIOS Auto)" },
     ChoiceMap { value: "default", label: "GPU Default (Uncapped)" },
-    ChoiceMap { value: "6144", label: "6 GB Strict (<= 6.0 GB VRAM / 12 GB RAM)" },
-    ChoiceMap { value: "8192", label: "8 GB Strict (<= 8.0 GB VRAM / 16 GB RAM)" },
-    ChoiceMap { value: "12288", label: "12 GB Strict (<= 12.0 GB VRAM / 16 GB RAM)" },
-    ChoiceMap { value: "16384", label: "16 GB Strict (<= 16.0 GB VRAM / 32 GB RAM)" },
+    ChoiceMap { value: "6144", label: "6 GB Strict (6 GB VRAM / 12 GB RAM)" },
+    ChoiceMap { value: "8192", label: "8 GB Strict (8 GB VRAM / 16 GB RAM)" },
+    ChoiceMap { value: "12288", label: "12 GB Strict (12 GB VRAM / 16 GB RAM)" },
+    ChoiceMap { value: "16384", label: "16 GB Strict (16 GB VRAM / 32 GB RAM)" },
 ];
 
 const CHOICES_STREAM_BUDGET: &[ChoiceMap] = &[
@@ -694,19 +768,19 @@ const CHOICES_SHADOWS: &[ChoiceMap] = &[
 ];
 
 const CHOICES_GI: &[ChoiceMap] = &[
-    ChoiceMap { value: "medium", label: "Medium (Recommended — Flicker-Free)" },
-    ChoiceMap { value: "high", label: "High (16 GB or more)" },
+    ChoiceMap { value: "medium", label: "Medium (Native Xbox Series X)" },
+    ChoiceMap { value: "high", label: "High (Above Series X — 16 GB+)" },
 ];
 
 const CHOICES_CONTROLS: &[ChoiceMap] = &[
-    ChoiceMap { value: "default", label: "Auto (Live KB+M + Controller Switch)" },
+    ChoiceMap { value: "default", label: "Auto (KB+M & Controller Switch)" },
     ChoiceMap { value: "mnk", label: "Keyboard & Mouse Only" },
     ChoiceMap { value: "pad", label: "Controller Only" },
 ];
 
 const CHOICES_PIPELINE_HOLD: &[ChoiceMap] = &[
-    ChoiceMap { value: "all", label: "Preload All Shaders (Zero Driving Hitch)" },
-    ChoiceMap { value: "drawn", label: "Preload Drawn Only (Faster Startup)" },
+    ChoiceMap { value: "all", label: "Preload All Shaders (Zero Hitch)" },
+    ChoiceMap { value: "drawn", label: "Preload Drawn Only (Faster Boot)" },
 ];
 
 // ============================================================================
@@ -756,6 +830,7 @@ struct UiState {
     font_regular: Hfont,
     font_bold: Hfont,
     font_title: Hfont,
+    scale: f32,
 }
 
 static UI: OnceLock<UiState> = OnceLock::new();
@@ -835,16 +910,17 @@ unsafe fn make_child(
 ) -> Hwnd {
     let wc = to_wide(class);
     let wt = to_wide(text);
+    let s = UI.get().map_or(1.0, |u| u.scale);
     let ctrl = unsafe {
         CreateWindowExW(
             ex_style,
             wc.as_ptr(),
             wt.as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            w,
-            h,
+            sc(x, s),
+            sc(y, s),
+            sc(w, s),
+            sc(h, s),
             parent,
             id as isize as Hmenu,
             hinst,
@@ -965,7 +1041,7 @@ fn populate_controls_from_disk(hwnd: Hwnd, root: &Path) {
     select_choice(hwnd, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR, fg_gen_cur, 0);
     select_choice(hwnd, ID_CB_LATENCY, CHOICES_LOW_LATENCY, ini_val(&settings, "reflex", "off"), 0);
     select_choice(hwnd, ID_CB_FPS, CHOICES_FRAME_RATE, ini_val(&settings, "frame_rate", "60"), 0);
-    select_choice(hwnd, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ini_val(&settings, "motion_blur", "off"), 0);
+    select_choice(hwnd, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ini_val(&settings, "motion_blur", "default"), 0);
 
     let card_mode = match (ini_val(&opts, "uma_mode", "default"), ini_val(&opts, "card_budget", "default")) {
         ("on" | "1" | "true" | "auto", "default") => "uma-auto",
@@ -1121,23 +1197,23 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let hinst = unsafe { GetModuleHandleW(null()) };
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.0.0 — Game Setup",
-                    SS_NOPREFIX, 0, 16, 10, 740, 26, 0, ui.font_title,
+                    hwnd, hinst, "STATIC", "TEQUILA v3.0.1 — Game Setup",
+                    SS_NOPREFIX, 0, 16, 10, 828, 24, 0, ui.font_title,
                 );
 
                 // Hardware info box
-                make_child(hwnd, hinst, "BUTTON", "Detected GPU, CPU & Memory Tier", BS_GROUPBOX, 0, 14, 38, 746, 80, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 26, 56, 722, 18, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 26, 76, 722, 18, 0, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "Detected GPU, CPU && Memory Tier", BS_GROUPBOX, 0, 14, 36, 832, 76, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 26, 54, 808, 18, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 26, 72, 808, 18, 0, ui.font_regular);
                 let hw_note = ui.hw.warning_line.as_deref().unwrap_or(&ui.hw.advice_line);
-                make_child(hwnd, hinst, "STATIC", hw_note, SS_NOPREFIX, 0, 26, 95, 722, 18, 0, ui.font_regular);
+                make_child(hwnd, hinst, "STATIC", hw_note, SS_NOPREFIX, 0, 26, 90, 808, 18, 0, ui.font_regular);
 
                 // Quick Preset Bar
-                make_child(hwnd, hinst, "STATIC", "Hardware Preset:", SS_NOPREFIX, 0, 16, 130, 112, 20, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", "Hardware Preset:", SS_NOPREFIX, 0, 16, 124, 122, 20, 0, ui.font_bold);
                 let cb_preset = make_child(
                     hwnd, hinst, "COMBOBOX", "",
                     WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
-                    132, 126, 492, 220, ID_COMBO_PRESET, ui.font_regular,
+                    142, 120, 566, 220, ID_COMBO_PRESET, ui.font_regular,
                 );
                 for p in PresetId::ALL {
                     let w = to_wide(p.label());
@@ -1147,88 +1223,90 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                 make_child(
                     hwnd, hinst, "BUTTON", "Apply Preset",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    632, 125, 126, 26, ID_BTN_APPLY_PRESET, ui.font_bold,
+                    716, 119, 130, 26, ID_BTN_APPLY_PRESET, ui.font_bold,
                 );
 
                 // Left Group: Display, Upscaling & Overlay
-                make_child(hwnd, hinst, "BUTTON", "Display, Upscaling & HUD Overlay", BS_GROUPBOX, 0, 14, 158, 366, 396, 0, ui.font_bold);
-                let lx = 24;
-                let lw = 116;
-                let cw = 224;
-                make_labeled_combo(hwnd, hinst, "Resolution:", lx, 180, lw, cw, ID_CB_RES, CHOICES_RESOLUTION, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Upscaler:", lx, 212, lw, cw, ID_CB_UPSCALER, CHOICES_UPSCALER, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Upscaler Mode:", lx, 244, lw, cw, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "FSR Version:", lx, 276, lw, cw, ID_CB_FSRVER, CHOICES_FSR_VERSION, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Frame Gen:", lx, 308, lw, cw, ID_CB_FG, CHOICES_FRAME_GEN, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Frame Generator:", lx, 340, lw, cw, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Low Latency:", lx, 372, lw, cw, ID_CB_LATENCY, CHOICES_LOW_LATENCY, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "FPS Cap:", lx, 404, lw, cw, ID_CB_FPS, CHOICES_FRAME_RATE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Motion Blur:", lx, 436, lw, cw, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "HUD Position:", lx, 468, lw, cw, ID_CB_HUDPOS, CHOICES_HUD_POS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "HUD Opacity:", lx, 500, lw, cw, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "Display, Upscaling && HUD Overlay", BS_GROUPBOX, 0, 14, 152, 410, 334, 0, ui.font_bold);
+                let lx = 26;
+                let lw = 118;
+                let cw = 264;
+                let p = 28;
+                let y0 = 172;
+                make_labeled_combo(hwnd, hinst, "Resolution:", lx, y0, lw, cw, ID_CB_RES, CHOICES_RESOLUTION, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Upscaler:", lx, y0 + p, lw, cw, ID_CB_UPSCALER, CHOICES_UPSCALER, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Upscaler Mode:", lx, y0 + p * 2, lw, cw, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "FSR Version:", lx, y0 + p * 3, lw, cw, ID_CB_FSRVER, CHOICES_FSR_VERSION, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Frame Gen:", lx, y0 + p * 4, lw, cw, ID_CB_FG, CHOICES_FRAME_GEN, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Frame Generator:", lx, y0 + p * 5, lw, cw, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Low Latency:", lx, y0 + p * 6, lw, cw, ID_CB_LATENCY, CHOICES_LOW_LATENCY, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "FPS Cap:", lx, y0 + p * 7, lw, cw, ID_CB_FPS, CHOICES_FRAME_RATE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Motion Blur:", lx, y0 + p * 8, lw, cw, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "HUD Position:", lx, y0 + p * 9, lw, cw, ID_CB_HUDPOS, CHOICES_HUD_POS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "HUD Opacity:", lx, y0 + p * 10, lw, cw, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY, ui.font_regular);
 
                 // Right Group: Memory, Visuals, CPU & Startup
-                make_child(hwnd, hinst, "BUTTON", "VRAM Budget, Visuals & CPU Tuning", BS_GROUPBOX, 0, 390, 158, 370, 396, 0, ui.font_bold);
-                let rx = 400;
-                let rlw = 116;
-                let rcw = 228;
-                make_labeled_combo(hwnd, hinst, "VRAM / UMA Limit:", rx, 180, rlw, rcw, ID_CB_CARDBUDGET, CHOICES_CARD_BUDGET, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Console Mode:", rx, 212, rlw, rcw, ID_CB_CONSOLE, CHOICES_CONSOLE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Texture Detail:", rx, 244, rlw, rcw, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Stream Budget:", rx, 276, rlw, rcw, ID_CB_STREAM, CHOICES_STREAM_BUDGET, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Kept Mip Cache:", rx, 308, rlw, rcw, ID_CB_MIPS, CHOICES_KEPT_MIPS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Shadow Quality:", rx, 340, rlw, rcw, ID_CB_SHADOWS, CHOICES_SHADOWS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Global Illum.:", rx, 372, rlw, rcw, ID_CB_GI, CHOICES_GI, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Input Mode:", rx, 404, rlw, rcw, ID_CB_CONTROLS, CHOICES_CONTROLS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Shader Startup:", rx, 436, rlw, rcw, ID_CB_HOLD, CHOICES_PIPELINE_HOLD, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "CPU Affinity:", rx, 468, rlw, rcw, ID_CB_CPUCORES, CHOICES_CPU_CORES, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Rec. Threads:", rx, 500, rlw, rcw, ID_CB_RECTHREADS, CHOICES_REC_THREADS, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "VRAM Budget, Visuals && CPU Tuning", BS_GROUPBOX, 0, 436, 152, 410, 334, 0, ui.font_bold);
+                let rx = 448;
+                let rlw = 118;
+                let rcw = 264;
+                make_labeled_combo(hwnd, hinst, "VRAM / UMA Limit:", rx, y0, rlw, rcw, ID_CB_CARDBUDGET, CHOICES_CARD_BUDGET, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Console Mode:", rx, y0 + p, rlw, rcw, ID_CB_CONSOLE, CHOICES_CONSOLE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Texture Detail:", rx, y0 + p * 2, rlw, rcw, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Stream Budget:", rx, y0 + p * 3, rlw, rcw, ID_CB_STREAM, CHOICES_STREAM_BUDGET, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Kept Mip Cache:", rx, y0 + p * 4, rlw, rcw, ID_CB_MIPS, CHOICES_KEPT_MIPS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Shadow Quality:", rx, y0 + p * 5, rlw, rcw, ID_CB_SHADOWS, CHOICES_SHADOWS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Global Illum.:", rx, y0 + p * 6, rlw, rcw, ID_CB_GI, CHOICES_GI, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Input Mode:", rx, y0 + p * 7, rlw, rcw, ID_CB_CONTROLS, CHOICES_CONTROLS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Shader Startup:", rx, y0 + p * 8, rlw, rcw, ID_CB_HOLD, CHOICES_PIPELINE_HOLD, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "CPU Affinity:", rx, y0 + p * 9, rlw, rcw, ID_CB_CPUCORES, CHOICES_CPU_CORES, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Rec. Threads:", rx, y0 + p * 10, rlw, rcw, ID_CB_RECTHREADS, CHOICES_REC_THREADS, ui.font_regular);
 
                 // Game folder path
                 make_child(
                     hwnd, hinst, "STATIC", "Game Folder (contains game_scarlett_master.exe):",
-                    SS_NOPREFIX, 0, 16, 562, 340, 20, 0, ui.font_bold,
+                    SS_NOPREFIX, 0, 16, 494, 420, 18, 0, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "EDIT", "",
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                    16, 584, 636, 26, ID_EDIT_GAMEDIR, ui.font_regular,
+                    16, 514, 722, 25, ID_EDIT_GAMEDIR, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Browse...",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    660, 583, 98, 28, ID_BTN_BROWSE_GAME, ui.font_regular,
+                    746, 513, 100, 27, ID_BTN_BROWSE_GAME, ui.font_regular,
                 );
 
                 // Status & bottom buttons
                 make_child(
                     hwnd, hinst, "STATIC",
                     "Current options loaded from runner\\options.ini and runner\\data\\7952987A\\settings.ini.",
-                    SS_NOPREFIX, 0, 16, 620, 742, 20, ID_LBL_STATUS, ui.font_regular,
+                    SS_NOPREFIX, 0, 16, 548, 828, 18, ID_LBL_STATUS, ui.font_regular,
                 );
 
                 if ui.hw.gpu.vendor.is_nvidia() {
                     make_child(
                         hwnd, hinst, "BUTTON", "Set NVIDIA 2 GB Heap",
                         WS_TABSTOP | BS_PUSHBUTTON, 0,
-                        16, 648, 178, 34, ID_BTN_NVHEAP, ui.font_bold,
+                        16, 576, 184, 34, ID_BTN_NVHEAP, ui.font_bold,
                     );
                 }
 
                 make_child(
-                    hwnd, hinst, "BUTTON", "Save & Launch Game",
+                    hwnd, hinst, "BUTTON", "Save && Launch Game",
                     WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
-                    382, 648, 166, 34, ID_BTN_SAVE_LAUNCH, ui.font_bold,
+                    458, 576, 174, 34, ID_BTN_SAVE_LAUNCH, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Save Options",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    556, 648, 110, 34, ID_BTN_SAVE, ui.font_bold,
+                    640, 576, 112, 34, ID_BTN_SAVE, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Close",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    674, 648, 84, 34, ID_BTN_CLOSE, ui.font_regular,
+                    760, 576, 86, 34, ID_BTN_CLOSE, ui.font_regular,
                 );
 
                 populate_controls_from_disk(hwnd, &ui.root);
@@ -1347,12 +1425,30 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
 fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
     let recommended = preset_from_tier(hw.tier);
+    let dpi = enable_dpi_awareness();
     unsafe {
         let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+        let base_w = 860;
+        let base_h = 626;
+        let mut wa = Rect::default();
+        let (work_left, work_top, work_w, work_h) =
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) != 0 {
+                (wa.left, wa.top, (wa.right - wa.left).max(480), (wa.bottom - wa.top).max(400))
+            } else {
+                (0, 0, GetSystemMetrics(0).max(640), GetSystemMetrics(1).max(480))
+            };
+        let dpi_scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+        let scale = dpi_scale
+            .min((work_w - 32).max(480) as f32 / (base_w + 24) as f32)
+            .min((work_h - 32).max(400) as f32 / (base_h + 52) as f32)
+            .clamp(0.65, 3.0);
+
         let face = to_wide("Segoe UI");
-        let font_regular = CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-        let font_bold = CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-        let font_title = CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let fh = -(13.0 * scale).round() as i32;
+        let th = -(18.0 * scale).round() as i32;
+        let font_regular = CreateFontW(fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_bold = CreateFontW(fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_title = CreateFontW(th, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
 
         let _ = UI.set(UiState {
             hw,
@@ -1361,6 +1457,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
             font_regular,
             font_bold,
             font_title,
+            scale,
         });
 
         let hinst = GetModuleHandleW(null());
@@ -1381,25 +1478,19 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         };
         RegisterClassExW(&wc);
 
-        let win_w = 788;
-        let win_h = 730;
-        let mut wa = Rect::default();
-        let (x, y) = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) != 0 {
-            let ww = wa.right - wa.left;
-            let wh = wa.bottom - wa.top;
-            (wa.left + ((ww - win_w) / 2).max(8), wa.top + ((wh - win_h) / 2).max(8))
-        } else {
-            let sx = GetSystemMetrics(0);
-            let sy = GetSystemMetrics(1);
-            (((sx - win_w) / 2).max(20), ((sy - win_h) / 2).max(20))
-        };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let (raw_w, raw_h) = adjust_window_size(sc(base_w, scale), sc(base_h, scale), style, 0, dpi);
+        let win_w = raw_w.min((work_w - 16).max(320));
+        let win_h = raw_h.min((work_h - 16).max(240));
+        let x = work_left + ((work_w - win_w) / 2).max(4);
+        let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.0.0 — Game Setup");
+        let title = to_wide("TEQUILA v3.0.1 — Game Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             x,
             y,
             win_w,
@@ -1479,7 +1570,7 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("GameSetup.exe v3.0.0 — Pre-Launch Game & Memory Configurator for TEQUILA");
+                println!("GameSetup.exe v3.0.1 — Pre-Launch Game & Memory Configurator for TEQUILA");
                 println!("Run with no arguments to open the GUI.");
                 println!("CLI flags:");
                 println!("  --probe                  Print detected GPU/CPU tier & recommended preset");

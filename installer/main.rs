@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.0.0
+//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.0.1
 //! (Multi-Vendor NVIDIA / AMD / Intel & Strix Halo Direct-UMA Runtime).
 //!
 //! Features:
@@ -88,6 +88,7 @@ const WM_SETFONT: u32 = 0x0030;
 const WM_COMMAND: u32 = 0x0111;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 
+const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
 const COLOR_BTNFACE: isize = 15;
@@ -102,6 +103,16 @@ const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
 const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010;
 const CSIDL_PROGRAMS: i32 = 0x0002;
 const MAX_PATH: usize = 260;
+const SPI_GETWORKAREA: u32 = 0x0030;
+
+#[repr(C)]
+#[derive(Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
 
 const CLSCTX_INPROC_SERVER: u32 = 1;
 const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
@@ -188,6 +199,7 @@ struct BrowseInfoW {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+    fn GetProcAddress(h_module: Hinstance, lp_proc_name: *const u8) -> *mut c_void;
     fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
@@ -221,8 +233,12 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn SetWindowTextW(hwnd: Hwnd, lp_string: *const u16) -> i32;
     fn EnableWindow(hwnd: Hwnd, b_enable: i32) -> i32;
+    fn SetFocus(hwnd: Hwnd) -> Hwnd;
     fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> Hcursor;
     fn GetSystemMetrics(n_index: i32) -> i32;
+    fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
+    fn SetProcessDPIAware() -> i32;
+    fn AdjustWindowRectEx(lp_rect: *mut Rect, dw_style: u32, b_menu: i32, dw_ex_style: u32) -> i32;
     fn MessageBoxW(hwnd: Hwnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
 }
@@ -890,8 +906,8 @@ fn register_uninstall_entry(install_dir: &Path) {
             let bytes = val.to_le_bytes();
             let _ = RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4);
         };
-        set_sz("DisplayName", "TEQUILA v3.0.0");
-        set_sz("DisplayVersion", "3.0.0");
+        set_sz("DisplayName", "TEQUILA v3.0.1");
+        set_sz("DisplayVersion", "3.0.1");
         set_sz("Publisher", "TEQUILA");
         set_sz("InstallLocation", &install_dir.to_string_lossy());
         set_sz("DisplayIcon", &format!("{},0", launch_exe.display()));
@@ -1103,6 +1119,12 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
                 for (k, v) in vendor_settings {
                     let _ = upsert_option_key(&dst_settings, k, v);
                 }
+                if cfg.preset == PresetId::UmaAuto && cfg.total_uma_mb >= 28_000 {
+                    let screen_h = unsafe { GetSystemMetrics(1) };
+                    if screen_h > 0 && screen_h < 1440 {
+                        let _ = upsert_option_key(&dst_settings, "resolution", "1920x1080");
+                    }
+                }
             }
             log.push(format!(
                 "Applied preset: {} + {} / {} tuning",
@@ -1223,6 +1245,61 @@ struct UiState {
     font_regular: Hfont,
     font_bold: Hfont,
     font_title: Hfont,
+    scale: f32,
+}
+
+fn sc(v: i32, scale: f32) -> i32 {
+    (v as f32 * scale).round() as i32
+}
+
+fn enable_dpi_awareness() -> u32 {
+    unsafe {
+        let user32_name = to_wide("user32.dll");
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        if !user32.is_null() {
+            let p_ctx = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+            if !p_ctx.is_null() {
+                let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_ctx);
+                if f(-4) == 0 {
+                    let _ = SetProcessDPIAware();
+                }
+            } else {
+                let _ = SetProcessDPIAware();
+            }
+            let p_dpi = GetProcAddress(user32, c"GetDpiForSystem".as_ptr().cast());
+            if !p_dpi.is_null() {
+                let f: unsafe extern "system" fn() -> u32 = std::mem::transmute(p_dpi);
+                let d = f();
+                if d >= 72 {
+                    return d;
+                }
+            }
+        } else {
+            let _ = SetProcessDPIAware();
+        }
+        96
+    }
+}
+
+fn adjust_window_size(client_w: i32, client_h: i32, style: u32, ex_style: u32, dpi: u32) -> (i32, i32) {
+    let mut rc = Rect { left: 0, top: 0, right: client_w, bottom: client_h };
+    unsafe {
+        let user32_name = to_wide("user32.dll");
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        let mut ok = false;
+        if !user32.is_null() {
+            let p_adj = GetProcAddress(user32, c"AdjustWindowRectExForDpi".as_ptr().cast());
+            if !p_adj.is_null() {
+                let f: unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32 =
+                    std::mem::transmute(p_adj);
+                ok = f(&raw mut rc, style, 0, ex_style, dpi) != 0;
+            }
+        }
+        if !ok {
+            let _ = AdjustWindowRectEx(&raw mut rc, style, 0, ex_style);
+        }
+    }
+    ((rc.right - rc.left).max(client_w), (rc.bottom - rc.top).max(client_h))
 }
 
 static UI: OnceLock<UiState> = OnceLock::new();
@@ -1302,16 +1379,17 @@ unsafe fn make_child(
 ) -> Hwnd {
     let wc = to_wide(class);
     let wt = to_wide(text);
+    let s = UI.get().map_or(1.0, |u| u.scale);
     let ctrl = unsafe {
         CreateWindowExW(
             ex_style,
             wc.as_ptr(),
             wt.as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            w,
-            h,
+            sc(x, s),
+            sc(y, s),
+            sc(w, s),
+            sc(h, s),
             parent,
             id as isize as Hmenu,
             hinst,
@@ -1346,8 +1424,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.0.0 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
-                    SS_NOPREFIX, 0, 18, 14, 688, 28, 0, ui.font_title,
+                    hwnd, hinst, "STATIC", "TEQUILA v3.0.1 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
+                    SS_NOPREFIX, 0, 18, 12, 724, 26, 0, ui.font_title,
                 );
                 let subtitle = if detect_embedded_payload().is_some() {
                     "Self-contained installer • Preserves saves & caches • Everything stays inside install folder • No game files"
@@ -1357,52 +1435,52 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                 make_child(
                     hwnd, hinst, "STATIC",
                     subtitle,
-                    SS_NOPREFIX, 0, 18, 44, 688, 20, 0, ui.font_regular,
+                    SS_NOPREFIX, 0, 18, 40, 724, 18, 0, ui.font_regular,
                 );
 
                 // Hardware detection group
-                make_child(hwnd, hinst, "BUTTON", "Detected Hardware (GPU & CPU)", BS_GROUPBOX, 0, 16, 70, 692, 102, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 28, 90, 668, 22, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 28, 112, 668, 22, 0, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "Detected Hardware (GPU && CPU)", BS_GROUPBOX, 0, 16, 64, 728, 92, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 28, 82, 704, 18, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 28, 102, 704, 18, 0, ui.font_regular);
                 let advice_or_warn = ui.hw.warning_line.as_deref().unwrap_or(&ui.hw.advice_line);
-                make_child(hwnd, hinst, "STATIC", advice_or_warn, SS_NOPREFIX, 0, 28, 134, 668, 32, 0, ui.font_regular);
+                make_child(hwnd, hinst, "STATIC", advice_or_warn, SS_NOPREFIX, 0, 28, 122, 704, 28, 0, ui.font_regular);
 
                 // Install destination
-                make_child(hwnd, hinst, "STATIC", "Install Folder (where launch.exe & runner\\ will live):", SS_NOPREFIX, 0, 18, 178, 688, 20, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", "Install Folder (where launch.exe & runner\\ will live):", SS_NOPREFIX, 0, 18, 166, 724, 18, 0, ui.font_bold);
                 make_child(
                     hwnd, hinst, "EDIT", &default_install.to_string_lossy(),
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                    18, 200, 588, 26, ID_EDIT_INSTALL, ui.font_regular,
+                    18, 186, 620, 26, ID_EDIT_INSTALL, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Browse...",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    614, 199, 94, 28, ID_BTN_BROWSE_INSTALL, ui.font_regular,
+                    646, 185, 98, 28, ID_BTN_BROWSE_INSTALL, ui.font_regular,
                 );
 
                 // Game folder (optional zero-copy link)
                 make_child(
                     hwnd, hinst, "STATIC",
                     "Existing Game Folder (contains game_scarlett_master.exe — linked without copying):",
-                    SS_NOPREFIX, 0, 18, 238, 688, 20, 0, ui.font_bold,
+                    SS_NOPREFIX, 0, 18, 222, 724, 18, 0, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "EDIT", &default_game,
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                    18, 260, 588, 26, ID_EDIT_GAME, ui.font_regular,
+                    18, 242, 620, 26, ID_EDIT_GAME, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Browse...",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    614, 259, 94, 28, ID_BTN_BROWSE_GAME, ui.font_regular,
+                    646, 241, 98, 28, ID_BTN_BROWSE_GAME, ui.font_regular,
                 );
 
                 // Preset selector
-                make_child(hwnd, hinst, "STATIC", "Graphics Preset (can be changed live in-game with F10):", SS_NOPREFIX, 0, 18, 298, 688, 20, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", "Graphics Preset (can be changed live in-game with F10):", SS_NOPREFIX, 0, 18, 278, 724, 18, 0, ui.font_bold);
                 let combo = make_child(
                     hwnd, hinst, "COMBOBOX", "",
                     WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
-                    18, 320, 690, 180, ID_COMBO_PRESET, ui.font_regular,
+                    18, 298, 726, 220, ID_COMBO_PRESET, ui.font_regular,
                 );
                 for preset in PresetId::ALL {
                     let w = to_wide(preset.label());
@@ -1414,14 +1492,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                 let chk_d = make_child(
                     hwnd, hinst, "BUTTON", "Create Desktop shortcut (TEQUILA)",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    18, 358, 240, 24, ID_CHK_DESKTOP, ui.font_regular,
+                    18, 334, 250, 24, ID_CHK_DESKTOP, ui.font_regular,
                 );
                 SendMessageW(chk_d, BM_SETCHECK, BST_CHECKED, 0);
 
                 let chk_s = make_child(
                     hwnd, hinst, "BUTTON", "Create Start Menu shortcut",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    264, 358, 195, 24, ID_CHK_STARTMENU, ui.font_regular,
+                    274, 334, 200, 24, ID_CHK_STARTMENU, ui.font_regular,
                 );
                 SendMessageW(chk_s, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -1429,7 +1507,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     let chk_nv = make_child(
                         hwnd, hinst, "BUTTON", "Apply NVIDIA 2 GB Shader Heap Profile",
                         WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                        464, 358, 246, 24, ID_CHK_NVPROFILE, ui.font_regular,
+                        482, 334, 262, 24, ID_CHK_NVPROFILE, ui.font_regular,
                     );
                     SendMessageW(chk_nv, BM_SETCHECK, BST_CHECKED, 0);
                 }
@@ -1447,19 +1525,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     hwnd, hinst, "EDIT",
                     &ready_msg,
                     WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE,
-                    18, 392, 690, 120, ID_EDIT_LOG, ui.font_regular,
+                    18, 368, 726, 134, ID_EDIT_LOG, ui.font_regular,
                 );
 
                 // Buttons
                 make_child(
                     hwnd, hinst, "BUTTON", "Install TEQUILA",
                     WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
-                    470, 524, 134, 34, ID_BTN_INSTALL, ui.font_bold,
+                    496, 514, 142, 34, ID_BTN_INSTALL, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Close",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    614, 524, 94, 34, ID_BTN_CLOSE, ui.font_regular,
+                    646, 514, 98, 34, ID_BTN_CLOSE, ui.font_regular,
                 );
             }
             0
@@ -1529,6 +1607,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         Ok(summary) => {
                             let full = format!("Installation complete!\r\n\r\n{summary}");
                             set_control_text(hwnd, ID_EDIT_LOG, &full);
+                            unsafe {
+                                EnableWindow(btn, 0);
+                                ShowWindow(btn, SW_HIDE);
+                                let close_btn = GetDlgItem(hwnd, ID_BTN_CLOSE);
+                                set_control_text(hwnd, ID_BTN_CLOSE, "Finish");
+                                if !close_btn.is_null() {
+                                    SetFocus(close_btn);
+                                }
+                            }
                             let m = to_wide("TEQUILA installed successfully!\n\n• Run launch.exe (or your TEQUILA shortcut) to play.\n• Run GameSetup.exe anytime to change resolution, FSR, or GPU memory options before launching.\n• Run uninstall.exe to cleanly remove TEQUILA without touching your game files.");
                             let t = to_wide("TEQUILA Setup Complete");
                             unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONINFORMATION); }
@@ -1537,10 +1624,12 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                             set_control_text(hwnd, ID_EDIT_LOG, &format!("Install failed:\r\n{err}"));
                             let m = to_wide(&err);
                             let t = to_wide("TEQUILA Setup Error");
-                            unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
+                            unsafe {
+                                MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+                                EnableWindow(btn, 1);
+                            }
                         }
                     }
-                    unsafe { EnableWindow(btn, 1); }
                 }
                 ID_BTN_CLOSE => {
                     unsafe { DestroyWindow(hwnd); }
@@ -1559,12 +1648,30 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
 fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
     let recommended_preset = preset_from_tier(hw.tier);
+    let dpi = enable_dpi_awareness();
     unsafe {
         let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+        let base_w = 760;
+        let base_h = 564;
+        let mut wa = Rect::default();
+        let (work_left, work_top, work_w, work_h) =
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) != 0 {
+                (wa.left, wa.top, (wa.right - wa.left).max(480), (wa.bottom - wa.top).max(400))
+            } else {
+                (0, 0, GetSystemMetrics(0).max(640), GetSystemMetrics(1).max(480))
+            };
+        let dpi_scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+        let scale = dpi_scale
+            .min((work_w - 32).max(480) as f32 / (base_w + 24) as f32)
+            .min((work_h - 32).max(400) as f32 / (base_h + 52) as f32)
+            .clamp(0.65, 3.0);
+
         let face = to_wide("Segoe UI");
-        let font_regular = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-        let font_bold = CreateFontW(-14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-        let font_title = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let fh = -(13.5 * scale).round() as i32;
+        let th = -(19.0 * scale).round() as i32;
+        let font_regular = CreateFontW(fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_bold = CreateFontW(fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_title = CreateFontW(th, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
 
         let _ = UI.set(UiState {
             hw,
@@ -1573,6 +1680,7 @@ fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
             font_regular,
             font_bold,
             font_title,
+            scale,
         });
 
         let hinst = GetModuleHandleW(null());
@@ -1593,19 +1701,19 @@ fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
         };
         RegisterClassExW(&wc);
 
-        let win_w = 740;
-        let win_h = 610;
-        let sx = GetSystemMetrics(0);
-        let sy = GetSystemMetrics(1);
-        let x = ((sx - win_w) / 2).max(40);
-        let y = ((sy - win_h) / 2).max(40);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let (raw_w, raw_h) = adjust_window_size(sc(base_w, scale), sc(base_h, scale), style, 0, dpi);
+        let win_w = raw_w.min((work_w - 16).max(320));
+        let win_h = raw_h.min((work_h - 16).max(240));
+        let x = work_left + ((work_w - win_w) / 2).max(4);
+        let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.0.0 Setup");
+        let title = to_wide("TEQUILA v3.0.1 Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             x,
             y,
             win_w,
@@ -1695,11 +1803,11 @@ fn main() {
                 }
             }
             "--version" | "-v" => {
-                println!("TEQUILA-Setup v3.0.0");
+                println!("TEQUILA-Setup v3.0.1");
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("TEQUILA-Setup.exe v3.0.0 — Native Windows Installer for TEQUILA");
+                println!("TEQUILA-Setup.exe v3.0.1 — Native Windows Installer for TEQUILA");
                 println!("Run with no arguments to launch the GUI wizard.");
                 println!("CLI flags:");
                 println!("  --probe                           Print detected GPU/CPU/VRAM/UMA/RAM info");
