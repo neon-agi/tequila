@@ -246,8 +246,22 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let is_compute = last.is_compute();
     for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        if is_compute
+            && there
+                .iter()
+                .any(|t| crate::barriers::is_graphics_only_layout(t.layout[0]))
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "copyback: skipping graphics-layout texture readback on ACE compute queue (said once)"
+                );
+            });
+            continue;
+        }
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }

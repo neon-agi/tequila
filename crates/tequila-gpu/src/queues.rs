@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -79,7 +81,33 @@ pub(crate) const COMPUTE: usize = 1;
 /// that type, and no move to or from a state of the graphics stages
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// The type of host queue [`COMPUTE`]: true hardware ACE
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) by default, or legacy second `DIRECT`
+/// queue when `TEQUILA_OPT_ACE_COMPUTE=0` (`ace_compute = off`).
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if crate::perf_flags::opt_ace_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// Whether the title's compute queues are routed to a true hardware ACE
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) host queue.
+#[inline]
+pub(crate) fn is_compute_ace() -> bool {
+    crate::perf_flags::opt_ace_compute() && !one()
+}
+
+/// Allocator kind (`crate::allocators`) matching title queue `kind`.
+#[inline]
+pub(crate) fn alloc_kind_for(queue: usize) -> usize {
+    if queue == COMPUTE && is_compute_ace() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

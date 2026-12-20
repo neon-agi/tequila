@@ -2,22 +2,23 @@
 .SYNOPSIS
     Packages clean, zero-game-files TEQUILA release artifacts for Windows x64:
       1. TEQUILA-<Version>-Setup.exe                (standalone self-contained installer)
-      2. TEQUILA-<Version>-portable-windows-amd.zip (extract-and-run portable archive)
+      2. TEQUILA-<Version>-portable-windows-x64.zip (extract-and-run portable archive)
       3. TEQUILA-<Version>-SHA256SUMS.txt           (SHA-256 checksums for GitHub Releases)
 
 .DESCRIPTION
-    Stages launch.exe, GameSetup.exe, uninstall.exe and runner\bin\* (tequila.exe, FSR, D3D12
-    Agility SDK, shader-replace, SDL3, VC runtime DLLs) from the install folder, plus presets\*,
-    runner\options.ini, runner\controls.ini, runner\bindings.ini, README.md, CHANGELOG.md and
-    LICENSE from the repo, and runner\BUILD.txt with its release/build/date lines stamped with
-    -Version. Strictly excludes game files, user saves, logs, and local shader caches.
+    Stages launch.exe, benchmark.exe, GameSetup.exe, uninstall.exe and runner\bin\* (tequila.exe,
+    FSR, D3D12 Agility SDK, PresentMon, shader-replace, SDL3, VC runtime DLLs) from the install
+    folder, plus presets\*, runner\options.ini, runner\controls.ini, runner\bindings.ini,
+    runner\bench\* templates, README.md, CHANGELOG.md and LICENSE from the repo, and
+    runner\BUILD.txt with its release/build/date lines stamped with -Version. Strictly excludes
+    game files, user saves, logs, and local shader caches.
 
-    Layout: <WorkspaceRoot>\tequila (this repo), <WorkspaceRoot>\installed (-InstallDir),
+    Layout: <RepoDir> (parent of tools\), <WorkspaceRoot>\installed (-InstallDir),
     <WorkspaceRoot>\dist (-OutDir). The installer stub (-StubExe) defaults to
-    tequila\target\installer\TEQUILA-Setup.exe, built from installer\main.rs.
+    <RepoDir>\target\installer\TEQUILA-Setup.exe, built from installer\main.rs.
 
 .EXAMPLE
-    .\tools\package-release.ps1 -Version v2.13.1
+    .\tools\package-release.ps1 -Version v3.0.0
 #>
 param(
     [string]$Version = "",
@@ -34,7 +35,7 @@ if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $WorkspaceRoot "dist"
 }
-$RepoDir = Join-Path $WorkspaceRoot "tequila"
+$RepoDir = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $WorkspaceRoot "installed"
 }
@@ -52,7 +53,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
-$PortableName = "TEQUILA-$Version-portable-windows-amd"
+$PortableName = "TEQUILA-$Version-portable-windows-x64"
 $StageDir = Join-Path $OutDir $PortableName
 $PortableZip = Join-Path $OutDir "$PortableName.zip"
 $StandaloneExe = Join-Path $OutDir "TEQUILA-$Version-Setup.exe"
@@ -71,6 +72,7 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 # 1. Top-level portable files & docs (note: no stub TEQUILA-Setup.exe inside the portable ZIP)
 $topFiles = @(
     @{ Src = (Join-Path $InstallDir "launch.exe"); Dst = (Join-Path $StageDir "launch.exe") },
+    @{ Src = (Join-Path $InstallDir "benchmark.exe"); Dst = (Join-Path $StageDir "benchmark.exe") },
     @{ Src = (Join-Path $InstallDir "GameSetup.exe"); Dst = (Join-Path $StageDir "GameSetup.exe") },
     @{ Src = (Join-Path $InstallDir "uninstall.exe"); Dst = (Join-Path $StageDir "uninstall.exe") },
     @{ Src = (Join-Path $RepoDir "README.md"); Dst = (Join-Path $StageDir "README.md") },
@@ -102,8 +104,13 @@ $buildLines = $buildLines | ForEach-Object {
 }
 [System.IO.File]::WriteAllLines((Join-Path $StageRunner "BUILD.txt"), [string[]]$buildLines, (New-Object System.Text.UTF8Encoding $false))
 
-# 3. Verified Strix Halo presets
+# 3. Verified Strix Halo presets & automated benchmark scripts
 Copy-Item (Join-Path $RepoDir "presets") (Join-Path $StageDir "presets") -Recurse -Force
+$StageBench = Join-Path $StageRunner "bench"
+New-Item -ItemType Directory -Path $StageBench -Force | Out-Null
+Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot.script") (Join-Path $StageBench "fresh-boot.script") -Force
+Copy-Item (Join-Path $RepoDir "presets\bench-golden-save.script") (Join-Path $StageBench "golden-save.script") -Force
+Copy-Item (Join-Path $RepoDir "presets\bench-suite-example.ini") (Join-Path $StageBench "suite-example.ini") -Force
 
 # Strip any stray .pdb debug files and enforce zero-PDB policy
 Get-ChildItem -Path $StageDir -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force

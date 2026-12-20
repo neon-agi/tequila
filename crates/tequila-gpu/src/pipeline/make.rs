@@ -1276,6 +1276,7 @@ fn finish_startup_preload(reason: &'static str) {
         }
     }
     PURGED.call_once(|| {
+        super::blobs::save_created();
         let (shaders_purged, bytes_freed) = super::purge_startup_shader_bytes();
         collect_allocator();
         tracing::info!(
@@ -1448,6 +1449,8 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    super::blobs::save_created();
+                    collect_allocator();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = done.load(Ordering::Relaxed);

@@ -1,0 +1,68 @@
+# TEQUILA Automated Fresh-Game Benchmark Script
+#
+# Timing prefixes:
+#   r<secs>s  = seconds AFTER post-preload input unlocks (holding_input=false && frame>=10)
+#   w<secs>s  = seconds AFTER entering active world (draws/frame >= 500)
+#   <secs>s   = seconds since process start
+#   f<frame>  = frame count
+#
+# Edit any delay below without recompiling. Real saves under runner\data\ are NEVER touched;
+# benchmark.exe runs against a fresh isolated copy in runner\bench\active_data\.
+
+# Step 1: Account Picker Screen -> Enter (game logo follows)
+r2.0s  key press ENTER 200
+
+# Step 2: Navigation Experience Screen -> Right Arrow, Enter
+r10.0s key press RIGHT 180
+r11.0s key press ENTER 200
+
+# Step 3: UI Text Size Screen -> Enter
+r13.0s key press ENTER 200
+
+# Step 4: Subtitle Screen -> Right Arrow, Enter
+r15.0s key press RIGHT 180
+r16.0s key press ENTER 200
+
+# Step 5: Brightness Screen -> Right Arrow 10 times, Enter
+r18.00s key press RIGHT 120
+r18.35s key press RIGHT 120
+r18.70s key press RIGHT 120
+r19.05s key press RIGHT 120
+r19.40s key press RIGHT 120
+r19.75s key press RIGHT 120
+r20.10s key press RIGHT 120
+r20.45s key press RIGHT 120
+r20.80s key press RIGHT 120
+r21.15s key press RIGHT 120
+r22.20s key press ENTER 200
+
+# Step 6: Finish Setup Screen -> Enter
+r24.2s key press ENTER 200
+
+# Step 7: Legal Notice Screen -> Down, wait >5s countdown, Down again (focus resets to top), Enter
+r26.5s key press DOWN 180
+r33.5s key press DOWN 180
+r34.5s key press ENTER 200
+
+# Step 8: Legal Terms & Policies Screen -> Enter, Down, Enter, Down, Enter
+r37.0s key press ENTER 200
+r38.5s key press DOWN 180
+r39.5s key press ENTER 200
+r41.0s key press DOWN 180
+r42.0s key press ENTER 200
+
+# Step 9-10: Starting Credits -> Long press Enter for 5.5s to skip into prison scene
+r47.0s mark CREDITS_START
+r53.0s key press ENTER 5500
+
+# Automated In-World Measurement Window (anchors automatically once draws/frame >= 500)
+w5.0s  mark BENCH_START
+w5.0s  stick r 0.35 0.0
+w25.0s stick r -0.35 0.0
+w45.0s stick r 0.0 0.0
+w55.0s mark BENCH_END
+w57.0s quit
+
+# Fallback exit if credits/intro never crosses 500 draws/frame
+r180.0s mark BENCH_TIMEOUT_END
+r182.0s quit

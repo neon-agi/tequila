@@ -57,17 +57,34 @@ fn var(key: &str) -> Option<String> {
     std::env::var(format!("TEQUILA_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// Position codes: 0 top-left, 1 top-center, 2 top-right,
+/// 3 left-center, 4 right-center, 5 bottom-left, 6 bottom-center, 7 bottom-right.
+pub const POSITIONS: [(&str, &str); 8] = [
+    ("top-left", "Top Left"),
+    ("top-center", "Top Centered"),
+    ("top-right", "Top Right"),
+    ("left-center", "Left Centered"),
+    ("right-center", "Right Centered"),
+    ("bottom-left", "Bottom Left"),
+    ("bottom-center", "Bottom Centered"),
+    ("bottom-right", "Bottom Right"),
+];
+
 fn corner_of(value: &str) -> u8 {
-    match value.trim() {
-        "top-right" | "right" => 1,
-        "bottom-left" => 2,
-        "bottom-right" => 3,
+    match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "top-center" | "top-centered" | "top-middle" => 1,
+        "top-right" | "right" => 2,
+        "left-center" | "left-centered" | "middle-left" | "center-left" | "left" => 3,
+        "right-center" | "right-centered" | "middle-right" | "center-right" => 4,
+        "bottom-left" => 5,
+        "bottom-center" | "bottom-centered" | "bottom-middle" => 6,
+        "bottom-right" => 7,
         _ => 0,
     }
 }
 
 fn opacity_of(value: &str) -> u8 {
-    value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
+    value.trim().trim_end_matches('%').trim().parse::<u32>().map_or(75, |p| p.min(100) as u8)
 }
 
 fn off(value: &str) -> bool {
@@ -92,21 +109,32 @@ pub fn shows(part: Part) -> bool {
     hidden() & 1 << part as u32 == 0
 }
 
-/// The corner: whether it is on the right, and whether at the bottom.
-pub fn sides() -> (bool, bool) {
+/// Current placement code (0..=7).
+pub fn position_code() -> u8 {
     let mut c = CORNER.load(Ordering::Relaxed);
     if c == u8::MAX {
         c = corner_of(&var("panel_corner").unwrap_or_default());
         CORNER.store(c, Ordering::Relaxed);
     }
-    (c & 1 != 0, c & 2 != 0)
+    c.min(7)
 }
 
-/// The shade's strength behind the panels, 0 to 1.
+/// Current placement key name (e.g. `"right-center"`).
+pub fn position_name() -> &'static str {
+    POSITIONS[usize::from(position_code())].0
+}
+
+/// The corner: whether it is on the right side, and whether at the bottom.
+pub fn sides() -> (bool, bool) {
+    let c = position_code();
+    (matches!(c, 2 | 4 | 7), matches!(c, 5 | 6 | 7))
+}
+
+/// The shade's strength behind the panels, 0 to 1 (defaults to 75% translucent glass).
 pub fn opacity() -> f32 {
     let mut p = OPACITY.load(Ordering::Relaxed);
     if p == u8::MAX {
-        p = var("panel_opacity").map_or(50, |v| opacity_of(&v));
+        p = var("panel_opacity").map_or(75, |v| opacity_of(&v));
         OPACITY.store(p, Ordering::Relaxed);
     }
     f32::from(p) / 100.0
@@ -147,12 +175,46 @@ pub fn set(key: &str, value: &str) -> bool {
     true
 }
 
-/// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
-/// `margin` from its edges (at the edge where it does not fit).
-pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
-    let (right, bottom) = sides();
+/// Where a box `(w, h)` goes in an output `(width, height)` for placement code `pos` (0..=7).
+pub(crate) fn place_at(pos: u8, (w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
-    let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
-    let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
+    let x = match pos {
+        1 | 6 => room_x / 2,
+        2 | 4 | 7 => room_x.saturating_sub(margin),
+        _ => margin.min(room_x),
+    };
+    let y = match pos {
+        3 | 4 => room_y / 2,
+        5 | 6 | 7 => room_y.saturating_sub(margin),
+        _ => margin.min(room_y),
+    };
     (x, y)
+}
+
+/// Where a box `(w, h)` goes in an output `(width, height)`, `margin` from edges.
+pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
+    place_at(position_code(), (w, h), (width, height), margin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_at_covers_all_eight_even_positions() {
+        let out = (1920, 1080);
+        let box_sz = (320, 200);
+        let m = 20;
+        assert_eq!(place_at(corner_of("top-left"), box_sz, out, m), (20, 20));
+        assert_eq!(place_at(corner_of("top-center"), box_sz, out, m), (800, 20));
+        assert_eq!(place_at(corner_of("top-right"), box_sz, out, m), (1580, 20));
+        assert_eq!(place_at(corner_of("left-center"), box_sz, out, m), (20, 440));
+        assert_eq!(place_at(corner_of("right-center"), box_sz, out, m), (1580, 440));
+        assert_eq!(place_at(corner_of("bottom-left"), box_sz, out, m), (20, 860));
+        assert_eq!(place_at(corner_of("bottom-center"), box_sz, out, m), (800, 860));
+        assert_eq!(place_at(corner_of("bottom-right"), box_sz, out, m), (1580, 860));
+        // Aliases
+        assert_eq!(corner_of("left-centered"), corner_of("left-center"));
+        assert_eq!(corner_of("right_centered"), corner_of("right-center"));
+    }
 }

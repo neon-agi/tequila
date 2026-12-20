@@ -36,6 +36,7 @@ pub mod modules;
 pub mod mousehook;
 mod registry;
 pub mod rainrange;
+pub mod run_menu;
 pub mod runtime;
 pub mod settings;
 pub mod vehicle;
@@ -66,7 +67,9 @@ pub use tequila_gpu::slotfree;
 #[cfg(feature = "diagnostics")]
 pub use tequila_gpu::tableslots;
 pub use tequila_gpu::rootsize;
+pub use tequila_gpu::run_info;
 pub use tequila_gpu::pager;
+pub use tequila_gpu::presentmon;
 pub use tequila_gpu::pieces;
 pub use tequila_gpu::streamed;
 pub use tequila_gpu::tablefill;

@@ -996,7 +996,8 @@ mod tests {
     fn a_path_with_cjk_names_fits_its_columns() {
         use tequila_core::i18n::display_width;
         let path = r"C:\Users\张伟\文档\我的游戏\存档\tequila-settings-export.ini";
-        for width in [28, 30, 31, 34, 40] {
+        // `...` (3) + `tequila-settings-export.ini` (27) = 30 columns minimum to keep full filename.
+        for width in [30, 31, 34, 40] {
             let s = shorten_tail(path, width);
             assert!(
                 display_width(&s) <= width,

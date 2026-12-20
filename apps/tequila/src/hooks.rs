@@ -2487,6 +2487,135 @@ extern "system" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize)
 }
 
 /// TEMPORARY (phone audio): detours the title's speech line play and its
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static FENCE_WAIT_DEFAULT_CMP: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct TitleFencePred {
+    ctx: usize,
+    func: usize,
+}
+
+type WaitOnAddressFn =
+    unsafe extern "system" fn(*const std::ffi::c_void, *const std::ffi::c_void, usize, u32) -> i32;
+
+fn wait_on_address_fn() -> Option<WaitOnAddressFn> {
+    static FN: std::sync::OnceLock<Option<WaitOnAddressFn>> = std::sync::OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            b"api-ms-win-core-synch-l1-2-0.dll\0".as_ptr(),
+        );
+        let h = if h.is_null() {
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
+                b"api-ms-win-core-synch-l1-2-0.dll\0".as_ptr(),
+            )
+        } else {
+            h
+        };
+        if h.is_null() {
+            return None;
+        }
+        let proc = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            h,
+            b"WaitOnAddress\0".as_ptr(),
+        )?;
+        Some(std::mem::transmute::<_, WaitOnAddressFn>(proc))
+    })
+}
+
+/// Replaces the title's busy-wait `monitorx`/`mwaitx` GPU fence poll loop
+/// (`+0x4FB0AD0`) with a 64-iteration spin followed by `WaitOnAddress` (1 ms
+/// timeout). Stops waiting CPU threads from burning shared Strix Halo APU TDP.
+unsafe extern "system" fn fence_wait_hook(
+    this: usize,
+    target: u64,
+    pred: *const TitleFencePred,
+    run_cb_first: u8,
+) {
+    let orig_addr = FENCE_WAIT_ORIG.load(Ordering::Acquire);
+    let default_cmp = FENCE_WAIT_DEFAULT_CMP.load(Ordering::Relaxed);
+    let use_fast = run_cb_first == 0
+        && !pred.is_null()
+        && unsafe { (*pred).ctx == 0 && (*pred).func == default_cmp };
+    if use_fast
+        && this != 0
+        && let Some(wait_fn) = wait_on_address_fn()
+    {
+        let vtable = unsafe { *(this as *const usize) };
+        if vtable != 0 {
+            let get_addr: unsafe extern "system" fn(usize) -> *const u64 =
+                unsafe { std::mem::transmute(*((vtable + 0x60) as *const usize)) };
+            let addr = unsafe { get_addr(this) };
+            if !addr.is_null() {
+                let mut cur = unsafe { core::ptr::read_volatile(addr) };
+                if cur == u64::MAX || (cur.wrapping_sub(target) & (1u64 << 55)) == 0 {
+                    return;
+                }
+                for _ in 0..64 {
+                    core::hint::spin_loop();
+                    cur = unsafe { core::ptr::read_volatile(addr) };
+                    if cur == u64::MAX || (cur.wrapping_sub(target) & (1u64 << 55)) == 0 {
+                        return;
+                    }
+                }
+                while cur != u64::MAX && (cur.wrapping_sub(target) & (1u64 << 55)) != 0 {
+                    unsafe {
+                        wait_fn(
+                            addr.cast(),
+                            (&raw const cur).cast(),
+                            core::mem::size_of::<u64>(),
+                            1,
+                        );
+                    }
+                    cur = unsafe { core::ptr::read_volatile(addr) };
+                }
+                return;
+            }
+        }
+    }
+    let orig: unsafe extern "system" fn(usize, u64, *const TitleFencePred, u8) =
+        unsafe { std::mem::transmute(orig_addr) };
+    unsafe { orig(this, target, pred, run_cb_first) };
+}
+
+/// Detours the title's busy-wait GPU fence poll loop (`+0x4FB0AD0`) to spin
+/// briefly then wait via `WaitOnAddress` (`TEQUILA_OPT_FENCE_WAIT=0` disables).
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    let enabled = std::env::var_os("TEQUILA_OPT_FENCE_WAIT")
+        .and_then(|v| v.to_str().map(str::trim).map(str::to_owned))
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+    if !enabled {
+        tracing::info!("hook: fence_wait detour disabled (TEQUILA_OPT_FENCE_WAIT=0)");
+        return;
+    }
+    let Some(fw) = tequila_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        return;
+    };
+    if wait_on_address_fn().is_none() {
+        tracing::warn!("hook: WaitOnAddress unavailable; fence_wait detour skipped");
+        return;
+    }
+    FENCE_WAIT_DEFAULT_CMP.store(base + fw.default_compare, Ordering::Relaxed);
+    match unsafe {
+        tequila_loader::detour(
+            base + fw.wait.rva,
+            fw.wait.entry,
+            fw.wait.rip_relative,
+            fence_wait_hook as *const () as usize,
+            &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "hook: fence_wait WaitOnAddress detour placed at title+{:#x}",
+            fw.wait.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: fence_wait detour at title+{:#x} not placed: {e}",
+            fw.wait.rva
+        ),
+    }
+}
+
 /// speech prepares, in a diagnostics build, to log what each line does.
 /// Call before the title runs.
 #[cfg(feature = "diagnostics")]

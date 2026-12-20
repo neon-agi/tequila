@@ -99,6 +99,10 @@ const KNOWN_PRESET_FILES: &[&str] = &[
     "settings-1440p-quality.ini",
     "settings-4k-quality-portwatch.ini",
     "settings-uma-auto.ini",
+    "settings-series-x-true.ini",
+    "bench-fresh-boot.script",
+    "bench-golden-save.script",
+    "bench-suite-example.ini",
 ];
 
 #[repr(C)]
@@ -346,6 +350,8 @@ fn perform_uninstall(
     for top_bin in [
         "launch.exe",
         "launch.pdb",
+        "benchmark.exe",
+        "benchmark.pdb",
         "GameSetup.exe",
         "GameSetup.pdb",
         "TEQUILA-Setup.exe",
@@ -375,6 +381,7 @@ fn perform_uninstall(
     if runner_dir.is_dir() {
         remove_tequila_subdir_guarded(root, &runner_dir.join("bin"), dry_run, &mut log);
         remove_tequila_subdir_guarded(root, &runner_dir.join("logs"), dry_run, &mut log);
+        remove_tequila_subdir_guarded(root, &runner_dir.join("bench"), dry_run, &mut log);
 
         for rf in [
             "options.ini",
@@ -578,7 +585,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v2.13.0 — Uninstall",
+                    hwnd, hinst, "STATIC", "TEQUILA v3.0.0 — Uninstall",
                     SS_NOPREFIX, 0, 18, 14, 580, 28, 0, ui.font_title,
                 );
                 make_child(
@@ -600,7 +607,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
                 make_child(
                     hwnd, hinst, "EDIT",
-                    "Ready to uninstall TEQUILA.\r\n• Removes launch.exe, GameSetup.exe, runner\\bin\\, TEQUILA presets, and shortcuts.\r\n• Strictly preserves game\\ and any non-TEQUILA files in this folder.",
+                    "Ready to uninstall TEQUILA.\r\n• Removes launch.exe, benchmark.exe, GameSetup.exe, runner\\bin\\, runner\\bench\\, TEQUILA presets, and shortcuts.\r\n• Strictly preserves game\\ and any non-TEQUILA files in this folder.",
                     WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE,
                     18, 180, 586, 150, ID_EDIT_LOG, ui.font_regular,
                 );
@@ -737,7 +744,7 @@ fn run_gui(root: PathBuf) -> i32 {
             (((sx - win_w) / 2).max(20), ((sy - win_h) / 2).max(20))
         };
 
-        let title = to_wide("TEQUILA v2.13.0 — Uninstall");
+        let title = to_wide("TEQUILA v3.0.0 — Uninstall");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),

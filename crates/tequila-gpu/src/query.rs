@@ -289,6 +289,9 @@ impl Queries {
     /// Ends the open segment, if any: its count goes to every open query.
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
+        if list.is_compute() {
+            return;
+        }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
@@ -303,7 +306,7 @@ impl Queries {
 
     /// Begins a segment for the open queries, if there are any.
     fn begin_segment(&mut self, list: &crate::host::HostList) {
-        if self.open.is_empty() {
+        if self.open.is_empty() || list.is_compute() {
             return;
         }
         let slot = self.used;

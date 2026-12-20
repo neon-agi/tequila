@@ -1,28 +1,34 @@
-//! Scripted gamepad input, `TEQUILA_INPUT_SCRIPT=<path>`: timed steps that
-//! press host pad slot 0's buttons, sticks and triggers, for runs nobody
-//! plays. Slot 0 is then always connected: the script's state on top of the
-//! host pad there (buttons added, a stick or trigger the script sets taking
-//! its value), or the script's alone with none there. The steps run in the
-//! poll thread, so a reading is made per change of the merged state.
+//! Scripted gamepad and keyboard input, `TEQUILA_INPUT_SCRIPT=<path>`: timed
+//! steps that press host pad slot 0's buttons/sticks/triggers or inject direct
+//! keyboard keys (`key press/down/up`), emit benchmark markers (`mark`), and
+//! cleanly exit (`quit`), for unattended runs and automated benchmarks.
 //!
 //! One step a line, `#` starts a comment:
 //!
 //! ```text
 //! <when> <what>
-//! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//! <when>: <seconds>s since the process started
+//!         | f<frame> (frames begun)
+//!         | r<seconds>s since post-preload ready (holding_input=false && frame>=10)
+//!         | w<seconds>s since in-world (ready && last_draws>=500)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
-//!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
-//!                                 next; 0 0 hands it back to the host
-//!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         stick <l|r> <x> <y>     -1 to 1, up positive; 0 0 hands back
+//!         trigger <l|r> <v>       0 to 1; 0 hands back
+//!         key press <KEY> [<ms>]  direct keyboard key hold (default 150 ms)
+//!         key down <KEY> | key up <KEY>
+//!         mark <label...>         emit === BENCHMARK MARKER #N (<label>) ===
+//!         quit                    cleanly shut down and exit(0)
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
-//! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
-//! once, at the first poll at or after its moment; steps due at the same
-//! poll happen in file order. A bad line refuses the whole script.
+//! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case).
+//! Keys: ENTER/RETURN, RIGHT, DOWN, UP, LEFT, ESC/ESCAPE, SPACE, SHIFT, W, A, S, D.
+//! Each step happens once, at the first poll at or after its moment; steps due
+//! at the same poll happen in file order. A bad line refuses the whole script.
 
 use std::fmt;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -47,15 +53,44 @@ const BUTTONS: [(&str, u32); 14] = [
     ("RIGHT_STICK", RIGHT_STICK),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyDef {
+    name: &'static str,
+    virtual_key: u8,
+    scan_code: u32,
+    code_point: u32,
+}
+
+const KEYS: [(&str, KeyDef); 14] = [
+    ("ENTER", KeyDef { name: "ENTER", virtual_key: 0x0D, scan_code: 0x1C, code_point: 0x0D }),
+    ("RETURN", KeyDef { name: "ENTER", virtual_key: 0x0D, scan_code: 0x1C, code_point: 0x0D }),
+    ("RIGHT", KeyDef { name: "RIGHT", virtual_key: 0x27, scan_code: 0xE04D, code_point: 0 }),
+    ("DOWN", KeyDef { name: "DOWN", virtual_key: 0x28, scan_code: 0xE050, code_point: 0 }),
+    ("UP", KeyDef { name: "UP", virtual_key: 0x26, scan_code: 0xE048, code_point: 0 }),
+    ("LEFT", KeyDef { name: "LEFT", virtual_key: 0x25, scan_code: 0xE04B, code_point: 0 }),
+    ("ESC", KeyDef { name: "ESC", virtual_key: 0x1B, scan_code: 0x01, code_point: 0x1B }),
+    ("ESCAPE", KeyDef { name: "ESC", virtual_key: 0x1B, scan_code: 0x01, code_point: 0x1B }),
+    ("SPACE", KeyDef { name: "SPACE", virtual_key: 0x20, scan_code: 0x39, code_point: 0x20 }),
+    ("SHIFT", KeyDef { name: "SHIFT", virtual_key: 0x10, scan_code: 0x2A, code_point: 0 }),
+    ("W", KeyDef { name: "W", virtual_key: b'W', scan_code: 0x11, code_point: b'w' as u32 }),
+    ("A", KeyDef { name: "A", virtual_key: b'A', scan_code: 0x1E, code_point: b'a' as u32 }),
+    ("S", KeyDef { name: "S", virtual_key: b'S', scan_code: 0x1F, code_point: b's' as u32 }),
+    ("D", KeyDef { name: "D", virtual_key: b'D', scan_code: 0x20, code_point: b'd' as u32 }),
+];
+
 const PRESS: Duration = Duration::from_millis(150);
+const READY_MIN_FRAME: u64 = 10;
+const WORLD_MIN_DRAWS: u32 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
     Seconds(Duration),
     Frame(u64),
+    ReadySeconds(Duration),
+    WorldSeconds(Duration),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum What {
     Press(u32, Duration),
     Down(u32),
@@ -63,9 +98,14 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    KeyPress(KeyDef, Duration),
+    KeyDown(KeyDef),
+    KeyUp(KeyDef),
+    Mark(String),
+    Quit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Step {
     when: When,
     what: What,
@@ -81,14 +121,27 @@ fn side_name(side: usize) -> &'static str {
 
 impl fmt::Display for What {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            What::Press(b, held) => write!(f, "press {} {} ms", button_name(b), held.as_millis()),
-            What::Down(b) => write!(f, "down {}", button_name(b)),
-            What::Up(b) => write!(f, "up {}", button_name(b)),
-            What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
-            What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+        match self {
+            What::Press(b, held) => write!(f, "press {} {} ms", button_name(*b), held.as_millis()),
+            What::Down(b) => write!(f, "down {}", button_name(*b)),
+            What::Up(b) => write!(f, "up {}", button_name(*b)),
+            What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(*s)),
+            What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(*s)),
+            What::KeyPress(k, held) => write!(f, "key press {} {} ms", k.name, held.as_millis()),
+            What::KeyDown(k) => write!(f, "key down {}", k.name),
+            What::KeyUp(k) => write!(f, "key up {}", k.name),
+            What::Mark(label) => write!(f, "mark {label}"),
+            What::Quit => write!(f, "quit"),
         }
     }
+}
+
+fn parse_secs(raw: &str, label: &str) -> Result<Duration, String> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|s| *s >= 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .ok_or_else(|| format!("bad time `{label}`"))
 }
 
 fn when(word: &str) -> Result<When, String> {
@@ -97,16 +150,14 @@ fn when(word: &str) -> Result<When, String> {
             .parse()
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
+    } else if let Some(rest) = word.strip_prefix('r').and_then(|w| w.strip_suffix('s')) {
+        parse_secs(rest, word).map(When::ReadySeconds)
+    } else if let Some(rest) = word.strip_prefix('w').and_then(|w| w.strip_suffix('s')) {
+        parse_secs(rest, word).map(When::WorldSeconds)
     } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
-            .parse::<f64>()
-            .ok()
-            .filter(|s| *s >= 0.0)
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
-            .ok_or_else(|| format!("bad time `{word}`"))
+        parse_secs(seconds, word).map(When::Seconds)
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<s >s`, `r<s>s`, `w<s>s`, or `f<frame>`)"))
     }
 }
 
@@ -116,6 +167,13 @@ fn button(word: &str) -> Result<u32, String> {
         .find(|b| b.0.eq_ignore_ascii_case(word))
         .map(|b| b.1)
         .ok_or_else(|| format!("unknown button `{word}`"))
+}
+
+fn key_def(word: &str) -> Result<KeyDef, String> {
+    KEYS.iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(word))
+        .map(|(_, def)| *def)
+        .ok_or_else(|| format!("unknown key `{word}`"))
 }
 
 fn side(word: &str) -> Result<usize, String> {
@@ -148,7 +206,21 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        ["key", "press", k] => What::KeyPress(key_def(k)?, PRESS),
+        ["key", "press", k, ms] => {
+            let ms = ms
+                .parse::<u64>()
+                .ok()
+                .filter(|&ms| ms > 0)
+                .ok_or_else(|| format!("`{ms}` is no hold in milliseconds"))?;
+            What::KeyPress(key_def(k)?, Duration::from_millis(ms))
+        }
+        ["key", "down", k] => What::KeyDown(key_def(k)?),
+        ["key", "up", k] => What::KeyUp(key_def(k)?),
+        ["mark"] => What::Mark("MARK".to_owned()),
+        ["mark", rest @ ..] => What::Mark(rest.join(" ")),
+        ["quit"] => What::Quit,
+        _ => return Err("not a step (press, down, up, stick, trigger, key, mark, quit)".into()),
     })
 }
 
@@ -170,7 +242,7 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
 
 #[cfg(test)]
 mod parse_tests {
-    use super::{What, When, X, parse};
+    use super::{What, When, X, key_def, parse};
     use std::time::Duration;
 
     /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
@@ -185,12 +257,34 @@ mod parse_tests {
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
     }
+
+    #[test]
+    fn parses_ready_world_key_mark_and_quit_steps() {
+        let text = "\
+r2.5s key press ENTER 200
+r54s key press ENTER 5500
+w5s mark BENCH START
+w57s quit
+";
+        let steps = parse(text).expect("valid script");
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].when, When::ReadySeconds(Duration::from_millis(2500)));
+        assert_eq!(steps[0].what, What::KeyPress(key_def("ENTER").unwrap(), Duration::from_millis(200)));
+        assert_eq!(steps[1].when, When::ReadySeconds(Duration::from_secs(54)));
+        assert_eq!(steps[1].what, What::KeyPress(key_def("ENTER").unwrap(), Duration::from_millis(5500)));
+        assert_eq!(steps[2].when, When::WorldSeconds(Duration::from_secs(5)));
+        assert_eq!(steps[2].what, What::Mark("BENCH START".to_owned()));
+        assert_eq!(steps[3].when, When::WorldSeconds(Duration::from_secs(57)));
+        assert_eq!(steps[3].what, What::Quit);
+    }
 }
 
-/// The host's input with the script's pad on host slot 0.
+/// The host's input with the script's pad on host slot 0 and optional direct keyboard injection.
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    ready_at: Option<Instant>,
+    world_at: Option<Instant>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -198,13 +292,50 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// Direct keyboard keys currently held by the script.
+    held_keys: Vec<KeyDef>,
+    /// A key press's release: when, and the virtual key.
+    key_releases: Vec<(Instant, u8)>,
 }
 
 impl Scripted {
+    fn log_step(frame: u64, elapsed: Duration, step_what: &What) {
+        if tequila_gpu::run_info::is_benchmark() {
+            tracing::info!(
+                "input script: frame {frame}, {:.1} s: {step_what}",
+                elapsed.as_secs_f64()
+            );
+        } else {
+            tracing::debug!(
+                "input script: frame {frame}, {:.1} s: {step_what}",
+                elapsed.as_secs_f64()
+            );
+        }
+    }
+
+    fn hold_key(&mut self, key: KeyDef) {
+        if !self.held_keys.iter().any(|k| k.virtual_key == key.virtual_key) {
+            self.held_keys.push(key);
+        }
+    }
+
+    fn release_key(&mut self, vk: u8) {
+        self.held_keys.retain(|k| k.virtual_key != vk);
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
         let now = Instant::now();
+        self.advance_at(
+            now,
+            tequila_gpu::frame::current(),
+            tequila_gpu::pipeline::holding_input(),
+            tequila_gpu::frame::last_draws(),
+        );
+    }
+
+    fn advance_at(&mut self, now: Instant, frame: u64, holding_input: bool, last_draws: u32) {
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -213,26 +344,41 @@ impl Scripted {
             }
             !due
         });
+        let held_keys = &mut self.held_keys;
+        self.key_releases.retain(|&(at, vk)| {
+            let due = at <= now;
+            if due {
+                held_keys.retain(|k| k.virtual_key != vk);
+            }
+            !due
+        });
+
+        if self.ready_at.is_none() && !holding_input && frame >= READY_MIN_FRAME {
+            self.ready_at = Some(now);
+            tracing::info!(frame, "input script: post-preload ready anchor locked (r0s)");
+        }
+        if self.world_at.is_none() && self.ready_at.is_some() && last_draws >= WORLD_MIN_DRAWS {
+            self.world_at = Some(now);
+            tracing::info!(frame, draws = last_draws, "input script: in-world anchor locked (w0s)");
+        }
+
         if self.pending.is_empty() {
             return;
         }
         let elapsed = now.saturating_duration_since(self.started);
-        let frame = tequila_gpu::frame::current();
+        let ready_at = self.ready_at;
+        let world_at = self.world_at;
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::ReadySeconds(at) => ready_at.is_some_and(|r| now.saturating_duration_since(r) >= at),
+            When::WorldSeconds(at) => world_at.is_some_and(|w| now.saturating_duration_since(w) >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
-            tracing::debug!(
-                "input script: frame {frame}, {:.1} s: {}",
-                elapsed.as_secs_f64(),
-                step.what
-            );
-            // A button's latest step decides when it goes up: a release an
-            // earlier press left pending is dropped.
+            Self::log_step(frame, elapsed, &step.what);
             match step.what {
                 What::Press(bit, held) => {
                     self.buttons |= bit;
@@ -249,6 +395,34 @@ impl Scripted {
                 }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::KeyPress(key, held) => {
+                    self.hold_key(key);
+                    self.key_releases.retain(|&(_, vk)| vk != key.virtual_key);
+                    self.key_releases.push((now + held, key.virtual_key));
+                }
+                What::KeyDown(key) => {
+                    self.hold_key(key);
+                    self.key_releases.retain(|&(_, vk)| vk != key.virtual_key);
+                }
+                What::KeyUp(key) => {
+                    self.release_key(key.virtual_key);
+                    self.key_releases.retain(|&(_, vk)| vk != key.virtual_key);
+                }
+                What::Mark(label) => {
+                    let n = tequila_gpu::run_info::next_marker();
+                    println!("benchmark      === BENCHMARK MARKER #{n} ({label}) ===");
+                    let _ = std::io::stdout().flush();
+                    tracing::info!(marker = n, label = %label, "=== BENCHMARK MARKER #{n} ({label}) ===");
+                }
+                What::Quit => {
+                    println!("benchmark      === BENCHMARK COMPLETE (clean script exit) ===");
+                    let _ = std::io::stdout().flush();
+                    let _ = std::io::stderr().flush();
+                    tracing::info!("benchmark: clean script exit");
+                    tequila_gpu::presentmon::shutdown();
+                    super::shutdown();
+                    std::process::exit(0);
+                }
             }
         }
     }
@@ -281,7 +455,18 @@ impl Source for Scripted {
         Some(self.over(host.unwrap_or_default()))
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
-        self.host.keys()
+        let mut keys = self.host.keys();
+        for key in &self.held_keys {
+            if !keys.iter().any(|k| k.virtual_key == key.virtual_key) {
+                keys.push(super::KeyState {
+                    scan_code: key.scan_code,
+                    code_point: key.code_point,
+                    virtual_key: key.virtual_key,
+                    dead_key: false,
+                });
+            }
+        }
+        keys
     }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
@@ -350,16 +535,20 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 path = %path.display(),
                 steps = steps.len(),
                 process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
-                "input script: played on pad slot 0, which is connected from now on"
+                "input script: played on pad slot 0 + direct keys"
             );
             Box::new(Scripted {
                 host,
                 started,
+                ready_at: None,
+                world_at: None,
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                held_keys: Vec::new(),
+                key_releases: Vec::new(),
             })
         }
         Err((line, e)) => {
@@ -391,11 +580,15 @@ mod tests {
         Scripted {
             host: Box::new(NoPad),
             started: Instant::now(),
+            ready_at: None,
+            world_at: None,
             pending: parse(text).unwrap(),
             buttons: 0,
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+            held_keys: Vec::new(),
+            key_releases: Vec::new(),
         }
     }
 
@@ -415,5 +608,46 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         s.advance();
         assert_eq!(s.buttons & B, B);
+    }
+
+    #[test]
+    fn key_press_injects_and_releases_direct_keyboard_keys() {
+        let t0 = Instant::now();
+        let mut s = scripted("0s key press ENTER 50\n0s key down RIGHT\n");
+        s.advance_at(t0, 1, true, 0);
+        let keys = s.keys();
+        assert!(keys.iter().any(|k| k.virtual_key == 0x0D && k.scan_code == 0x1C));
+        assert!(keys.iter().any(|k| k.virtual_key == 0x27 && k.scan_code == 0xE04D));
+        s.advance_at(t0 + Duration::from_millis(60), 2, true, 0);
+        let keys = s.keys();
+        assert!(!keys.iter().any(|k| k.virtual_key == 0x0D));
+        assert!(keys.iter().any(|k| k.virtual_key == 0x27));
+    }
+
+    #[test]
+    fn ready_and_world_anchors_gate_execution() {
+        let t0 = Instant::now();
+        let mut s = scripted("r1s key down ENTER\nw2s key down DOWN\n");
+        // Still holding input: neither anchor locks.
+        s.advance_at(t0, 20, true, 1000);
+        assert!(s.ready_at.is_none());
+        assert!(s.world_at.is_none());
+        assert!(s.keys().is_empty());
+
+        // Preload finished, low draws: ready locks, world does not.
+        s.advance_at(t0 + Duration::from_secs(1), 20, false, 12);
+        assert!(s.ready_at.is_some());
+        assert!(s.world_at.is_none());
+        assert!(s.keys().is_empty());
+
+        // +1s after ready: ENTER fires; draws >= 500 locks world.
+        s.advance_at(t0 + Duration::from_secs(2), 50, false, 1500);
+        assert!(s.world_at.is_some());
+        assert!(s.keys().iter().any(|k| k.virtual_key == 0x0D));
+        assert!(!s.keys().iter().any(|k| k.virtual_key == 0x28));
+
+        // +2s after world: DOWN fires.
+        s.advance_at(t0 + Duration::from_secs(4), 100, false, 1500);
+        assert!(s.keys().iter().any(|k| k.virtual_key == 0x28));
     }
 }

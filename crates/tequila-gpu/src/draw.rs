@@ -524,6 +524,26 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Per-list cache for `Constants::At(buffer, offset, aligned_size)` dynamic raw SRV slots:
+    /// `(heap_key, buffer_raw_ptr, offset, aligned_size) -> host_slot_index`.
+    /// Cleared in `tables_done()` and `clear()` when dynamic slots are released.
+    const_raw_srv_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+}
+
+static CONST_RAW_SRV_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Logs per-frame `const_raw_srv_cache` hit rates under `TEQUILA_CARD_TIMES=1`.
+pub(crate) fn const_raw_srv_line(frames: f64) {
+    let hits = CONST_RAW_SRV_STATS[0].swap(0, Ordering::Relaxed);
+    let misses = CONST_RAW_SRV_STATS[1].swap(0, Ordering::Relaxed);
+    if hits == 0 && misses == 0 {
+        return;
+    }
+    tracing::info!(
+        "const_raw_srv cache per frame (TEQUILA_CARD_TIMES): {:.1} hits / {:.1} misses",
+        hits as f64 / frames,
+        misses as f64 / frames,
+    );
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -869,6 +889,7 @@ impl State {
         }
         self.held.clear();
         self.root_uav_slots.clear();
+        self.const_raw_srv_cache.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
@@ -2319,6 +2340,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            const_raw_srv_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2387,6 +2409,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        const_raw_srv_cache.reuse();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2870,6 +2893,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        if list.is_compute() {
+            return;
+        }
         if self.topology_set {
             emit_topology(list, self.topology);
         }
@@ -6177,12 +6203,32 @@ impl State {
                     constants(tequila_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let aligned = u64::from(size).next_multiple_of(256);
+                    let cache_on = crate::perf_flags::opt_const_raw_srv_cache();
+                    let key = (
+                        heap_key,
+                        windows::core::Interface::as_raw(&buffer) as usize,
+                        offset,
+                        aligned,
+                    );
+                    let index = if cache_on
+                        && let Some(&cached) = self.const_raw_srv_cache.get(&key)
+                    {
+                        CONST_RAW_SRV_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        cached
+                    } else {
+                        let index = self.single(heap_key, host)?;
+                        // (With the room a constant buffer view of them had:
+                        // each source holds them on 256 bytes.)
+                        host.raw_at(index, &buffer, offset, aligned);
+                        count(constant_made_kind);
+                        if cache_on {
+                            CONST_RAW_SRV_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            self.const_raw_srv_cache.insert(key, index);
+                        }
+                        index
+                    };
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 None => {
@@ -6502,8 +6548,7 @@ impl State {
         });
     }
 
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
+    /// Whether the bound pipeline has the rectangle geometry stage.
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
@@ -6614,7 +6659,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
-        // alone (nothing expands them on the CPU).
+        // (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();
         if lost {
             once!("rectangles: indexed ones not drawn");
@@ -6639,7 +6684,7 @@ impl State {
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                    .DrawIndexedInstanced(indices, instances, first, base, first_instance);
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -6772,17 +6817,7 @@ impl State {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             // The title's own record is executed where it is, in its host
-            // copy: an indirect execution as the title made it. By the
-            // title's ordering a record holds what its writer put there when
-            // it is executed (its barrier to execute-indirect after the
-            // write, passed through, or its wait for the writer's value: a
-            // barrier at the start of the host list after it, `crate::list`
-            // `cut`), and the title bounds nothing itself;
-            // a clamp pass per such
-            // record changed the counts of none. The list's budget does not
-            // apply to it. Records executed in parts are clamped: a clamp
-            // binds a compute pipeline of its own and copies clamped active
-            // records into a place of a scratch buffer.
+            // copy: an indirect execution as the title made it.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
@@ -6809,8 +6844,6 @@ impl State {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
-            // Where the record is in what the execution reads: in the
-            // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
         let ran = match kind {
@@ -7700,5 +7733,22 @@ mod table_word_tests {
         }
         assert!(!has_packed_shift(&stripped));
         assert_eq!(stripped, vec![42, 84, tequila_shader::emit::BYTES_IN_HEAP | 0x0010_0000]);
+    }
+
+    #[test]
+    fn const_raw_srv_cache_keys_distinguish_heap_buf_offset_and_size() {
+        let mut cache: crate::host::FastMap<(usize, usize, u64, u64), u32> =
+            crate::host::FastMap::default();
+        cache.insert((1, 0x1000, 0, 256), 10);
+        cache.insert((2, 0x1000, 0, 256), 11);
+        cache.insert((1, 0x2000, 0, 256), 12);
+        cache.insert((1, 0x1000, 256, 256), 13);
+        cache.insert((1, 0x1000, 0, 512), 14);
+        assert_eq!(cache.get(&(1, 0x1000, 0, 256)), Some(&10));
+        assert_eq!(cache.get(&(2, 0x1000, 0, 256)), Some(&11));
+        assert_eq!(cache.get(&(1, 0x2000, 0, 256)), Some(&12));
+        assert_eq!(cache.get(&(1, 0x1000, 256, 256)), Some(&13));
+        assert_eq!(cache.get(&(1, 0x1000, 0, 512)), Some(&14));
+        assert_eq!(cache.get(&(1, 0x1000, 512, 256)), None);
     }
 }

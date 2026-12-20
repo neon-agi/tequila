@@ -59,6 +59,40 @@ fn set_event(event: usize) {
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
 
+/// Dynamic `WakeByAddressAll` from `api-ms-win-core-synch-l1-2-0.dll` (zero link dependency).
+pub(crate) fn wake_address(addr: *const c_void) {
+    use std::sync::OnceLock;
+    type WakeFn = unsafe extern "system" fn(*const c_void);
+    static WAKE: OnceLock<Option<WakeFn>> = OnceLock::new();
+    let f = *WAKE.get_or_init(|| {
+        // SAFETY: standard Windows kernel sync API set lookup.
+        unsafe {
+            let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+                b"api-ms-win-core-synch-l1-2-0.dll\0".as_ptr(),
+            );
+            let h = if h.is_null() {
+                windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
+                    b"api-ms-win-core-synch-l1-2-0.dll\0".as_ptr(),
+                )
+            } else {
+                h
+            };
+            if h.is_null() {
+                return None;
+            }
+            let proc = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                h,
+                b"WakeByAddressAll\0".as_ptr(),
+            )?;
+            Some(std::mem::transmute::<_, WakeFn>(proc))
+        }
+    });
+    if let Some(wake) = f {
+        // SAFETY: `addr` is a valid aligned memory address.
+        unsafe { wake(addr) };
+    }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
@@ -117,6 +151,7 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    wake_address((&raw const fence.value).cast());
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;

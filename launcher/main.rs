@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+#[path = "../tools/hw_detect.rs"]
+mod hw_detect;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -10,234 +13,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const EXIT_RELAUNCH: i32 = 75;
+const EXIT_BENCHMARK: i32 = 76;
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONERROR: u32 = 0x0000_0010;
-const S_OK: i32 = 0;
-const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
-const D3D12_FEATURE_ARCHITECTURE1: u32 = 16;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Guid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-const IID_IDXGI_FACTORY1: Guid = Guid {
-    data1: 0x770aae78,
-    data2: 0xf26f,
-    data3: 0x4dba,
-    data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
-};
-
-const IID_ID3D12_DEVICE: Guid = Guid {
-    data1: 0x189819f1,
-    data2: 0x1db6,
-    data3: 0x4b57,
-    data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
-};
-
-#[repr(C)]
-struct Luid {
-    low_part: u32,
-    high_part: i32,
-}
-
-#[repr(C)]
-struct DxgiAdapterDesc1 {
-    description: [u16; 128],
-    vendor_id: u32,
-    device_id: u32,
-    sub_sys_id: u32,
-    revision: u32,
-    dedicated_video_memory: usize,
-    dedicated_system_memory: usize,
-    shared_system_memory: usize,
-    adapter_luid: Luid,
-    flags: u32,
-}
-
-#[repr(C)]
-struct D3d12FeatureDataArchitecture1 {
-    node_index: u32,
-    tile_based_renderer: i32,
-    uma: i32,
-    cache_coherent_uma: i32,
-    isolated_mmu: i32,
-}
-
-#[repr(C)]
-struct MemoryStatusEx {
-    dw_length: u32,
-    dw_memory_load: u32,
-    ull_total_phys: u64,
-    ull_avail_phys: u64,
-    ull_total_page_file: u64,
-    ull_avail_page_file: u64,
-    ull_total_virtual: u64,
-    ull_avail_virtual: u64,
-    ull_avail_extended_virtual: u64,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut core::ffi::c_void;
-    fn GetProcAddress(h_module: *mut core::ffi::c_void, lp_proc_name: *const u8) -> *mut core::ffi::c_void;
-    fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
-    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-}
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, flags: u32) -> i32;
-}
-
-fn query_adapter_uma(adapter: *mut core::ffi::c_void, dedicated_mb: u64, shared_mb: u64) -> bool {
-    let fallback = dedicated_mb <= 2048 && shared_mb >= 3000;
-    unsafe {
-        let mut dll: Vec<u16> = std::ffi::OsStr::new("d3d12.dll").encode_wide().collect();
-        dll.push(0);
-        let d3d12 = LoadLibraryW(dll.as_ptr());
-        if d3d12.is_null() {
-            return fallback;
-        }
-        let sym = GetProcAddress(d3d12, b"D3D12CreateDevice\0".as_ptr());
-        let mut result = fallback;
-        if !sym.is_null() {
-            type CreateDeviceFn = unsafe extern "system" fn(
-                *mut core::ffi::c_void,
-                u32,
-                *const Guid,
-                *mut *mut core::ffi::c_void,
-            ) -> i32;
-            let create_dev: CreateDeviceFn = std::mem::transmute(sym);
-            let mut dev: *mut core::ffi::c_void = core::ptr::null_mut();
-            if create_dev(adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12_DEVICE, &mut dev) == S_OK && !dev.is_null() {
-                let vtbl = *(dev as *const *const usize);
-                type ReleaseFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
-                type CheckFeatureFn =
-                    unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut core::ffi::c_void, u32) -> i32;
-                let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
-                let check_feat: CheckFeatureFn = std::mem::transmute(*vtbl.add(13));
-                let mut arch = D3d12FeatureDataArchitecture1 {
-                    node_index: 0,
-                    tile_based_renderer: 0,
-                    uma: 0,
-                    cache_coherent_uma: 0,
-                    isolated_mmu: 0,
-                };
-                if check_feat(
-                    dev,
-                    D3D12_FEATURE_ARCHITECTURE1,
-                    (&raw mut arch).cast(),
-                    std::mem::size_of::<D3d12FeatureDataArchitecture1>() as u32,
-                ) == S_OK
-                {
-                    result = arch.uma != 0;
-                }
-                release(dev);
-            }
-        }
-        FreeLibrary(d3d12);
-        result
-    }
-}
-
-/// Automatically selects Xbox Series S profile when effective GPU VRAM is in the
-/// 4 GB or 6 GB tier (< 7 GiB discrete VRAM, or <= 16 GB total unified RAM UMA APU
-/// with < 7 GiB dedicated carveout), keeping >= 8 GB GPUs and >= 24 GB UMA on Series X.
-fn auto_prefer_series_s() -> bool {
-    let mut mem = MemoryStatusEx {
-        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-        dw_memory_load: 0,
-        ull_total_phys: 0,
-        ull_avail_phys: 0,
-        ull_total_page_file: 0,
-        ull_avail_page_file: 0,
-        ull_total_virtual: 0,
-        ull_avail_virtual: 0,
-        ull_avail_extended_virtual: 0,
-    };
-    let os_ram_mb = unsafe {
-        if GlobalMemoryStatusEx(&mut mem) != 0 {
-            mem.ull_total_phys / (1024 * 1024)
-        } else {
-            0
-        }
-    };
-
-    let mut best: Option<(u32, u64, u64, bool)> = None;
-    unsafe {
-        let mut dll: Vec<u16> = std::ffi::OsStr::new("dxgi.dll").encode_wide().collect();
-        dll.push(0);
-        let dxgi = LoadLibraryW(dll.as_ptr());
-        if !dxgi.is_null() {
-            let sym = GetProcAddress(dxgi, b"CreateDXGIFactory1\0".as_ptr());
-            if !sym.is_null() {
-                type CreateFactory1Fn =
-                    unsafe extern "system" fn(*const Guid, *mut *mut core::ffi::c_void) -> i32;
-                let create_factory: CreateFactory1Fn = std::mem::transmute(sym);
-                let mut factory: *mut core::ffi::c_void = core::ptr::null_mut();
-                if create_factory(&IID_IDXGI_FACTORY1, &mut factory) == S_OK && !factory.is_null() {
-                    let f_vtbl = *(factory as *const *const usize);
-                    type ReleaseFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
-                    type EnumAdapters1Fn = unsafe extern "system" fn(
-                        *mut core::ffi::c_void,
-                        u32,
-                        *mut *mut core::ffi::c_void,
-                    ) -> i32;
-                    let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*f_vtbl.add(12));
-                    let f_release: ReleaseFn = std::mem::transmute(*f_vtbl.add(2));
-                    let mut idx = 0u32;
-                    loop {
-                        let mut adapter: *mut core::ffi::c_void = core::ptr::null_mut();
-                        if enum_adapters1(factory, idx, &mut adapter) != S_OK || adapter.is_null() {
-                            break;
-                        }
-                        idx += 1;
-                        let a_vtbl = *(adapter as *const *const usize);
-                        type GetDesc1Fn =
-                            unsafe extern "system" fn(*mut core::ffi::c_void, *mut DxgiAdapterDesc1) -> i32;
-                        let get_desc1: GetDesc1Fn = std::mem::transmute(*a_vtbl.add(10));
-                        let a_release: ReleaseFn = std::mem::transmute(*a_vtbl.add(2));
-                        let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
-                        if get_desc1(adapter, &mut desc) == S_OK && (desc.flags & 2) == 0 {
-                            let l1 = (desc.dedicated_video_memory as u64) / (1024 * 1024);
-                            let l0 = (desc.shared_system_memory as u64) / (1024 * 1024);
-                            let take = match best {
-                                None => true,
-                                Some((bv, bl1, _, _)) => {
-                                    (desc.vendor_id == 0x1002 && bv != 0x1002) || l1 > bl1
-                                }
-                            };
-                            if take {
-                                let is_uma = query_adapter_uma(adapter, l1, l0);
-                                best = Some((desc.vendor_id, l1, l0, is_uma));
-                            }
-                        }
-                        a_release(adapter);
-                    }
-                    f_release(factory);
-                }
-            }
-            FreeLibrary(dxgi);
-        }
-    }
-
-    let Some((_, dedicated_mb, _, is_uma)) = best else {
-        return false;
-    };
-    if !is_uma {
-        dedicated_mb > 0 && dedicated_mb < 7_000
-    } else {
-        let total_uma_mb = dedicated_mb.saturating_add(os_ram_mb);
-        // <= 16 GB unified-memory handhelds/laptops (e.g. ROG Ally Z1 Extreme 16 GB) default to
-        // Xbox Series S in UMA Auto Mode (`console = default`) so CPU RAM + GPU VRAM fit inside
-        // ~13 GB post-Windows memory without pagefile thrashing; 24 GB+ (Ally X, Strix Halo) run Series X.
-        total_uma_mb > 0 && total_uma_mb < 20_000
-    }
 }
 
 fn show_error(title: &str, message: &str) {
@@ -324,16 +107,96 @@ fn ensure_series_s_gi_safeguard(data_dir: &Path) {
     }
 }
 
-fn run() -> Result<i32, String> {
+fn scan_max_run_id(dir: &Path) -> u32 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.len() < 4 || !name[..3].eq_ignore_ascii_case("run") {
+            continue;
+        }
+        let digits: String = name[3..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            max_id = max_id.max(n);
+        }
+    }
+    max_id
+}
+
+fn allocate_run_id(root: &Path, logs_dir: &Path) -> u32 {
+    let counter_path = logs_dir.join("next_run.txt");
+    let saved = fs::read_to_string(&counter_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let max_logs = scan_max_run_id(logs_dir);
+    let max_docs = root
+        .parent()
+        .map(|p| scan_max_run_id(&p.join("docs").join("runs")))
+        .unwrap_or(0);
+    let run_id = saved
+        .unwrap_or(0)
+        .max(max_logs.saturating_add(1))
+        .max(max_docs.saturating_add(1))
+        .max(1);
+    let _ = fs::write(&counter_path, format!("{}\r\n", run_id + 1));
+    run_id
+}
+
+fn build_run_tag(series_s: bool, opts: &HashMap<String, String>, profile: bool) -> String {
+    let mut tag = String::from(if series_s { "ss-" } else { "sx-" });
+    let queue = match opt(opts, "recording_threads", "default") {
+        "5" => {
+            if matches!(opt(opts, "ace_compute", "default"), "off" | "0") {
+                "5t-dir2"
+            } else {
+                "5t-ace"
+            }
+        }
+        "6" => "6t",
+        "7" => "7t",
+        _ => "8t-sq",
+    };
+    tag.push_str(queue);
+    if profile {
+        tag.push_str("-prof");
+    }
+    if opt(opts, "gpu_debug", "off") == "on" {
+        tag.push_str("-dbg");
+    }
+    if matches!(opt(opts, "fence_wait", "default"), "off" | "0") {
+        tag.push_str("-nofw");
+    }
+    tag
+}
+
+fn append_runs_tsv(logs_dir: &Path, run_id: u32, tag: &str, log_name: &str, exit_code: i32) {
+    let tsv = logs_dir.join("runs.tsv");
+    let needs_header = !tsv.is_file();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&tsv) {
+        if needs_header {
+            let _ = write!(f, "run_id\ttag\tlog_file\texit_code\r\n");
+        }
+        let _ = write!(f, "{run_id}\t{tag}\t{log_name}\t{exit_code}\r\n");
+        let _ = f.flush();
+    }
+}
+
+fn run() -> Result<(i32, String), String> {
     let mut cli_console: Option<bool> = None;
-    let mut profile = false;
+    let mut cli_profile: Option<bool> = None;
     let mut intro = false;
+    let mut cli_benchmark = false;
     for arg in env::args().skip(1) {
         match arg.to_ascii_lowercase().as_str() {
             "--series-s" | "-seriess" | "-s" => cli_console = Some(true),
             "--series-x" | "-seriesx" | "-x" => cli_console = Some(false),
-            "--profile" | "-profile" | "-p" => profile = true,
+            "--profile" | "-profile" | "-p" => cli_profile = Some(true),
+            "--no-profile" | "-no-profile" => cli_profile = Some(false),
             "--intro" | "-intro" | "-i" => intro = true,
+            "--benchmark" | "-benchmark" | "-b" => cli_benchmark = true,
             _ => {}
         }
     }
@@ -342,6 +205,19 @@ fn run() -> Result<i32, String> {
     let root = exe
         .parent()
         .ok_or_else(|| "Failed to resolve workspace root directory".to_owned())?;
+
+    if cli_benchmark {
+        let bench_exe = root.join("benchmark.exe");
+        if !bench_exe.is_file() {
+            return Err(format!("benchmark.exe not found:\n{}", bench_exe.display()));
+        }
+        Command::new(&bench_exe)
+            .arg("--single")
+            .arg("--from-launcher")
+            .spawn()
+            .map_err(|e| format!("Failed to start {}:\n{e}", bench_exe.display()))?;
+        return Ok((0, String::new()));
+    }
 
     let runner_dir = root.join("runner");
     let game_exe = resolve_game_exe(root, &runner_dir)?;
@@ -354,52 +230,74 @@ fn run() -> Result<i32, String> {
     let cache_dir = runner_dir.join("cache");
     let data_dir = runner_dir.join("data");
     let logs_dir = runner_dir.join("logs");
+    let options_path = runner_dir.join("options.ini");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
     fs::create_dir_all(&data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
     fs::create_dir_all(&logs_dir).map_err(|e| format!("Failed to create logs dir: {e}"))?;
 
-    let opts = parse_options(&runner_dir.join("options.ini"));
-    let card_budget_mb = opt(&opts, "card_budget", "default")
-        .parse::<u64>()
-        .ok()
-        .filter(|&mb| mb > 0);
-    let series_s = match cli_console {
-        Some(v) => v,
-        None => match opt(&opts, "console", "default") {
-            "series-s" | "seriess" | "s" => true,
-            "series-x" | "seriesx" | "x" => false,
-            _ => card_budget_mb.is_some_and(|mb| mb <= 6_500) || auto_prefer_series_s(),
-        },
-    };
-    if series_s {
-        ensure_series_s_gi_safeguard(&data_dir);
-    }
+    let hw = hw_detect::detect_hardware();
 
-    let log_path = logs_dir.join("play.log");
-    let err_path = logs_dir.join("play.log.err");
-    let stdout_file =
-        File::create(&log_path).map_err(|e| format!("Failed to open {} for writing: {e}", log_path.display()))?;
-    let stderr_file =
-        File::create(&err_path).map_err(|e| format!("Failed to open {} for writing: {e}", err_path.display()))?;
-
-    let mut cmd = Command::new(&tequila_exe);
-    cmd.current_dir(&runner_dir);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.stdout(Stdio::from(stdout_file));
-    cmd.stderr(Stdio::from(stderr_file));
-
-    // Clear inherited TEQUILA_* variables so options.ini and launcher defaults control the run.
-    for (k, _) in env::vars() {
-        if k.to_ascii_uppercase().starts_with("TEQUILA_") {
-            cmd.env_remove(k);
+    loop {
+        let opts = parse_options(&options_path);
+        let card_budget_mb = opt(&opts, "card_budget", "default")
+            .parse::<u64>()
+            .ok()
+            .filter(|&mb| mb > 0);
+        let series_s = match cli_console {
+            Some(v) => v,
+            None => match opt(&opts, "console", "default") {
+                "series-s" | "seriess" | "s" => true,
+                "series-x" | "seriesx" | "x" => false,
+                _ => card_budget_mb.is_some_and(|mb| mb <= 6_500) || hw.prefer_series_s(),
+            },
+        };
+        if series_s {
+            ensure_series_s_gi_safeguard(&data_dir);
         }
-    }
 
-    // Core containment & Strix Halo v3.1 runtime flags.
+        let profile = cli_profile
+            .unwrap_or_else(|| matches!(opt(&opts, "profile", "off"), "on" | "1" | "true"));
+        let run_id = allocate_run_id(root, &logs_dir);
+        let run_tag = build_run_tag(series_s, &opts, profile);
+        let log_name = format!("run{run_id:03}-{run_tag}.log");
+        let log_path = logs_dir.join(&log_name);
+        let err_path = logs_dir.join(format!("{log_name}.err"));
+        let _ = fs::write(logs_dir.join("latest.txt"), format!("{log_name}\r\n"));
+
+        let stdout_file = File::create(&log_path)
+            .map_err(|e| format!("Failed to open {} for writing: {e}", log_path.display()))?;
+        let stderr_file = File::create(&err_path)
+            .map_err(|e| format!("Failed to open {} for writing: {e}", err_path.display()))?;
+
+        let mut cmd = Command::new(&tequila_exe);
+        cmd.current_dir(&runner_dir);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.stdout(Stdio::from(stdout_file));
+        cmd.stderr(Stdio::from(stderr_file));
+
+        // Clear inherited TEQUILA_* variables so options.ini and launcher defaults control the run.
+        for (k, _) in env::vars() {
+            if k.to_ascii_uppercase().starts_with("TEQUILA_") {
+                cmd.env_remove(k);
+            }
+        }
+
+        // Run metadata & launcher-managed restart contract.
+        cmd.env("TEQUILA_RUN_ID", run_id.to_string());
+        cmd.env("TEQUILA_RUN_TAG", &run_tag);
+        cmd.env("TEQUILA_RUN_LOG", &log_name);
+        cmd.env("TEQUILA_OPTIONS_INI", &options_path);
+        cmd.env("TEQUILA_LAUNCHER_MANAGED", "1");
+
+        // Core containment & Strix Halo v3.1 runtime flags.
     cmd.env("TEQUILA_CACHE_DIR", &cache_dir);
     cmd.env("TEQUILA_DATA_DIR", &data_dir);
     cmd.env("TEQUILA_CONTROLS_INI", runner_dir.join("controls.ini"));
     cmd.env("TEQUILA_FSR_PATH", bin_dir.join("fsr"));
+    let xess_dir = bin_dir.join("xess");
+    if xess_dir.is_dir() {
+        cmd.env("TEQUILA_XESS_PATH", xess_dir);
+    }
     cmd.env("TEQUILA_DISPLAY_MODE", "borderless");
     cmd.env("TEQUILA_BORDERLESS_EXACT", "1");
     cmd.env("TEQUILA_PACK_COPIES", "1");
@@ -462,8 +360,9 @@ fn run() -> Result<i32, String> {
     };
     set_if_not_default(&mut cmd, "frame_rate", "TEQUILA_FRAME_RATE", "default");
     set_if_not_default(&mut cmd, "wave_lanes", "TEQUILA_HOST_MAX_WAVE", "default");
-    set_if_not_default(&mut cmd, "fsr_version", "TEQUILA_FSR_VERSION", "3.1.6");
-    set_if_not_default(&mut cmd, "fsr_fg_version", "TEQUILA_FSR_FG_VERSION", "3.1");
+    set_if_not_default(&mut cmd, "fsr_version", "TEQUILA_FSR_VERSION", hw.default_fsr_version());
+    set_if_not_default(&mut cmd, "fsr_fg_version", "TEQUILA_FSR_FG_VERSION", hw.default_fsr_fg_version());
+    set_if_not_default(&mut cmd, "xess_fg", "TEQUILA_XESS_FG", "off");
     set_if_not_default(&mut cmd, "kept_mips_mb", "TEQUILA_KEPT_MIPS_MB", "default");
     set_if_not_default(&mut cmd, "ram_budget", "TEQUILA_RAM_BUDGET_MB", "default");
     set_if_not_default(&mut cmd, "drawn_cap", "TEQUILA_DRAWN_CAP", "default");
@@ -471,11 +370,63 @@ fn run() -> Result<i32, String> {
     set_if_not_default(&mut cmd, "heap_nonuniform", "TEQUILA_HEAP_NONUNIFORM", "default");
     set_if_not_default(&mut cmd, "amd_leave_out", "TEQUILA_AMD_LEAVE_OUT", "default");
     set_if_not_default(&mut cmd, "amd_fast_lower", "TEQUILA_AMD_FAST_LOWER", "default");
+    set_if_not_default(&mut cmd, "amd_fast_fp", "TEQUILA_AMD_FAST_FP", "default");
+    set_if_not_default(&mut cmd, "panel_corner", "TEQUILA_PANEL_CORNER", "default");
+    set_if_not_default(&mut cmd, "panel_opacity", "TEQUILA_PANEL_OPACITY", "default");
     set_if_not_default(&mut cmd, "audio_gain", "TEQUILA_DSP_GAIN", "default");
     // Recording threads (`TEQUILA_SUBRENDER_WORKERS`): default (8, the title's async
     // compute switched off for the track slots), or 5 to keep the title's own 5
     // threads with its async compute queue on (experimental), or 6..8.
     set_if_not_default(&mut cmd, "recording_threads", "TEQUILA_SUBRENDER_WORKERS", "default");
+    match opt(&opts, "ace_compute", "default") {
+        "off" | "0" => {
+            cmd.env("TEQUILA_OPT_ACE_COMPUTE", "0");
+        }
+        "on" | "1" => {
+            cmd.env("TEQUILA_OPT_ACE_COMPUTE", "1");
+        }
+        _ => {}
+    }
+    match opt(&opts, "fence_wait", "default") {
+        "off" | "0" => {
+            cmd.env("TEQUILA_OPT_FENCE_WAIT", "0");
+        }
+        "on" | "1" => {
+            cmd.env("TEQUILA_OPT_FENCE_WAIT", "1");
+        }
+        _ => {}
+    }
+    match opt(&opts, "gpu_pacer", "default") {
+        "off" | "0" => {
+            cmd.env("TEQUILA_OPT_GPU_PACER", "0");
+        }
+        "on" | "1" => {
+            cmd.env("TEQUILA_OPT_GPU_PACER", "1");
+        }
+        _ => {}
+    }
+    let late_most = opt(&opts, "late_most", "default");
+    if late_most != "default" && late_most.parse::<usize>().is_ok_and(|n| n >= 64) {
+        cmd.env("TEQUILA_LATE_MOST", late_most);
+    }
+    match opt(&opts, "pace_present", "default") {
+        "off" | "0" => {
+            cmd.env("TEQUILA_OPT_PACE_PRESENT", "0");
+        }
+        "on" | "1" => {
+            cmd.env("TEQUILA_OPT_PACE_PRESENT", "1");
+        }
+        _ => {}
+    }
+    match opt(&opts, "tlas_fast_build", "off") {
+        "off" | "0" => {
+            cmd.env("TEQUILA_OPT_TLAS_FAST_BUILD", "0");
+        }
+        "on" | "1" => {
+            cmd.env("TEQUILA_OPT_TLAS_FAST_BUILD", "1");
+        }
+        _ => {}
+    }
 
     match opt(&opts, "controls", "default") {
         "mnk" => {
@@ -615,7 +566,7 @@ fn run() -> Result<i32, String> {
         .status()
         .map_err(|e| format!("Failed to start {}:\n{e}", tequila_exe.display()))?;
 
-    // Merge stderr into play.log cleanly on exit.
+    // Merge stderr into the run logfile cleanly on exit, mirror to play.log, and record in runs.tsv.
     if let Ok(mut err_file) = File::open(&err_path)
         && let Ok(mut out_file) = OpenOptions::new().append(true).open(&log_path)
     {
@@ -623,18 +574,42 @@ fn run() -> Result<i32, String> {
         let _ = out_file.flush();
     }
     let _ = fs::remove_file(&err_path);
+    let _ = fs::copy(&log_path, logs_dir.join("play.log"));
 
-    Ok(status.code().unwrap_or(1))
+    let code = status.code().unwrap_or(1);
+    append_runs_tsv(&logs_dir, run_id, &run_tag, &log_name, code);
+
+    if code == EXIT_RELAUNCH {
+        // Reload options.ini on the next iteration so F9 menu toggles take effect.
+        cli_profile = None;
+        continue;
+    }
+
+    if code == EXIT_BENCHMARK {
+        let bench_exe = root.join("benchmark.exe");
+        if !bench_exe.is_file() {
+            return Err(format!("benchmark.exe not found:\n{}", bench_exe.display()));
+        }
+        Command::new(&bench_exe)
+            .arg("--single")
+            .arg("--from-launcher")
+            .spawn()
+            .map_err(|e| format!("Failed to start {}:\n{e}", bench_exe.display()))?;
+        return Ok((0, log_name));
+    }
+
+    return Ok((code, log_name));
+    }
 }
 
 fn main() {
     match run() {
-        Ok(0) => {}
-        Ok(code) => {
+        Ok((0, _)) => {}
+        Ok((code, log_name)) => {
             show_error(
                 "TEQUILA Launcher",
                 &format!(
-                    "The game exited unexpectedly (exit code {code}).\n\nCheck runner\\logs\\play.log for details."
+                    "The game exited unexpectedly (exit code {code}).\n\nCheck runner\\logs\\{log_name} for details."
                 ),
             );
             std::process::exit(code);

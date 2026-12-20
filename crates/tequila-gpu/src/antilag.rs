@@ -245,13 +245,22 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
 /// given at the next tick, once, and then nothing.
 pub fn tick_start() {
     let wanted = wanted();
+    let fg = fg_enabled();
+    // Safe pure-D3D12 title-frame GPU pacer when both Anti-Lag 2 and FG are off.
+    if !fg && !wanted && GIVEN.load(Relaxed) != MODE_ON {
+        crate::frame::pacer_tick_start(false);
+        return;
+    }
     // Off, and the driver is not on (never told, or already told off):
     // nothing to load or take back. This is all a tick costs without the
     // option, before and after it was ever on.
     if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
-    let run = should_run(wanted, fg_enabled());
+    let run = should_run(wanted, fg);
+    if !run {
+        crate::frame::pacer_tick_start(fg);
+    }
     let mode = if run { MODE_ON } else { MODE_OFF };
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let given = GIVEN.load(Relaxed);

@@ -63,13 +63,15 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// Guarded select elimination and post-retype dominator load reuse (`sprint8`).
+pub const GUARDS: u32 = 2048;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | GUARDS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -557,6 +559,10 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
+                if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && self.remove_guarded_selects() {
+                    changed = true;
+                    dead_clean = false;
+                }
                 if !changed {
                     break;
                 }
@@ -591,6 +597,19 @@ impl Module {
                     }
                 }
             }
+            if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
+                let effects = self.effects();
+                if self.merge(passes & (REUSE | FIXED), &effects) {
+                    dead_clean = false;
+                }
+            }
+            if self.fast_fp
+                && self.allow_fmad_contract
+                && passes & (FOLD | DEAD) == (FOLD | DEAD)
+                && self.contract_non_strict_fmad()
+            {
+                dead_clean = false;
+            }
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -599,6 +618,8 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
+        } else if self.fast_fp && passes & FOLD != 0 {
+            self.drop_unused_functions();
         }
     }
 
@@ -1793,7 +1814,62 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
+                if self.fast_fp && self.types[ty.0 as usize] == TypeDef::Float {
+                    let ka = self.float_k(a);
+                    let kb = self.float_k(b);
+                    if let (Some(x), Some(y)) = (ka, kb)
+                        && x.is_finite()
+                        && y.is_finite()
+                    {
+                        let r = match op {
+                            Bin::Add => Some(x + y),
+                            Bin::Sub => Some(x - y),
+                            Bin::Mul => Some(x * y),
+                            Bin::SDiv if y != 0.0 => Some(x / y),
+                            _ => None,
+                        };
+                        if let Some(r) = r.filter(|v| v.is_finite()) {
+                            return Some(self.f32(r.to_bits()));
+                        }
+                    }
+                    match op {
+                        Bin::Add => {
+                            if kb == Some(0.0) {
+                                return Some(a);
+                            }
+                            if ka == Some(0.0) {
+                                return Some(b);
+                            }
+                        }
+                        Bin::Sub if kb == Some(0.0) => return Some(a),
+                        Bin::Mul => {
+                            if kb == Some(1.0) {
+                                return Some(a);
+                            }
+                            if ka == Some(1.0) {
+                                return Some(b);
+                            }
+                        }
+                        Bin::SDiv => {
+                            if kb == Some(1.0) {
+                                return Some(a);
+                            }
+                            if let Some(k) = kb
+                                && k.is_normal()
+                            {
+                                let inv = 1.0f32 / k;
+                                if inv.is_normal() {
+                                    let kv = self.f32(inv.to_bits());
+                                    self.insts[i as usize].op = Op::Bin(Bin::Mul, a, kv);
+                                    *changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return None;
+                }
+                // Without `fast_fp`: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
@@ -1857,6 +1933,38 @@ impl Module {
                             if k > 1 && k.is_power_of_two() {
                                 let km = self.k(ty, bits, k - 1);
                                 self.insts[i as usize].op = Op::Bin(Bin::And, a, km);
+                                *changed = true;
+                            }
+                        }
+                        None
+                    }
+                    Bin::Sub => {
+                        if a == b && !self.is_undef(a) {
+                            return Some(self.k(ty, bits, 0));
+                        }
+                        None
+                    }
+                    Bin::Add => {
+                        let (other, k_outer) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if let V::Inst(j) = other
+                            && let Op::Bin(Bin::Add, x, y) = self.insts[j as usize].op
+                        {
+                            let inner = match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                _ => None,
+                            };
+                            if let Some((base, k_inner)) = inner {
+                                let combined = k_outer.wrapping_add(k_inner) & all;
+                                if combined == 0 {
+                                    return Some(base);
+                                }
+                                let kc = self.k(ty, bits, combined);
+                                self.insts[i as usize].op = Op::Bin(Bin::Add, base, kc);
                                 *changed = true;
                             }
                         }
@@ -1939,6 +2047,29 @@ impl Module {
                         if is_not_of(self, b, a) || is_not_of(self, a, b) {
                             return Some(self.k(ty, bits, 0));
                         }
+                        if let Some((other, k_outer)) = match (ka, kb) {
+                            (None, Some(k)) => Some((a, k)),
+                            (Some(k), None) => Some((b, k)),
+                            _ => None,
+                        } && let V::Inst(j) = other
+                            && let Op::Bin(Bin::And, x, y) = self.insts[j as usize].op
+                            && let Some((base, k_inner)) = match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                _ => None,
+                            }
+                        {
+                            let combined = k_outer & k_inner & all;
+                            if combined == 0 {
+                                return Some(self.k(ty, bits, 0));
+                            }
+                            if combined == all {
+                                return Some(base);
+                            }
+                            let kc = self.k(ty, bits, combined);
+                            self.insts[i as usize].op = Op::Bin(Bin::And, base, kc);
+                            *changed = true;
+                        }
                         None
                     }
                     Bin::Or => {
@@ -1988,6 +2119,26 @@ impl Module {
                         };
                         if is_not_of(self, b, a) || is_not_of(self, a, b) {
                             return Some(self.k(ty, bits, all));
+                        }
+                        if let Some((other, k_outer)) = match (ka, kb) {
+                            (None, Some(k)) => Some((a, k)),
+                            (Some(k), None) => Some((b, k)),
+                            _ => None,
+                        } && let V::Inst(j) = other
+                            && let Op::Bin(Bin::Or, x, y) = self.insts[j as usize].op
+                            && let Some((base, k_inner)) = match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                _ => None,
+                            }
+                        {
+                            let combined = (k_outer | k_inner) & all;
+                            if combined == all {
+                                return Some(self.k(ty, bits, all));
+                            }
+                            let kc = self.k(ty, bits, combined);
+                            self.insts[i as usize].op = Op::Bin(Bin::Or, base, kc);
+                            *changed = true;
                         }
                         None
                     }
@@ -2296,7 +2447,8 @@ impl Module {
                             None
                         }
                     };
-                    let host_fast = crate::emit::lower::host_float_bits() & 2 != 0;
+                    let host_fast = crate::emit::lower::host_float_bits() & 2 != 0
+                        || crate::emit::lower::amd_fast_lower();
                     if let Some(z_arg) = eq_zero_operand(self, c)
                         && (z_arg == ma || z_arg == mb)
                     {
@@ -2427,6 +2579,87 @@ impl Module {
                 }
             }
             Op::Call(f, ref args) => {
+                if self.fast_fp && self.types[ty.0 as usize] == TypeDef::Float {
+                    let fname = self.funcs[f as usize].name.as_str();
+                    if fname == "dx.op.tertiary.f32"
+                        && args.len() == 4
+                        && self.int_k(args[0]) == Some((32, 46))
+                    {
+                        let (a, b, c) = (args[1], args[2], args[3]);
+                        let (ka, kb, kc) = (self.float_k(a), self.float_k(b), self.float_k(c));
+                        if let (Some(x), Some(y), Some(z)) = (ka, kb, kc)
+                            && x.is_finite()
+                            && y.is_finite()
+                            && z.is_finite()
+                        {
+                            let r = x.mul_add(y, z);
+                            if r.is_finite() {
+                                return Some(self.f32(r.to_bits()));
+                            }
+                        }
+                        if ka == Some(1.0) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Add, b, c);
+                            *changed = true;
+                            return None;
+                        }
+                        if kb == Some(1.0) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Add, a, c);
+                            *changed = true;
+                            return None;
+                        }
+                        if kc == Some(0.0) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Mul, a, b);
+                            *changed = true;
+                            return None;
+                        }
+                        return None;
+                    }
+                    if fname == "dx.op.binary.f32"
+                        && args.len() == 3
+                        && let Some((_, op)) = self.int_k(args[0])
+                        && matches!(op, 35 | 36)
+                    {
+                        let (a, b) = (args[1], args[2]);
+                        if a == b {
+                            return Some(a);
+                        }
+                        if let (Some(x), Some(y)) = (self.float_k(a), self.float_k(b))
+                            && x.is_finite()
+                            && y.is_finite()
+                        {
+                            let r = if op == 35 { x.max(y) } else { x.min(y) };
+                            return Some(self.f32(r.to_bits()));
+                        }
+                        return None;
+                    }
+                    if fname == "dx.op.unary.f32"
+                        && args.len() == 2
+                        && let Some((_, op)) = self.int_k(args[0])
+                        && matches!(op, 6 | 7)
+                    {
+                        let x = args[1];
+                        if let Some(kx) = self.float_k(x)
+                            && kx.is_finite()
+                        {
+                            let r = if op == 6 {
+                                kx.abs()
+                            } else {
+                                kx.clamp(0.0, 1.0)
+                            };
+                            return Some(self.f32(r.to_bits()));
+                        }
+                        if op == 7
+                            && let V::Inst(j) = x
+                            && let Op::Call(jf, ref jargs) = self.insts[j as usize].op
+                            && self.funcs[jf as usize].name == "dx.op.unary.f32"
+                            && jargs.len() == 2
+                            && self.int_k(jargs[0]) == Some((32, 7))
+                        {
+                            return Some(x);
+                        }
+                        return None;
+                    }
+                }
                 let (a, b) = self.umin_args(f, args)?;
                 if self.int_bits(ty) != Some(32) {
                     return None;
@@ -2561,6 +2794,238 @@ impl Module {
             }
         }
         FixedFuncs { buf_load, annotate, binding }
+    }
+
+    fn propagates_demand(&self, op: &Op) -> bool {
+        match op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.unary.f32" || name == "dx.op.unary.i32" {
+                    args.first()
+                        .and_then(|&id| self.int_k(id))
+                        .is_some_and(|(_, k)| (6..=29).contains(&k))
+                } else {
+                    name.starts_with("dx.op.binary.")
+                        || name.starts_with("dx.op.tertiary.")
+                        || name.starts_with("dx.op.unaryBits.")
+                        || name.starts_with("dx.op.isSpecialFloat.")
+                        || name == "dx.op.legacyF16ToF32"
+                        || name == "dx.op.legacyF32ToF16"
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `sprint8`: eliminates redundant `Op::Select(c, t, f)` when every demanding
+    /// consumer only reads the select under `c == true` or `c == false`.
+    fn remove_guarded_selects(&mut self) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Demand {
+            Unused,
+            When(V, bool),
+            Always,
+        }
+        impl Demand {
+            fn meet(self, other: Demand) -> Demand {
+                match (self, other) {
+                    (Demand::Unused, d) | (d, Demand::Unused) => d,
+                    (Demand::When(c1, h1), Demand::When(c2, h2)) if c1 == c2 && h1 == h2 => {
+                        Demand::When(c1, h1)
+                    }
+                    _ => Demand::Always,
+                }
+            }
+        }
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let mut demand = vec![Demand::Unused; self.insts.len()];
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mark = |v: V, d: Demand, demand: &mut [Demand]| {
+            if let V::Inst(idx) = v {
+                let slot = &mut demand[idx as usize];
+                *slot = slot.meet(d);
+            }
+        };
+        // Seed always-demanded roots: branch conditions and phi operands.
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                mark(c, Demand::Always, &mut demand);
+            }
+            for &pi in &blk.phis {
+                if let Op::Phi(ref inc) = self.insts[pi as usize].op {
+                    for &(v, _) in inc {
+                        mark(v, Demand::Always, &mut demand);
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for &b in tree.order.iter().rev() {
+            let body = &self.blocks[b].body;
+            for &i in body.iter().rev() {
+                let op = &self.insts[i as usize].op;
+                if !self.propagates_demand(op) {
+                    for_each_operand(op, |v| mark(v, Demand::Always, &mut demand));
+                    continue;
+                }
+                let d = demand[i as usize];
+                if d == Demand::Unused {
+                    continue;
+                }
+                if let Op::Select(c, t, f) = *op {
+                    if let Demand::When(guard, holds) = d
+                        && guard == c
+                    {
+                        let chosen = if holds { t } else { f };
+                        repl[i as usize] = Some(chosen);
+                        changed = true;
+                        mark(chosen, d, &mut demand);
+                    } else {
+                        mark(c, Demand::Always, &mut demand);
+                        mark(t, Demand::When(c, true), &mut demand);
+                        mark(f, Demand::When(c, false), &mut demand);
+                    }
+                } else {
+                    for_each_operand(op, |v| mark(v, d, &mut demand));
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for blk in &mut self.blocks {
+            for &pi in &blk.phis {
+                map_operands(&mut self.insts[pi as usize].op, |v| resolve(&repl, v));
+            }
+            for &i in &blk.body {
+                if repl[i as usize].is_none() {
+                    map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
+                }
+            }
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        true
+    }
+
+    /// Contracts single-use same-block non-strict `fmul + fadd` (and constant-negatable
+    /// `fmul - k` / `k*x` subtraction) into `dx.op.tertiary.f32(46)` (`FMad`).
+    fn contract_non_strict_fmad(&mut self) -> bool {
+        let strict = self.strict_fp_insts();
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &pi in &blk.phis {
+                for_each_operand(&self.insts[pi as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        uses[j as usize] = uses[j as usize].saturating_add(1);
+                    }
+                });
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        uses[j as usize] = uses[j as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(j), _, _)) = blk.term {
+                uses[j as usize] = uses[j as usize].saturating_add(1);
+            }
+        }
+        let mut fmad_fn: Option<u32> = None;
+        let mut opcode_46: Option<V> = None;
+        let mut changed = false;
+        let n_blocks = self.blocks.len();
+        let mut in_block = vec![usize::MAX; self.insts.len()];
+        for b in 0..n_blocks {
+            let body_len = self.blocks[b].body.len();
+            for pos in 0..body_len {
+                let i = self.blocks[b].body[pos];
+                in_block[i as usize] = b;
+                if strict[i as usize] {
+                    continue;
+                }
+                let ty = self.insts[i as usize].ty;
+                if self.types[ty.0 as usize] != TypeDef::Float {
+                    continue;
+                }
+                let match_single_mul = |m: &Self, v: V| -> Option<(V, V)> {
+                    let V::Inst(mid) = v else { return None };
+                    if in_block[mid as usize] != b
+                        || strict[mid as usize]
+                        || uses[mid as usize] != 1
+                        || m.insts[mid as usize].ty != ty
+                    {
+                        return None;
+                    }
+                    match m.insts[mid as usize].op {
+                        Op::Bin(Bin::Mul, a, c) => Some((a, c)),
+                        _ => None,
+                    }
+                };
+                let replacement = match self.insts[i as usize].op {
+                    Op::Bin(Bin::Add, x, y) => {
+                        if let Some((a, c)) = match_single_mul(self, x) {
+                            Some((a, c, y))
+                        } else {
+                            match_single_mul(self, y).map(|(a, c)| (a, c, x))
+                        }
+                    }
+                    Op::Bin(Bin::Sub, x, y) => {
+                        if let Some((a, c)) = match_single_mul(self, x)
+                            && let Some(ky) = self.float_k(y)
+                            && ky.is_finite()
+                        {
+                            let neg = self.f32((-ky).to_bits());
+                            Some((a, c, neg))
+                        } else if let Some((a, c)) = match_single_mul(self, y) {
+                            if let Some(ka) = self.float_k(a)
+                                && ka.is_finite()
+                            {
+                                let neg = self.f32((-ka).to_bits());
+                                Some((neg, c, x))
+                            } else if let Some(kc) = self.float_k(c)
+                                && kc.is_finite()
+                            {
+                                let neg = self.f32((-kc).to_bits());
+                                Some((a, neg, x))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((a, b_op, c_op)) = replacement {
+                    let fn_id = *fmad_fn.get_or_insert_with(|| {
+                        let i32t = self.int(32);
+                        let f32t = self.float();
+                        let fty = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+                        let V::Func(id) = self.function(
+                            "dx.op.tertiary.f32",
+                            fty,
+                            Some(Attr::ReadNone),
+                            false,
+                        ) else {
+                            unreachable!()
+                        };
+                        id
+                    });
+                    let op46 = *opcode_46.get_or_insert_with(|| self.i32(46));
+                    self.insts[i as usize].op = Op::Call(fn_id, vec![op46, a, b_op, c_op]);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
@@ -7684,5 +8149,164 @@ mod tests {
         assert!(has_call(pre_loop, cb_fn), "cbufferLoadLegacy must hoist into pre_loop");
         assert!(has_call(pre_loop, wrl_fn), "waveReadLaneFirst must hoist into pre_loop");
         assert!(!has_call(loop_hdr, wrl_fn), "waveReadLaneFirst must leave loop_hdr");
+    }
+
+    #[test]
+    fn fast_fp_emits_0x19_on_amd_and_skips_strict_and_fneg() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let fty = m.func_ty(void, vec![]);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let store_fn = m.function("dx.op.storeOutput.f32", store_ty, None, false);
+        let is_sp_ty = m.func_ty(i1t, vec![i32t, f32t]);
+        let is_sp_fn = m.function("dx.op.isSpecialFloat.f32", is_sp_ty, Some(Attr::ReadNone), false);
+        let c2 = m.f32(2.0f32.to_bits());
+        let c3 = m.f32(3.0f32.to_bits());
+        let c0 = m.f32(0.0f32.to_bits());
+        let op5 = m.i32(5);
+        let id0 = m.i32(0);
+        let id1 = m.i32(1);
+        let col0 = m.i8(0);
+        let op144 = m.i32(144);
+        // Regular non-strict add & mul -> strict[i] == false
+        let reg_mul = m.bin(entry, Bin::Mul, c2, c3);
+        let reg_add = m.bin(entry, Bin::Add, reg_mul, c2);
+        let _ = m.call(entry, store_fn, vec![op5, id1, id0, col0, reg_add]);
+        // Strict SV_Position (output id 0) -> strict[i] == true
+        let pos_mul = m.bin(entry, Bin::Mul, c2, c3);
+        let _ = m.call(entry, store_fn, vec![op5, id0, id0, col0, pos_mul]);
+        // SDiv and isSpecialFloat cone -> strict[i] == true
+        let div = m.bin(entry, Bin::SDiv, c2, c3);
+        let sp_in = m.bin(entry, Bin::Add, c2, c3);
+        let _ = m.call(entry, is_sp_fn, vec![op144, sp_in]);
+        // fneg (0.0 - x) stays unmarked in bitcode writer
+        let _fneg = m.bin(entry, Bin::Sub, c0, reg_add);
+        m.terminate(entry, Term::Ret);
+        m.set_fast_fp(true);
+        m.set_strict_outputs(vec![0]);
+
+        let strict = m.strict_fp_insts();
+        let inst_id = |v: V| match v {
+            V::Inst(i) => i as usize,
+            _ => panic!("expected inst"),
+        };
+        assert!(!strict[inst_id(reg_mul)], "regular mul should be non-strict");
+        assert!(!strict[inst_id(reg_add)], "regular add should be non-strict");
+        assert!(strict[inst_id(pos_mul)], "SV_Position cone must be strict");
+        assert!(strict[inst_id(div)], "SDiv must be strict");
+        assert!(strict[inst_id(sp_in)], "isSpecialFloat cone must be strict");
+        let bc = m.write();
+        assert!(!bc.is_empty());
+    }
+
+    #[test]
+    fn contract_non_strict_fmad_fuses_regular_and_preserves_strict() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let fty = m.func_ty(void, vec![]);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let ld_ty = m.func_ty(f32t, vec![i32t]);
+        let ld_fn = m.function("dx.op.unknown.f32", ld_ty, None, false);
+        let id0 = m.i32(0);
+        let id1 = m.i32(1);
+        let id2 = m.i32(2);
+        let op5 = m.i32(5);
+        let col0 = m.i8(0);
+        let x = m.call(entry, ld_fn, vec![id0]);
+        let y = m.call(entry, ld_fn, vec![id1]);
+        let z = m.call(entry, ld_fn, vec![id2]);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let store_fn = m.function("dx.op.storeOutput.f32", store_ty, None, false);
+        let reg_mul = m.bin(entry, Bin::Mul, x, y);
+        let reg_add = m.bin(entry, Bin::Add, reg_mul, z);
+        let _ = m.call(entry, store_fn, vec![op5, id1, id0, col0, reg_add]);
+        let pos_mul = m.bin(entry, Bin::Mul, x, z);
+        let pos_add = m.bin(entry, Bin::Add, pos_mul, y);
+        let _ = m.call(entry, store_fn, vec![op5, id0, id0, col0, pos_add]);
+        m.terminate(entry, Term::Ret);
+        m.set_fast_fp(true);
+        m.set_allow_fmad_contract(true);
+        m.set_strict_outputs(vec![0]);
+
+        assert!(m.contract_non_strict_fmad());
+        let V::Inst(ra) = reg_add else { unreachable!() };
+        let V::Inst(pa) = pos_add else { unreachable!() };
+        assert!(matches!(
+            &m.insts[ra as usize].op,
+            Op::Call(f, args)
+                if m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && m.int_k(args[0]) == Some((32, 46))
+        ));
+        assert!(matches!(m.insts[pa as usize].op, Op::Bin(Bin::Add, _, _)));
+    }
+
+    #[test]
+    fn remove_guarded_selects_eliminates_redundant_select() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let ld_ty = m.func_ty(i32t, vec![i32t]);
+        let ld_fn = m.function("dx.op.unknown.i32", ld_ty, None, false);
+        let id0 = m.i32(0);
+        let id1 = m.i32(1);
+        let id2 = m.i32(2);
+        let a = m.call(entry, ld_fn, vec![id0]);
+        let b = m.call(entry, ld_fn, vec![id1]);
+        let d = m.call(entry, ld_fn, vec![id2]);
+        let c = m.cmp(entry, pred::NE, a, id0);
+        let inner = m.select(entry, c, a, b);
+        let outer = m.select(entry, c, inner, d);
+        let st_ty = m.func_ty(void, vec![i32t, i32t]);
+        let st_fn = m.function("dx.op.unknownStore.i32", st_ty, None, false);
+        let _ = m.call(entry, st_fn, vec![outer, id0]);
+        m.terminate(entry, Term::Ret);
+
+        assert!(m.remove_guarded_selects());
+        let V::Inst(oi) = outer else { unreachable!() };
+        assert!(matches!(m.insts[oi as usize].op, Op::Select(cc, t, f) if cc == c && t == a && f == d));
+    }
+
+    #[test]
+    fn strict_fp_insts_ignores_dead_calls_after_drop_unused_functions() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let fty = m.func_ty(void, vec![]);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        // Add an unused function ahead of the live one so `drop_unused_functions`
+        // shrinks `m.funcs` and leaves a stale index on the dead call.
+        let dead_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let live_ty = m.func_ty(void, vec![i32t, f32t]);
+        let live_fn = m.function("dx.op.unknownStore.f32", live_ty, None, false);
+        let op21 = m.i32(21);
+        let id0 = m.i32(0);
+        let two = m.f32(2.0f32.to_bits());
+        let dead_call = m.call(entry, dead_fn, vec![op21, two]);
+        let _dead_mul = m.bin(entry, Bin::Mul, dead_call, two);
+        let _ = m.call(entry, live_fn, vec![id0, two]);
+        m.terminate(entry, Term::Ret);
+
+        let funcs_before = m.funcs.len();
+        m.set_fast_fp(true);
+        m.optimise(ALL);
+        assert!(m.funcs.len() < funcs_before);
+        let _ = m.strict_fp_insts();
+        assert!(!m.write().is_empty());
     }
 }

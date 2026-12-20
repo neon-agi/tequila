@@ -2,6 +2,44 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.0.0 — TEQUILA] - 2026-12-20
+
+### Added
+- **Multi-Vendor GPU & CPU Auto-Detection (`tools/hw_detect.rs`, `host.rs`, `amdgen.rs`, `installer/main.rs`, `gamesetup/main.rs`, `launcher/main.rs`):**
+  - Shared zero-dependency DXGI `IDXGIFactory6` + D3D12 (`ARCHITECTURE1`, `OPTIONS5` DXR 1.1, `OPTIONS12` Enhanced Barriers) + `__cpuid` / `GetLogicalProcessorInformationEx` detection engine.
+  - Strictly prefers DXR 1.1 + Enhanced-Barriers-capable **discrete GPUs** over integrated UMA adapters (fixing Ryzen iGPU overwriting RTX/Arc dGPUs).
+  - Classifies and auto-tunes NVIDIA (RTX 20/30/40/50), AMD (RDNA 1/2/3/3.5/4 + 680M/780M/8060S/890M/860M), Intel Arc (Alchemist/Battlemage/Lunar Lake/Core Ultra), and CPU topologies (hybrid P+E, asymmetric X3D, dual-CCD, 4C/6C).
+  - Added NVIDIA-only **"Apply NVIDIA 2 GB Shader Heap Profile"** checkbox (`--nv-profile` CLI) in `TEQUILA-Setup.exe` and **"Set NVIDIA 2 GB Heap"** button in `GameSetup.exe` (`tequila.exe nv-profile --mb 2048` via UAC only when current heap `< 1024 MiB`).
+- **Modern Translucent Obsidian-Glass HUD & 8 Even Screen Placements (`overlay.rs`, `overlay/panels.rs`, `overlay/painted.rs`, `run_menu.rs`, `settings/menu.rs`, `locales/en.json`):**
+  - Upgraded F8 Full/Mini HUD, F9 Run Menu, F10 Settings Overlay, and top progress bar to rounded translucent obsidian-glass cards with hairline border and amber-gold accent stripe.
+  - Expanded `panel_corner` to 8 even placements (`top-left`, `top-center`, `top-right`, `left-center`, `right-center`, `bottom-left`, `bottom-center`, `bottom-right`) and added live `panel_opacity` (`0%..100%`, default `75%`).
+  - Restored multi-vendor `upscaler` (`dlss`, `fsr`, `off`), `frame_generation` (`off`, `2x`, `3x`, `4x`), and `frame_generator` (`dlss`, `fsr`, plus `xess` in `GameSetup.exe`).
+- **Wave-Lane Guard for Shader Overrides (`shader_replace.rs`):**
+  - Added `min-wave-lanes <N>` directive (`fd46520032208bed`, `f0c91b4d2578f5bf` require `64`) so wave64-only overrides skip cleanly on wave32 GPUs without incrementing `REFUSED`.
+- **Automated Benchmarking & PortWatch Pack Packaging (`benchmark.exe`, `tools/package-release.ps1`):**
+  - `benchmark.exe`, `runner\bench\` templates, and bundled PresentMon 2.6.0 are now included in both `TEQUILA-v3.0.0-Setup.exe` and `TEQUILA-v3.0.0-portable-windows-x64.zip`.
+  - Added `README.md` multi-vendor matrix, 100% self-contained layout guarantee, `benchmark.exe` + sharing-reports guide, and v3.0.0 settings table.
+
+### Changed
+- **100% Lossless Xbox Series X Presets (`presets/settings-*.ini`, `gamesetup/main.rs`):**
+  - All `>= 8 GB` discrete and `>= 24 GB` UMA presets now share identical lossless Series X visuals (`rt_dynamic_shadows = on`, `global_illumination_quality = medium`, `texture_detail = full`, `upscaler_sharpening = off`, all `[untested]` shadow/volumetrics/mirror/BVH/grass keys `default`), differing only in `resolution` and `upscaler_mode`.
+  - Removed the hidden shadow/grass/mirror downgrade mapping in `GameSetup.exe` and set `alias_share = off` on 8 GB presets to prevent RDNA 3.5 blue silhouette halos.
+  - Only `settings-6gb-entry.ini` uses `console = series-s` and `texture_detail = 1 level down` (with zero unsafe `[untested]` downgrades).
+- **Vendor-Neutral `options.ini` Defaults:** `fsr_version = default` (FSR 4 on RDNA 4, auto-pins `3.1.x` on pre-RDNA-4), `fsr_fg_version = default`, `panel_corner = top-left`, `panel_opacity = 75`, `xess_fg = off`, `amd_fast_fp = default`, `tlas_fast_build = off`, `gpu_pacer = off`.
+- **Stripped Legacy F10 Modes:** Removed `UI Style: Modern` (`style = new`) and the `Untested` tab from F10, leaving a focused 2-tab (`Picture`, `Controls`) translucent overlay.
+- **Cleaned Shader Overrides:** Removed 7 unshipped experimental `.hlsl` files + `ped_mesh_common.hlsli` + stale `.dxil`s (`97` clean shipped overrides, `usable=97 refused=0`).
+
+### Fixed
+- **100% Install-Folder Self-Containment (`dlss.rs`, `launcher/main.rs`, `benchmark/main.rs`):** Redirected NVIDIA NGX `data_path` from `%TEMP%` to `runner\cache\ngx\` and pinned `TEQUILA_XESS_PATH` to `runner\bin\xess\`.
+- **1st-Run Fresh-Install Hardening (`pipeline/make.rs`):** Called `blobs::save_created()` and `collect_allocator()` immediately upon startup preload completion and hold release.
+- **Top Progress Bar Placement (`overlay.rs`):** Fixed `Place::Top` vertical Y centering bug so progress banners render at top center.
+- **Packager Path & Naming (`tools/package-release.ps1`):** Resolved `$RepoDir` dynamically from `$PSScriptRoot` and renamed portable archive to `TEQUILA-<Version>-portable-windows-x64.zip`.
+
+### Benchmarked (Strix Halo, Radeon 8060S, 16 GB BIOS UMA `L1`, Lossless Series X, `--golden downtown`)
+- **1080p Quality (Run #123):** `50.62 fps` PresentMon (`1% low 34.33`, `p99 23.04 ms`, `GPU busy 18.15 ms`, `8.01 GB L1`, `9.27 GB RAM`, `100% HW Indep Flip`).
+- **1440p Quality (Run #124):** `43.31 fps` PresentMon (`1% low 19.72`, `p99 26.40 ms`, `GPU busy 22.00 ms`, `8.45 GB L1`, `9.36 GB RAM`, `100% HW Indep Flip`).
+- **4K Quality (Run #125):** `28.48 fps` PresentMon (`1% low 16.08`, `p99 39.08 ms`, `GPU busy 33.66 ms`, `10.46 GB L1`, `9.59 GB RAM`, `100% HW Indep Flip`).
+
 ## [v2.13.1 - TEQUILA] - 2026-12-17
 
 ### Fixed

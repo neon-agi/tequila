@@ -488,10 +488,14 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 /// press shows the next size or hides the panel.
 /// The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F9: u8 = 0x78;
+    const F8: u8 = 0x77;
+    #[cfg(feature = "diagnostics")]
+    if tequila_gpu::passrec::on() {
+        return keys;
+    }
     // (The panel also reads the key itself now and then, for when the title does not poll.)
-    tequila_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    keys.retain(|k| k.virtual_key != F9);
+    tequila_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F8));
+    keys.retain(|k| k.virtual_key != F8);
     keys
 }
 
@@ -549,11 +553,12 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Virtual keys: F10, F9 (run menu), F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
     // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    const KEYS: [(u8, u32); 16] = [
         (0x79, menu::TOGGLE),
+        (0x78, crate::run_menu::TOGGLE_RUN_MENU),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -618,7 +623,14 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    menu::input_with_state(held, pad_buttons, &raw_vks)
+    if crate::run_menu::is_open() && (held & menu::TOGGLE) != 0 {
+        crate::run_menu::close();
+        return menu::input_with_state(held & !crate::run_menu::TOGGLE_RUN_MENU, pad_buttons, &raw_vks);
+    }
+    if crate::run_menu::input_with_state(held, pad_buttons, &raw_vks) {
+        return true;
+    }
+    menu::input_with_state(held & !crate::run_menu::TOGGLE_RUN_MENU, pad_buttons, &raw_vks)
 }
 
 #[cfg(test)]
@@ -1066,8 +1078,10 @@ impl Hub {
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
+        // the settings overlay, F9 run menu, or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || tequila_gpu::pipeline::holding_input();
+        let mut keys = keys;
+        keys.retain(|k| k.virtual_key != 0x78);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

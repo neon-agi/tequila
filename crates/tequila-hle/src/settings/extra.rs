@@ -146,8 +146,12 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[
             ("top-left", "look.corner.top_left"),
+            ("top-center", "look.corner.top_center"),
             ("top-right", "look.corner.top_right"),
+            ("left-center", "look.corner.left_center"),
+            ("right-center", "look.corner.right_center"),
             ("bottom-left", "look.corner.bottom_left"),
+            ("bottom-center", "look.corner.bottom_center"),
             ("bottom-right", "look.corner.bottom_right"),
         ],
         first: Some("TEQUILA_PANEL_CORNER"),
@@ -155,7 +159,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("75", "75%"), ("0", "0%"), ("25", "25%"), ("50", "50%"), ("85", "85%"), ("100", "100%")],
         first: Some("TEQUILA_PANEL_OPACITY"),
     },
     Start {
@@ -620,6 +624,15 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// variables `tequila run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
+    if tequila_gpu::run_info::launcher_managed() {
+        use std::io::Write;
+        println!("settings       menu: requesting launcher restart");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        tequila_gpu::presentmon::shutdown();
+        crate::modules::gameinput::shutdown();
+        std::process::exit(tequila_gpu::run_info::EXIT_RELAUNCH);
+    }
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));

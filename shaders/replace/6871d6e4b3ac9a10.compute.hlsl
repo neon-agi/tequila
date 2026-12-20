@@ -453,7 +453,7 @@ struct Setup
     bool fog, f3c, fc8, f1c4, f88, casc3, f3c3, f778;
 };
 
-Setup setup(uint lx, uint ly, uint3 gid)
+Setup setup(uint lx, uint ly, uint3 gid, float u, float v, float4 g160, float4 g100)
 {
     Setup k;
     Cbv b2c0 = cB_2c0;
@@ -464,14 +464,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
 
     k.px = (gid.x << 3u) + lx;                                    // 0x2c
     k.py = (gid.y << 3u) + ly;                                    // 0x3c
-    P float fx0 = float(k.px) + 0.5f;                             // 0x84, 0xa0
-    P float fy0 = float(k.py) + 0.5f;
-    k.u = fx0 * cbv_f(b2c0, 0x18u);                               // 0xac v_mul_f32
-    k.v = fy0 * cbv_f(b2c0, 0x1cu);                               // 0xb0
-    Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
-    Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-    float4 g160 = t160.GatherRed(samp_a, float2(k.u, k.v));      // 0xc0
-    float4 g100 = t100.GatherRed(samp_a, float2(k.u, k.v));      // 0xc8
+    k.u = u;                                                      // 0xac v_mul_f32
+    k.v = v;                                                      // 0xb0
     P float m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);   // 0x194, 0x1b0
     P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);   // 0x19c, 0x1b4
     bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
@@ -2610,13 +2604,15 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
     uint w = uint(cbv_f(b2c0, 0x10u)), h = uint(cbv_f(b2c0, 0x14u));   // 0x54, 0x58
     bool live = !(w <= px || h <= py);                            // 0x5c-0x74
-    K = setup(lx, ly, gid);
+    P float u = (float(px) + 0.5f) * cbv_f(b2c0, 0x18u);          // 0xac v_mul_f32
+    P float v = (float(py) + 0.5f) * cbv_f(b2c0, 0x1cu);          // 0xb0
+    K = (Setup)0;
     bool copy1 = false, copy2 = false;
     if (live) {
         Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
         Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-        float4 g160 = t160.GatherRed(samp_a, float2(K.u, K.v));   // 0xc0
-        float4 g100 = t100.GatherRed(samp_a, float2(K.u, K.v));   // 0xc8
+        float4 g160 = t160.GatherRed(samp_a, float2(u, v));       // 0xc0
+        float4 g100 = t100.GatherRed(samp_a, float2(u, v));       // 0xc8
         bool dry160 = g160.x == 0.0f && g160.y == 0.0f && g160.z == 0.0f && g160.w == 0.0f;   // 0xd4-0x100
         bool dry100 = g100.x == 0.0f && g100.y == 0.0f && g100.z == 0.0f && g100.w == 0.0f;   // 0x10c-0x134
         if (dry160 && dry100) {
@@ -2627,6 +2623,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
         }
         copy1 = dry160 && !dry100;
         copy2 = !dry160;
+        if (copy1 || copy2) {
+            K = setup(lx, ly, gid, u, v, g160, g100);
+        }
     }
     run_copy(copy1, lx, ly);                                      // 0x194-0x587c
     run_copy(copy2, lx, ly);                                      // 0x5888-0xaef0

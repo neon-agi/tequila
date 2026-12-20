@@ -288,16 +288,71 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Direct-mapped UMA `GPU_UPLOAD` writes into the fed heap since the last
 /// frame line: count and bytes.
 static DIRECT_WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DIRECT_CPU_US: AtomicU64 = AtomicU64::new(0);
 
 /// Lock-free publication of the direct-mapped UMA `GPU_UPLOAD` fed heap
 /// (`DIRECT_MAPPED != 0` once [`fill`] finishes). `CARDS_OWN` is updated once
-/// per frame at `frameheap_flip()` and read-locked concurrently by all worker
-/// threads; `MATERIAL_LOCK` serializes only `Event::Material` (setter vs bind).
+/// per frame at `frameheap_flip()` and cached thread-locally via `CARDS_OWN_GEN`
+/// so worker threads avoid taking `CARDS_OWN.read()` on every call;
+/// `MATERIAL_LOCK` serializes only `Event::Material` (setter vs bind).
 static DIRECT_START: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_END: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_MAPPED: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_IN_COMMITTED: AtomicBool = AtomicBool::new(false);
 static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static CARDS_OWN_GEN: AtomicU64 = AtomicU64::new(1);
 static MATERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+struct TlDirect {
+    cards_gen: u64,
+    cards_own: Vec<(usize, usize)>,
+    pending_calls: u32,
+    direct_writes: u64,
+    direct_bytes: u64,
+    event_counts: [u64; EVENTS],
+    event_bytes: [u64; EVENTS],
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+impl TlDirect {
+    const fn new() -> Self {
+        Self {
+            cards_gen: 0,
+            cards_own: Vec::new(),
+            pending_calls: 0,
+            direct_writes: 0,
+            direct_bytes: 0,
+            event_counts: [0; EVENTS],
+            event_bytes: [0; EVENTS],
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.direct_writes > 0 {
+            DIRECT_WRITES[0].fetch_add(self.direct_writes, Ordering::Relaxed);
+            DIRECT_WRITES[1].fetch_add(self.direct_bytes, Ordering::Relaxed);
+            self.direct_writes = 0;
+            self.direct_bytes = 0;
+        }
+        for i in 0..EVENTS {
+            if self.event_counts[i] > 0 {
+                count(2 * i, self.event_counts[i]);
+                count(2 * i + 1, self.event_bytes[i]);
+                self.event_counts[i] = 0;
+                self.event_bytes[i] = 0;
+            }
+        }
+        self.pending_calls = 0;
+    }
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+impl Drop for TlDirect {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -461,12 +516,15 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = initial_cards;
+        CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
+        let committed = crate::regions::in_committed_heap(start, end - start);
         DIRECT_START.store(start, Ordering::Relaxed);
         DIRECT_END.store(end, Ordering::Relaxed);
+        DIRECT_IN_COMMITTED.store(committed, Ordering::Relaxed);
         DIRECT_MAPPED.store(mapped as usize, Ordering::Release);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: direct-mapped parallel UMA GPU_UPLOAD heap \
-             (0 staging arenas, 0 copy-queue transfers; set TEQUILA_UMA_DIRECT_HEAP=0 to disable)"
+             (committed={committed}, 0 staging arenas, 0 copy-queue transfers; set TEQUILA_UMA_DIRECT_HEAP=0 to disable)"
         );
         return true;
     }
@@ -599,7 +657,89 @@ fn for_each_outside(from: usize, to: usize, skip: &[(usize, usize)], mut f: impl
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
-    if len == 0 || ZERO_COPY.load(Ordering::Acquire) || !on() {
+    if len == 0 {
+        return;
+    }
+    // Fast parallel lock-free path for direct-mapped UMA `GPU_UPLOAD` fed heap
+    // (non-diagnostics builds without a CPU check model): checked before
+    // `ZERO_COPY`/`on()`/`RANGE` because `DIRECT_MAPPED != 0` implies all three.
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let mapped = DIRECT_MAPPED.load(Ordering::Acquire);
+        if mapped != 0 {
+            let start = DIRECT_START.load(Ordering::Relaxed);
+            let stop = DIRECT_END.load(Ordering::Relaxed);
+            let end = address.saturating_add(len);
+            if address >= stop || end <= start {
+                return;
+            }
+            let (from, to) = (address.max(start), end.min(stop));
+            if from < to {
+                let profiling = crate::cardzones::times();
+                let began = (event == Event::Material || profiling).then(std::time::Instant::now);
+                let _mat = (event == Event::Material).then(|| MATERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+                let in_committed = DIRECT_IN_COMMITTED.load(Ordering::Relaxed);
+                thread_local! {
+                    static TL_DIRECT: std::cell::RefCell<TlDirect> =
+                        const { std::cell::RefCell::new(TlDirect::new()) };
+                }
+                let mut kept = 0usize;
+                let mut written_ranges = 0u64;
+                TL_DIRECT.with(|cell| {
+                    let mut tl = cell.borrow_mut();
+                    let cards_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
+                    if tl.cards_gen != cards_gen {
+                        let cards = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+                        tl.cards_own.clear();
+                        tl.cards_own.extend_from_slice(&cards);
+                        tl.cards_gen = cards_gen;
+                    }
+                    for_each_outside(from, to, &tl.cards_own, |a, b| {
+                        let n = b - a;
+                        // SAFETY: `a >= start` and `b <= stop`, inside the persistent `GPU_UPLOAD` mapping.
+                        let dst = unsafe { (mapped as *mut u8).add(a - start) };
+                        if in_committed {
+                            // SAFETY: `in_committed` verified `[start, end)` is permanently committed
+                            // `PAGE_READWRITE` RAM for the run; inline SIMD copy avoids `rep movsb`.
+                            unsafe { std::ptr::copy_nonoverlapping(a as *const u8, dst, n) };
+                        } else {
+                            take(a, dst, n);
+                        }
+                        kept += n;
+                        written_ranges += 1;
+                    });
+                    if kept > 0 {
+                        crate::shadow::wc_flush();
+                        let ev = event as usize;
+                        tl.direct_writes += written_ranges;
+                        tl.direct_bytes += kept as u64;
+                        tl.event_counts[ev] += written_ranges;
+                        tl.event_bytes[ev] += kept as u64;
+                        tl.pending_calls += 1;
+                        if tl.pending_calls >= 64 || matches!(event, Event::Flip | Event::Material) {
+                            tl.flush();
+                        }
+                    }
+                });
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+                if let Some(began) = began {
+                    let us = began.elapsed().as_micros() as u64;
+                    if _mat.is_some() {
+                        count(HELD_US, us);
+                    }
+                    if profiling {
+                        DIRECT_CPU_US.fetch_add(us, Ordering::Relaxed);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if ZERO_COPY.load(Ordering::Acquire) || !on() {
         return;
     }
     let end = address.saturating_add(len);
@@ -607,51 +747,6 @@ pub fn written(address: usize, len: usize, event: Event) {
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
         return;
-    }
-    // Fast parallel lock-free path for direct-mapped UMA `GPU_UPLOAD` fed heap
-    // (non-diagnostics builds without a CPU check model): all worker threads
-    // write disjoint slices concurrently under a shared `CARDS_OWN` read lock;
-    // only `Event::Material` serializes via `MATERIAL_LOCK` (setter vs bind).
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let mapped = DIRECT_MAPPED.load(Ordering::Acquire);
-        if mapped != 0 {
-            let start = DIRECT_START.load(Ordering::Relaxed);
-            let stop = DIRECT_END.load(Ordering::Relaxed);
-            let (from, to) = (address.max(start), end.min(stop));
-            if from < to {
-                let held = std::time::Instant::now();
-                let _mat = (event == Event::Material).then(|| MATERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
-                let cards = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-                let mut kept = 0usize;
-                let mut written_ranges = 0u64;
-                for_each_outside(from, to, &cards, |a, b| {
-                    let n = b - a;
-                    // SAFETY: `a >= start` and `b <= stop`, inside the persistent `GPU_UPLOAD` mapping.
-                    let dst = unsafe { (mapped as *mut u8).add(a - start) };
-                    take(a, dst, n);
-                    kept += n;
-                    written_ranges += 1;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, n as u64);
-                });
-                drop(cards);
-                if kept > 0 {
-                    crate::shadow::wc_flush();
-                    DIRECT_WRITES[0].fetch_add(written_ranges, Ordering::Relaxed);
-                    DIRECT_WRITES[1].fetch_add(kept as u64, Ordering::Relaxed);
-                }
-                let passed = to - from;
-                if kept < passed {
-                    count(REFUSED, 1);
-                    count(REFUSED + 1, (passed - kept) as u64);
-                }
-                if _mat.is_some() {
-                    count(HELD_US, held.elapsed().as_micros() as u64);
-                }
-            }
-            return;
-        }
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -791,6 +886,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         }
     }
     *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
+    CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
     feed().cards_own = joined;
 }
 
@@ -1736,11 +1832,31 @@ pub(crate) fn line(frames: f64) {
     );
     let direct_n = DIRECT_WRITES[0].swap(0, Ordering::Relaxed);
     let direct_b = DIRECT_WRITES[1].swap(0, Ordering::Relaxed);
+    let direct_us = DIRECT_CPU_US.swap(0, Ordering::Relaxed);
     if direct_n > 0 && crate::cardzones::times() {
+        let mut breakdown = [
+            ("wb", w),
+            ("flip", f),
+            ("t_rel", r),
+            ("t_kick", k),
+            ("t_ret", t),
+            ("mat", m),
+            ("rec", p),
+            ("inst", i),
+            ("layer", l),
+        ];
+        breakdown.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap_or(std::cmp::Ordering::Equal));
+        let top: String = breakdown
+            .iter()
+            .filter(|(_, (cnt, _))| *cnt >= 0.5)
+            .map(|(name, (cnt, mbs))| format!("{name} {cnt:.0} ({mbs:.2} MB)"))
+            .collect::<Vec<_>>()
+            .join(", ");
         tracing::info!(
-            "the fed graphics heap direct UMA GPU_UPLOAD writes (TEQUILA_CARD_TIMES), per frame: {:.1} writes ({:.2} MB), material lock {:.0} us, 0 copy-queue transfers",
+            "the fed graphics heap direct UMA GPU_UPLOAD writes (TEQUILA_CARD_TIMES), per frame: {:.1} writes ({:.2} MB), cpu {:.2} ms, material lock {:.0} us, 0 copy-queue transfers [{top}]",
             n(direct_n),
             mb(direct_b),
+            direct_us as f64 / 1000.0 / frames,
             n(c[HELD_US]),
         );
     }
@@ -1900,5 +2016,46 @@ mod tests {
             collected.push((a, b));
         });
         assert_eq!(collected, vec![(100, 110), (130, 150), (160, 200)]);
+    }
+
+    #[test]
+    fn cards_own_bumps_generation() {
+        let before = super::CARDS_OWN_GEN.load(std::sync::atomic::Ordering::Acquire);
+        super::cards_own(&[(0x1000, 0x2000), (0x1800, 0x3000)]);
+        let after = super::CARDS_OWN_GEN.load(std::sync::atomic::Ordering::Acquire);
+        assert!(after > before, "expected CARDS_OWN_GEN to increment on cards_own()");
+    }
+
+    #[test]
+    fn tl_direct_flush_batches_exact_counts() {
+        use std::sync::atomic::Ordering;
+        let wb = super::Event::WriteBack as usize;
+        let tr = super::Event::TransientRelease as usize;
+        let dw0 = super::DIRECT_WRITES[0].load(Ordering::Relaxed);
+        let dw1 = super::DIRECT_WRITES[1].load(Ordering::Relaxed);
+        let wb0 = super::COUNTS[2 * wb].load(Ordering::Relaxed);
+        let wb1 = super::COUNTS[2 * wb + 1].load(Ordering::Relaxed);
+        let tr0 = super::COUNTS[2 * tr].load(Ordering::Relaxed);
+        let tr1 = super::COUNTS[2 * tr + 1].load(Ordering::Relaxed);
+
+        let mut tl = super::TlDirect::new();
+        tl.direct_writes += 3;
+        tl.direct_bytes += 512;
+        tl.event_counts[wb] += 2;
+        tl.event_bytes[wb] += 200;
+        tl.event_counts[tr] += 1;
+        tl.event_bytes[tr] += 312;
+        tl.pending_calls += 3;
+        tl.flush();
+
+        assert_eq!(tl.pending_calls, 0);
+        assert_eq!(tl.direct_writes, 0);
+        assert_eq!(tl.direct_bytes, 0);
+        assert_eq!(super::DIRECT_WRITES[0].load(Ordering::Relaxed), dw0 + 3);
+        assert_eq!(super::DIRECT_WRITES[1].load(Ordering::Relaxed), dw1 + 512);
+        assert_eq!(super::COUNTS[2 * wb].load(Ordering::Relaxed), wb0 + 2);
+        assert_eq!(super::COUNTS[2 * wb + 1].load(Ordering::Relaxed), wb1 + 200);
+        assert_eq!(super::COUNTS[2 * tr].load(Ordering::Relaxed), tr0 + 1);
+        assert_eq!(super::COUNTS[2 * tr + 1].load(Ordering::Relaxed), tr1 + 312);
     }
 }

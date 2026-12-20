@@ -32,11 +32,12 @@ use tequila_game::hooks::SettingsManager;
 use tequila_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
+    close_menu as close, from_pad, input_with_state, is_open,
 };
+pub(crate) use menu::Swallow;
 #[cfg(test)]
-pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub(crate) use menu::SWALLOW_MAX;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -1739,7 +1740,7 @@ mod tests {
         );
         assert_eq!(
             env_values(by_key("upscaler")),
-            "off, fsr, or 0 to 3"
+            "off, dlss, fsr, or 0 to 3"
         );
         assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
         assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);

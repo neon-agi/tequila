@@ -70,6 +70,81 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl tequila_read_in_place_avx2",
+    ".def tequila_read_in_place_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc tequila_read_in_place_avx2",
+    "tequila_read_in_place_avx2:",
+    ".seh_endprologue",
+    ".globl tequila_read_in_place_avx2_begin",
+    "tequila_read_in_place_avx2_begin:",
+    "cmp r8, 64",
+    "jb 2f",
+    ".p2align 4",
+    "1:",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 1b",
+    "2:",
+    "cmp r8, 32",
+    "jb 3f",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + r8 - 32]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + r8 - 32], ymm1",
+    "jmp 7f",
+    "3:",
+    "cmp r8, 16",
+    "jb 4f",
+    "vmovdqu xmm0, [rdx]",
+    "vmovdqu xmm1, [rdx + r8 - 16]",
+    "vmovdqu [rcx], xmm0",
+    "vmovdqu [rcx + r8 - 16], xmm1",
+    "jmp 7f",
+    "4:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, [rdx]",
+    "mov r9, [rdx + r8 - 8]",
+    "mov [rcx], rax",
+    "mov [rcx + r8 - 8], r9",
+    "jmp 7f",
+    "5:",
+    "cmp r8, 4",
+    "jb 6f",
+    "mov eax, [rdx]",
+    "mov r9d, [rdx + r8 - 4]",
+    "mov [rcx], eax",
+    "mov [rcx + r8 - 4], r9d",
+    "jmp 7f",
+    "6:",
+    "test r8, r8",
+    "jz 7f",
+    "8:",
+    "mov al, [rdx]",
+    "mov [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 8b",
+    ".globl tequila_read_in_place_avx2_end",
+    "tequila_read_in_place_avx2_end:",
+    "7:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl tequila_read_in_place_avx2_fault",
+    "tequila_read_in_place_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -77,9 +152,34 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn tequila_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Zero-prologue 64B-unrolled AVX2 copy with the same contract.
+    fn tequila_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction, and where a fault in it goes on.
     static tequila_read_in_place_at: u8;
     static tequila_read_in_place_fault: u8;
+    /// Faultable region `[begin, end)` and fault return for the AVX2 routine.
+    static tequila_read_in_place_avx2_begin: u8;
+    static tequila_read_in_place_avx2_end: u8;
+    static tequila_read_in_place_avx2_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support; caller guarantees valid `dst`.
+        unsafe { tequila_read_in_place_avx2(dst, src, len) }
+    } else {
+        // SAFETY: caller guarantees valid `dst`.
+        unsafe { tequila_read_in_place(dst, src, len) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,13 +198,20 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(tequila_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            if rip == std::ptr::addr_of!(tequila_read_in_place_at) as usize {
+                // Not expected (the source is known readable, the destination
+                // is ours): the kernel reads the range, as it would have.
+                context.Rip = std::ptr::addr_of!(tequila_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(tequila_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            let avx_begin = std::ptr::addr_of!(tequila_read_in_place_avx2_begin) as usize;
+            let avx_end = std::ptr::addr_of!(tequila_read_in_place_avx2_end) as usize;
+            if rip >= avx_begin && rip < avx_end {
+                context.Rip = std::ptr::addr_of!(tequila_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -276,7 +383,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { tequila_read_in_place(dst, src, len) == 0 }
+        unsafe { read_in_place(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -321,7 +428,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { tequila_read_in_place(dst, src, len) } == 0,
+                || unsafe { read_in_place(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +461,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { tequila_read_in_place(dst, src, len) } == 0,
+            || unsafe { read_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -364,5 +471,65 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::copy_known;
+
+    #[test]
+    fn copy_known_matches_across_sizes_and_alignments() {
+        const GUARD: usize = 32;
+        const CANARY: u8 = 0xEE;
+        let sizes = [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 92, 95, 96, 127,
+            128, 129, 255, 513, 4097,
+        ];
+        let mut src_buf = vec![0u8; 4097 + 16];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11) & 0xFF) as u8;
+        }
+        for &len in &sizes {
+            for s_off in 0..8usize {
+                for d_off in 0..8usize {
+                    let mut dst_buf = vec![CANARY; len + d_off + 2 * GUARD];
+                    let src = src_buf[s_off..].as_ptr();
+                    let dst = dst_buf[GUARD + d_off..].as_mut_ptr();
+                    assert!(copy_known(src, dst, len), "copy_known failed len={len} s={s_off} d={d_off}");
+                    assert_eq!(
+                        &dst_buf[GUARD + d_off..GUARD + d_off + len],
+                        &src_buf[s_off..s_off + len],
+                        "data mismatch len={len} s={s_off} d={d_off}"
+                    );
+                    assert!(
+                        dst_buf[..GUARD + d_off].iter().all(|&b| b == CANARY),
+                        "underflow len={len} s={s_off} d={d_off}"
+                    );
+                    assert!(
+                        dst_buf[GUARD + d_off + len..].iter().all(|&b| b == CANARY),
+                        "overflow len={len} s={s_off} d={d_off}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_known_recovers_from_unreadable_page_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        let len = 64 << 10;
+        // SAFETY: reserves an uncommitted unreadable 64 KiB region and frees it before return.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null(), "VirtualAlloc(MEM_RESERVE) failed");
+        let mut dst = vec![0x55u8; 512];
+        for n in [16usize, 92, 256] {
+            assert!(!copy_known(base.cast::<u8>(), dst.as_mut_ptr(), n), "expected fault for n={n}");
+        }
+        unsafe {
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 }

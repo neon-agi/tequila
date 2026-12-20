@@ -1,7 +1,10 @@
 #![windows_subsystem = "windows"]
 
 //! GameSetup.exe — Native zero-dependency pre-launch game & runtime options configurator
-//! for TEQUILA (supports 4 GB, 6 GB, 8 GB, 12 GB, and 16 GB or more UMA & Discrete GPUs).
+//! for TEQUILA v3.0.0 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
+
+#[path = "../tools/hw_detect.rs"]
+mod hw_detect;
 
 use std::collections::HashMap;
 use std::env;
@@ -20,16 +23,12 @@ type Hicon = *mut c_void;
 type Hcursor = *mut c_void;
 type Hbrush = *mut c_void;
 type Hfont = *mut c_void;
-type Hmodule = *mut c_void;
 type Hresult = i32;
 type Lresult = isize;
 type Wparam = usize;
 type Lparam = isize;
 
-const S_OK: Hresult = 0;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
-const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
-const D3D12_FEATURE_ARCHITECTURE1: u32 = 16;
 const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
 
 const WS_OVERLAPPED: u32 = 0x0000_0000;
@@ -73,71 +72,6 @@ const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
 const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
 const MAX_PATH: usize = 260;
 const SPI_GETWORKAREA: u32 = 0x0030;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Guid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-const IID_IDXGI_FACTORY1: Guid = Guid {
-    data1: 0x770a_ae78,
-    data2: 0xf26f,
-    data3: 0x4dba,
-    data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
-};
-
-const IID_ID3D12_DEVICE: Guid = Guid {
-    data1: 0x1898_19f1,
-    data2: 0x1db6,
-    data3: 0x4b57,
-    data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
-};
-
-#[repr(C)]
-struct Luid {
-    low_part: u32,
-    high_part: i32,
-}
-
-#[repr(C)]
-struct DxgiAdapterDesc1 {
-    description: [u16; 128],
-    vendor_id: u32,
-    device_id: u32,
-    sub_sys_id: u32,
-    revision: u32,
-    dedicated_video_memory: usize,
-    dedicated_system_memory: usize,
-    shared_system_memory: usize,
-    adapter_luid: Luid,
-    flags: u32,
-}
-
-#[repr(C)]
-struct D3d12FeatureDataArchitecture1 {
-    node_index: u32,
-    tile_based_renderer: i32,
-    uma: i32,
-    cache_coherent_uma: i32,
-    isolated_mmu: i32,
-}
-
-#[repr(C)]
-struct MemoryStatusEx {
-    dw_length: u32,
-    dw_memory_load: u32,
-    ull_total_phys: u64,
-    ull_avail_phys: u64,
-    ull_total_page_file: u64,
-    ull_avail_page_file: u64,
-    ull_total_virtual: u64,
-    ull_avail_virtual: u64,
-    ull_avail_extended_virtual: u64,
-}
 
 #[repr(C)]
 #[derive(Default)]
@@ -196,11 +130,7 @@ struct BrowseInfoW {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetModuleHandleW(lp_module_name: *const u16) -> Hmodule;
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
-    fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const u8) -> *mut c_void;
-    fn FreeLibrary(h_lib_module: Hmodule) -> i32;
-    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
     fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
@@ -273,6 +203,14 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn SHBrowseForFolderW(lpbi: *mut BrowseInfoW) -> *mut c_void;
     fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    fn ShellExecuteW(
+        hwnd: Hwnd,
+        verb: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -313,10 +251,10 @@ impl PresetId {
     fn label(self) -> &'static str {
         match self {
             PresetId::Entry6Gb => "6 GB VRAM / 12 GB RAM — 1080p FSR Performance, Series S (-1 Mip)",
-            PresetId::Balanced8Gb => "8 GB VRAM / 16 GB RAM (Balanced) — 1080p FSR Balanced, Series X",
-            PresetId::Quality8Gb => "8 GB VRAM / 16 GB RAM (Quality) — 1080p FSR Quality, Series X",
-            PresetId::Performance12Gb => "12 GB VRAM / 16 GB RAM — 1440p FSR Performance, Series X",
-            PresetId::Quality16Gb => "16 GB VRAM / 32 GB RAM — 1440p FSR Quality, Full Series X",
+            PresetId::Balanced8Gb => "8 GB VRAM / 16 GB RAM (Balanced) — 1080p FSR Balanced, Lossless Series X",
+            PresetId::Quality8Gb => "8 GB VRAM / 16 GB RAM (Quality) — 1080p FSR Quality, Lossless Series X",
+            PresetId::Performance12Gb => "12 GB VRAM / 16 GB RAM — 1440p FSR Performance, Lossless Series X",
+            PresetId::Quality16Gb => "16 GB VRAM / 32 GB RAM — 1440p FSR Quality, Lossless Series X",
             PresetId::Quality4K => "16 GB VRAM / 32 GB RAM (4K) — 4K FSR Quality (2560x1440 -> 3840x2160)",
             PresetId::UmaAuto => "UMA Auto Mode (BIOS Auto / 512 MB+) — Full Unified Memory Potential",
         }
@@ -362,7 +300,7 @@ impl PresetId {
                 ("ram_budget", "16384"),
                 ("stream_budget", "2600"),
                 ("kept_mips_mb", "256"),
-                ("alias_share", "on"),
+                ("alias_share", "off"),
                 ("drawn_cap", "4096"),
                 ("purge_dxil", "on"),
             ],
@@ -373,7 +311,7 @@ impl PresetId {
                 ("ram_budget", "16384"),
                 ("stream_budget", "2800"),
                 ("kept_mips_mb", "256"),
-                ("alias_share", "on"),
+                ("alias_share", "off"),
                 ("drawn_cap", "4096"),
                 ("purge_dxil", "on"),
             ],
@@ -443,203 +381,32 @@ impl PresetId {
     }
 }
 
-#[derive(Clone, Debug)]
-struct HardwareInfo {
-    recommended: PresetId,
-    tier_label: &'static str,
-    total_uma_mb: u64,
-    summary_line: String,
-    advice_line: String,
-}
-
-fn query_adapter_uma(adapter: *mut c_void, dedicated_mb: u64, shared_mb: u64) -> bool {
-    let fallback = dedicated_mb <= 2048 && shared_mb >= 3000;
-    unsafe {
-        let dll = to_wide("d3d12.dll");
-        let d3d12 = LoadLibraryW(dll.as_ptr());
-        if d3d12.is_null() {
-            return fallback;
-        }
-        let sym = GetProcAddress(d3d12, b"D3D12CreateDevice\0".as_ptr());
-        let mut result = fallback;
-        if !sym.is_null() {
-            type CreateDeviceFn =
-                unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> Hresult;
-            let create_dev: CreateDeviceFn = std::mem::transmute(sym);
-            let mut dev: *mut c_void = null_mut();
-            if create_dev(adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12_DEVICE, &mut dev) == S_OK && !dev.is_null() {
-                let vtbl = *(dev as *const *const usize);
-                type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-                type CheckFeatureFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> Hresult;
-                let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
-                let check_feat: CheckFeatureFn = std::mem::transmute(*vtbl.add(13));
-                let mut arch = D3d12FeatureDataArchitecture1 {
-                    node_index: 0,
-                    tile_based_renderer: 0,
-                    uma: 0,
-                    cache_coherent_uma: 0,
-                    isolated_mmu: 0,
-                };
-                if check_feat(
-                    dev,
-                    D3D12_FEATURE_ARCHITECTURE1,
-                    (&raw mut arch).cast(),
-                    std::mem::size_of::<D3d12FeatureDataArchitecture1>() as u32,
-                ) == S_OK
-                {
-                    result = arch.uma != 0;
-                }
-                release(dev);
-            }
-        }
-        FreeLibrary(d3d12);
-        result
+fn preset_from_tier(tier: hw_detect::MemoryTier) -> PresetId {
+    match tier {
+        hw_detect::MemoryTier::Entry6Gb => PresetId::Entry6Gb,
+        hw_detect::MemoryTier::Balanced8Gb => PresetId::Balanced8Gb,
+        hw_detect::MemoryTier::Quality8Gb => PresetId::Quality8Gb,
+        hw_detect::MemoryTier::Performance12Gb => PresetId::Performance12Gb,
+        hw_detect::MemoryTier::Quality16Gb => PresetId::Quality16Gb,
+        hw_detect::MemoryTier::UmaAuto16Gb
+        | hw_detect::MemoryTier::UmaAuto24Gb
+        | hw_detect::MemoryTier::UmaAuto32GbPlus => PresetId::UmaAuto,
     }
 }
 
-fn classify_gpu_tier(
-    is_uma: bool,
-    is_strix_halo: bool,
-    dedicated_mb: u64,
-    os_ram_mb: u64,
-) -> (&'static str, PresetId) {
-    if !is_uma {
-        if dedicated_mb < 7_000 {
-            ("6 GB Entry Discrete GPU", PresetId::Entry6Gb)
-        } else if dedicated_mb < 10_500 {
-            if os_ram_mb >= 14_000 {
-                ("8 GB Discrete GPU", PresetId::Quality8Gb)
-            } else {
-                ("8 GB Discrete GPU", PresetId::Balanced8Gb)
-            }
-        } else if dedicated_mb < 14_500 {
-            ("12 GB Discrete GPU", PresetId::Performance12Gb)
-        } else {
-            ("16 GB or more Discrete GPU", PresetId::Quality16Gb)
-        }
+fn launch_nv_profile_uac(root: &Path) -> Result<(), String> {
+    let tequila_exe = root.join("runner").join("bin").join("tequila.exe");
+    if !tequila_exe.is_file() {
+        return Err(format!("tequila.exe not found at {}", tequila_exe.display()));
+    }
+    let verb = to_wide("runas");
+    let file = to_wide(&tequila_exe.to_string_lossy());
+    let params = to_wide("nv-profile --mb 2048 --exe \"game_scarlett_master.exe\"");
+    let rc = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), 0) };
+    if rc > 32 {
+        Ok(())
     } else {
-        let total_uma_mb = dedicated_mb.saturating_add(os_ram_mb);
-        if dedicated_mb <= 2_048 && total_uma_mb >= 15_000 {
-            ("UMA BIOS Auto / 512 MB+ Unified Memory", PresetId::UmaAuto)
-        } else if total_uma_mb < 20_000 {
-            if dedicated_mb >= 7_000 {
-                ("8 GB UMA Carveout (16 GB Unified RAM)", PresetId::Balanced8Gb)
-            } else {
-                ("6 GB UMA Entry Tier (16 GB Unified RAM)", PresetId::Entry6Gb)
-            }
-        } else if total_uma_mb < 28_000 {
-            ("24 GB UMA Unified Memory", PresetId::UmaAuto)
-        } else if total_uma_mb >= 56_000 {
-            ("64 GB or more UMA Unified Memory (Full Potential)", PresetId::UmaAuto)
-        } else if is_strix_halo || total_uma_mb >= 28_000 {
-            ("32 GB UMA Unified Memory (Full Potential)", PresetId::UmaAuto)
-        } else {
-            ("12 GB UMA Tier", PresetId::Performance12Gb)
-        }
-    }
-}
-
-fn detect_hardware() -> HardwareInfo {
-    let mut mem = MemoryStatusEx {
-        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-        dw_memory_load: 0,
-        ull_total_phys: 0,
-        ull_avail_phys: 0,
-        ull_total_page_file: 0,
-        ull_avail_page_file: 0,
-        ull_total_virtual: 0,
-        ull_avail_virtual: 0,
-        ull_avail_extended_virtual: 0,
-    };
-    let os_ram_mb = unsafe {
-        if GlobalMemoryStatusEx(&mut mem) != 0 {
-            mem.ull_total_phys / (1024 * 1024)
-        } else {
-            0
-        }
-    };
-
-    let mut best: Option<(String, u32, u32, u64, u64, bool)> = None;
-    unsafe {
-        let dll_name = to_wide("dxgi.dll");
-        let dxgi = LoadLibraryW(dll_name.as_ptr());
-        if !dxgi.is_null() {
-            let sym = GetProcAddress(dxgi, b"CreateDXGIFactory1\0".as_ptr());
-            if !sym.is_null() {
-                type CreateFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> Hresult;
-                let create_factory: CreateFactory1Fn = std::mem::transmute(sym);
-                let mut factory: *mut c_void = null_mut();
-                if create_factory(&IID_IDXGI_FACTORY1, &mut factory) == S_OK && !factory.is_null() {
-                    let f_vtbl = *(factory as *const *const usize);
-                    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-                    type EnumAdapters1Fn =
-                        unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult;
-                    let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*f_vtbl.add(12));
-                    let f_release: ReleaseFn = std::mem::transmute(*f_vtbl.add(2));
-                    let mut idx = 0u32;
-                    loop {
-                        let mut adapter: *mut c_void = null_mut();
-                        if enum_adapters1(factory, idx, &mut adapter) != S_OK || adapter.is_null() {
-                            break;
-                        }
-                        idx += 1;
-                        let a_vtbl = *(adapter as *const *const usize);
-                        type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> Hresult;
-                        let get_desc1: GetDesc1Fn = std::mem::transmute(*a_vtbl.add(10));
-                        let a_release: ReleaseFn = std::mem::transmute(*a_vtbl.add(2));
-                        let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
-                        if get_desc1(adapter, &mut desc) == S_OK && (desc.flags & 2) == 0 {
-                            let name = from_wide_nul(&desc.description);
-                            let l1 = (desc.dedicated_video_memory as u64) / (1024 * 1024);
-                            let l0 = (desc.shared_system_memory as u64) / (1024 * 1024);
-                            let take = match &best {
-                                None => true,
-                                Some((_, bv, _, bl1, _, _)) => {
-                                    (desc.vendor_id == 0x1002 && *bv != 0x1002) || l1 > *bl1
-                                }
-                            };
-                            if take {
-                                let is_uma = query_adapter_uma(adapter, l1, l0);
-                                best = Some((name, desc.vendor_id, desc.device_id, l1, l0, is_uma));
-                            }
-                        }
-                        a_release(adapter);
-                    }
-                    f_release(factory);
-                }
-            }
-            FreeLibrary(dxgi);
-        }
-    }
-
-    let (gpu_name, vendor_id, device_id, dedicated_mb, shared_mb, is_uma) =
-        best.unwrap_or_else(|| ("DirectX 12 GPU".to_owned(), 0, 0, 8192, 8192, false));
-    let is_strix_halo =
-        vendor_id == 0x1002 && (device_id == 0x1586 || gpu_name.contains("8060S") || gpu_name.contains("8050S"));
-    let (tier_label, recommended) = classify_gpu_tier(is_uma, is_strix_halo, dedicated_mb, os_ram_mb);
-
-    let arch_tag = if is_uma { "UMA Unified" } else { "Discrete VRAM" };
-    let summary_line = format!(
-        "{} ({})  |  L1 VRAM: {} MB  |  Shared L0: {} MB  |  OS RAM: {:.1} GB",
-        gpu_name,
-        arch_tag,
-        dedicated_mb,
-        shared_mb,
-        os_ram_mb as f64 / 1024.0
-    );
-    let advice_line = format!(
-        "Detected Tier: {}  •  Recommended: {}",
-        tier_label,
-        recommended.label()
-    );
-
-    let total_uma_mb = if is_uma { dedicated_mb.saturating_add(os_ram_mb) } else { 0 };
-    HardwareInfo {
-        recommended,
-        tier_label,
-        total_uma_mb,
-        summary_line,
-        advice_line,
+        Err("UAC elevation was cancelled or failed.".to_owned())
     }
 }
 
@@ -742,8 +509,12 @@ fn find_preset_file(root: &Path, filename: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn apply_preset_to_disk(root: &Path, preset: PresetId, total_uma_mb: u64) -> Result<(), String> {
-    let fname = preset.filename_for_uma(total_uma_mb);
+fn apply_preset_to_disk(
+    root: &Path,
+    preset: PresetId,
+    hw: &hw_detect::HardwareReport,
+) -> Result<(), String> {
+    let fname = preset.filename_for_uma(hw.total_uma_mb);
     let src = find_preset_file(root, fname)
         .or_else(|| find_preset_file(root, "settings-1440p-quality.ini"))
         .ok_or_else(|| format!("Preset file '{fname}' not found in presets\\."))?;
@@ -756,9 +527,16 @@ fn apply_preset_to_disk(root: &Path, preset: PresetId, total_uma_mb: u64) -> Res
     }
     fs::copy(&src, &dst_settings).map_err(|e| format!("Failed to apply {fname}: {e}"))?;
 
+    let (vendor_opts, vendor_settings) = hw_detect::vendor_and_cpu_overrides(&hw.gpu, hw.cpu_tuning);
+    if !vendor_settings.is_empty() {
+        upsert_ini_keys(&dst_settings, None, &vendor_settings)?;
+    }
+
     let opts_path = root.join("runner").join("options.ini");
     let opts_tpl = find_preset_file(root, "options.ini");
-    upsert_ini_keys(&opts_path, opts_tpl.as_deref(), preset.option_overrides())?;
+    let mut merged: Vec<(&str, &str)> = preset.option_overrides().to_vec();
+    merged.extend(vendor_opts);
+    upsert_ini_keys(&opts_path, opts_tpl.as_deref(), &merged)?;
     Ok(())
 }
 
@@ -781,7 +559,8 @@ const CHOICES_RESOLUTION: &[ChoiceMap] = &[
 ];
 
 const CHOICES_UPSCALER: &[ChoiceMap] = &[
-    ChoiceMap { value: "fsr", label: "AMD FSR Upscaling (Recommended)" },
+    ChoiceMap { value: "dlss", label: "NVIDIA DLSS (RTX GPUs)" },
+    ChoiceMap { value: "fsr", label: "AMD FSR Upscaling (All GPUs)" },
     ChoiceMap { value: "off", label: "Off (Title Built-In Upscaler)" },
 ];
 
@@ -795,13 +574,64 @@ const CHOICES_UPSCALER_MODE: &[ChoiceMap] = &[
 ];
 
 const CHOICES_FSR_VERSION: &[ChoiceMap] = &[
-    ChoiceMap { value: "3.1.6", label: "FSR 3.1.6 (Fastest on RDNA 2 / 3 / 3.5)" },
     ChoiceMap { value: "default", label: "Auto / Newest (FSR 4 on RX 9000)" },
+    ChoiceMap { value: "3.1.6", label: "FSR 3.1.6 (Fastest on RDNA 2 / 3 / 3.5)" },
 ];
 
 const CHOICES_FRAME_GEN: &[ChoiceMap] = &[
     ChoiceMap { value: "off", label: "Off (Lowest Latency / Native VRR)" },
-    ChoiceMap { value: "2x", label: "On — FSR 3.1 2x Frame Generation" },
+    ChoiceMap { value: "2x", label: "2x Frame Generation" },
+    ChoiceMap { value: "3x", label: "3x Multi-Frame Gen (RTX 50 / XeSS)" },
+    ChoiceMap { value: "4x", label: "4x Multi-Frame Gen (RTX 50 / XeSS)" },
+];
+
+const CHOICES_FRAME_GENERATOR: &[ChoiceMap] = &[
+    ChoiceMap { value: "auto", label: "Auto (DLSS-G on RTX 40/50, FSR otherwise)" },
+    ChoiceMap { value: "dlss", label: "NVIDIA DLSS-G (RTX 40 / 50)" },
+    ChoiceMap { value: "fsr", label: "AMD FSR 3.1 FG (All GPUs)" },
+    ChoiceMap { value: "xess", label: "Intel XeSS FG (via xess\\ DLLs)" },
+];
+
+const CHOICES_LOW_LATENCY: &[ChoiceMap] = &[
+    ChoiceMap { value: "off", label: "Off (Default)" },
+    ChoiceMap { value: "on", label: "NVIDIA Reflex On" },
+    ChoiceMap { value: "boost", label: "NVIDIA Reflex + Boost" },
+];
+
+const CHOICES_HUD_POS: &[ChoiceMap] = &[
+    ChoiceMap { value: "top-left", label: "Top Left" },
+    ChoiceMap { value: "top-center", label: "Top Center" },
+    ChoiceMap { value: "top-right", label: "Top Right" },
+    ChoiceMap { value: "left-center", label: "Left Centered" },
+    ChoiceMap { value: "right-center", label: "Right Centered" },
+    ChoiceMap { value: "bottom-left", label: "Bottom Left" },
+    ChoiceMap { value: "bottom-center", label: "Bottom Center" },
+    ChoiceMap { value: "bottom-right", label: "Bottom Right" },
+];
+
+const CHOICES_HUD_OPACITY: &[ChoiceMap] = &[
+    ChoiceMap { value: "75", label: "75% (Glass Default)" },
+    ChoiceMap { value: "0", label: "0% (Clear)" },
+    ChoiceMap { value: "25", label: "25%" },
+    ChoiceMap { value: "50", label: "50%" },
+    ChoiceMap { value: "85", label: "85%" },
+    ChoiceMap { value: "100", label: "100% (Opaque)" },
+];
+
+const CHOICES_CPU_CORES: &[ChoiceMap] = &[
+    ChoiceMap { value: "fast", label: "Fast (Auto Best Cores)" },
+    ChoiceMap { value: "all", label: "All Cores" },
+    ChoiceMap { value: "pcores", label: "P-Cores Only (Intel Hybrid)" },
+    ChoiceMap { value: "ccd0", label: "CCD0 Only (Ryzen Dual-CCD / X3D)" },
+    ChoiceMap { value: "ccd1", label: "CCD1 Only (Ryzen Dual-CCD)" },
+];
+
+const CHOICES_REC_THREADS: &[ChoiceMap] = &[
+    ChoiceMap { value: "default", label: "Default (8T-SQ)" },
+    ChoiceMap { value: "5", label: "5 Threads (+ Async Compute)" },
+    ChoiceMap { value: "6", label: "6 Threads" },
+    ChoiceMap { value: "7", label: "7 Threads" },
+    ChoiceMap { value: "8", label: "8 Threads" },
 ];
 
 const CHOICES_FRAME_RATE: &[ChoiceMap] = &[
@@ -891,6 +721,8 @@ const ID_CB_UPSCALER: i32 = 211;
 const ID_CB_UPMODE: i32 = 212;
 const ID_CB_FSRVER: i32 = 213;
 const ID_CB_FG: i32 = 214;
+const ID_CB_FGGEN: i32 = 217;
+const ID_CB_LATENCY: i32 = 218;
 const ID_CB_FPS: i32 = 215;
 const ID_CB_MBLUR: i32 = 216;
 
@@ -903,17 +735,23 @@ const ID_CB_GI: i32 = 225;
 const ID_CB_CONTROLS: i32 = 226;
 const ID_CB_HOLD: i32 = 227;
 const ID_CB_CARDBUDGET: i32 = 228;
+const ID_CB_HUDPOS: i32 = 229;
+const ID_CB_HUDOPACITY: i32 = 233;
+const ID_CB_CPUCORES: i32 = 234;
+const ID_CB_RECTHREADS: i32 = 235;
 
 const ID_EDIT_GAMEDIR: i32 = 230;
 const ID_BTN_BROWSE_GAME: i32 = 231;
 const ID_LBL_STATUS: i32 = 232;
 
+const ID_BTN_NVHEAP: i32 = 239;
 const ID_BTN_SAVE_LAUNCH: i32 = 240;
 const ID_BTN_SAVE: i32 = 241;
 const ID_BTN_CLOSE: i32 = 242;
 
 struct UiState {
-    hw: HardwareInfo,
+    hw: hw_detect::HardwareReport,
+    recommended: PresetId,
     root: PathBuf,
     font_regular: Hfont,
     font_bold: Hfont,
@@ -1103,7 +941,7 @@ fn populate_controls_from_disk(hwnd: Hwnd, root: &Path) {
     let settings = if settings_path.is_file() {
         parse_ini(&settings_path)
     } else if let Some(ui) = UI.get()
-        && let Some(tpl) = find_preset_file(root, ui.hw.recommended.filename_for_uma(ui.hw.total_uma_mb))
+        && let Some(tpl) = find_preset_file(root, ui.recommended.filename_for_uma(ui.hw.total_uma_mb))
     {
         parse_ini(&tpl)
     } else {
@@ -1115,10 +953,17 @@ fn populate_controls_from_disk(hwnd: Hwnd, root: &Path) {
     }
 
     select_choice(hwnd, ID_CB_RES, CHOICES_RESOLUTION, ini_val(&settings, "resolution", "1920x1080"), 3);
-    select_choice(hwnd, ID_CB_UPSCALER, CHOICES_UPSCALER, ini_val(&settings, "upscaler", "fsr"), 0);
+    select_choice(hwnd, ID_CB_UPSCALER, CHOICES_UPSCALER, ini_val(&settings, "upscaler", "fsr"), 1);
     select_choice(hwnd, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, ini_val(&settings, "upscaler_mode", "quality"), 2);
-    select_choice(hwnd, ID_CB_FSRVER, CHOICES_FSR_VERSION, ini_val(&opts, "fsr_version", "3.1.6"), 0);
+    select_choice(hwnd, ID_CB_FSRVER, CHOICES_FSR_VERSION, ini_val(&opts, "fsr_version", "default"), 0);
     select_choice(hwnd, ID_CB_FG, CHOICES_FRAME_GEN, ini_val(&settings, "frame_generation", "off"), 0);
+    let fg_gen_cur = if !matches!(ini_val(&opts, "xess_fg", "off"), "off" | "0" | "") {
+        "xess"
+    } else {
+        ini_val(&settings, "frame_generator", "auto")
+    };
+    select_choice(hwnd, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR, fg_gen_cur, 0);
+    select_choice(hwnd, ID_CB_LATENCY, CHOICES_LOW_LATENCY, ini_val(&settings, "reflex", "off"), 0);
     select_choice(hwnd, ID_CB_FPS, CHOICES_FRAME_RATE, ini_val(&settings, "frame_rate", "60"), 0);
     select_choice(hwnd, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ini_val(&settings, "motion_blur", "off"), 0);
 
@@ -1137,10 +982,14 @@ fn populate_controls_from_disk(hwnd: Hwnd, root: &Path) {
         "low" => "low",
         _ => "medium",
     };
-    select_choice(hwnd, ID_CB_SHADOWS, CHOICES_SHADOWS, shadow_val, 1);
+    select_choice(hwnd, ID_CB_SHADOWS, CHOICES_SHADOWS, shadow_val, 2);
     select_choice(hwnd, ID_CB_GI, CHOICES_GI, ini_val(&settings, "global_illumination_quality", "medium"), 0);
     select_choice(hwnd, ID_CB_CONTROLS, CHOICES_CONTROLS, ini_val(&opts, "controls", "default"), 0);
     select_choice(hwnd, ID_CB_HOLD, CHOICES_PIPELINE_HOLD, ini_val(&opts, "pipeline_hold", "all"), 0);
+    select_choice(hwnd, ID_CB_HUDPOS, CHOICES_HUD_POS, ini_val(&opts, "panel_corner", "top-left"), 0);
+    select_choice(hwnd, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY, ini_val(&opts, "panel_opacity", "75"), 0);
+    select_choice(hwnd, ID_CB_CPUCORES, CHOICES_CPU_CORES, ini_val(&opts, "cpu_cores", "fast"), 0);
+    select_choice(hwnd, ID_CB_RECTHREADS, CHOICES_REC_THREADS, ini_val(&opts, "recording_threads", "default"), 0);
 
     set_control_text(hwnd, ID_EDIT_GAMEDIR, &current_game_dir_string(root));
 }
@@ -1151,6 +1000,8 @@ fn save_controls_to_disk(hwnd: Hwnd, root: &Path, recommended: PresetId, total_u
     let upmode = read_choice(hwnd, ID_CB_UPMODE, CHOICES_UPSCALER_MODE);
     let fsr_ver = read_choice(hwnd, ID_CB_FSRVER, CHOICES_FSR_VERSION);
     let fg = read_choice(hwnd, ID_CB_FG, CHOICES_FRAME_GEN);
+    let fg_gen = read_choice(hwnd, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR);
+    let latency = read_choice(hwnd, ID_CB_LATENCY, CHOICES_LOW_LATENCY);
     let fps = read_choice(hwnd, ID_CB_FPS, CHOICES_FRAME_RATE);
     let mblur = read_choice(hwnd, ID_CB_MBLUR, CHOICES_MOTION_BLUR);
 
@@ -1163,45 +1014,55 @@ fn save_controls_to_disk(hwnd: Hwnd, root: &Path, recommended: PresetId, total_u
     let gi = read_choice(hwnd, ID_CB_GI, CHOICES_GI);
     let controls = read_choice(hwnd, ID_CB_CONTROLS, CHOICES_CONTROLS);
     let hold = read_choice(hwnd, ID_CB_HOLD, CHOICES_PIPELINE_HOLD);
+    let hud_pos = read_choice(hwnd, ID_CB_HUDPOS, CHOICES_HUD_POS);
+    let hud_opacity = read_choice(hwnd, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY);
+    let cpu_cores = read_choice(hwnd, ID_CB_CPUCORES, CHOICES_CPU_CORES);
+    let rec_threads = read_choice(hwnd, ID_CB_RECTHREADS, CHOICES_REC_THREADS);
 
     let (uma_mode, card_budget, ram_budget, alias_share, drawn_cap, purge_dxil) = match card_choice {
         "uma-auto" => ("on", "default", "default", "default", "default", "default"),
         "6144" => ("off", "6144", "12288", "on", "2048", "on"),
-        "8192" => ("off", "8192", "16384", "on", "4096", "on"),
+        "8192" => ("off", "8192", "16384", "off", "4096", "on"),
         "12288" => ("off", "12288", "16384", "off", "8192", "on"),
         "16384" => ("off", "16384", "32768", "off", "16384", "default"),
         _ => ("default", "default", "default", "default", "default", "default"),
     };
 
-    let (grass_lod, grass_sh, part_sh, mirror_q) = match shadows {
-        "low" => ("0.5", "low", "off", "low"),
-        "medium" => ("0.75", "low", "off", "low"),
-        _ => ("default", "default", "default", "medium"),
+    let (settings_fg_gen, xess_fg_opt) = match fg_gen {
+        "xess" => (
+            "fsr",
+            match fg {
+                "2x" => "2",
+                "3x" => "3",
+                "4x" => "4",
+                _ => "off",
+            },
+        ),
+        "dlss" => ("dlss", "off"),
+        "fsr" => ("fsr", "off"),
+        _ => ("default", "off"),
     };
 
     let settings_path = root.join("runner").join("data").join("7952987A").join("settings.ini");
     let settings_tpl = find_preset_file(root, recommended.filename_for_uma(total_uma_mb));
-    upsert_ini_keys(
-        &settings_path,
-        settings_tpl.as_deref(),
-        &[
-            ("resolution", res),
-            ("upscaler", upscaler),
-            ("upscaler_mode", upmode),
-            ("frame_generation", fg),
-            ("frame_rate", fps),
-            ("motion_blur", mblur),
-            ("texture_detail", tex_detail),
-            ("directional_shadow_quality", shadows),
-            ("local_shadow_quality", shadows),
-            ("grass_lod", grass_lod),
-            ("shadow_grass_shadows", grass_sh),
-            ("shadow_particle_shadows", part_sh),
-            ("mirror_quality", mirror_q),
-            ("global_illumination_quality", gi),
-            ("antilag2", "off"),
-        ],
-    )?;
+    let mut s_updates = vec![
+        ("resolution", res),
+        ("upscaler", upscaler),
+        ("upscaler_mode", upmode),
+        ("frame_generation", fg),
+        ("reflex", latency),
+        ("frame_rate", fps),
+        ("motion_blur", mblur),
+        ("texture_detail", tex_detail),
+        ("directional_shadow_quality", shadows),
+        ("local_shadow_quality", shadows),
+        ("global_illumination_quality", gi),
+        ("antilag2", "off"),
+    ];
+    if settings_fg_gen != "default" {
+        s_updates.push(("frame_generator", settings_fg_gen));
+    }
+    upsert_ini_keys(&settings_path, settings_tpl.as_deref(), &s_updates)?;
 
     let opts_path = root.join("runner").join("options.ini");
     let opts_tpl = find_preset_file(root, "options.ini");
@@ -1214,6 +1075,7 @@ fn save_controls_to_disk(hwnd: Hwnd, root: &Path, recommended: PresetId, total_u
             ("card_budget", card_budget),
             ("ram_budget", ram_budget),
             ("fsr_version", fsr_ver),
+            ("xess_fg", xess_fg_opt),
             ("stream_budget", stream_budget),
             ("kept_mips_mb", kept_mips),
             ("alias_share", alias_share),
@@ -1221,6 +1083,10 @@ fn save_controls_to_disk(hwnd: Hwnd, root: &Path, recommended: PresetId, total_u
             ("purge_dxil", purge_dxil),
             ("controls", controls),
             ("pipeline_hold", hold),
+            ("panel_corner", hud_pos),
+            ("panel_opacity", hud_opacity),
+            ("cpu_cores", cpu_cores),
+            ("recording_threads", rec_threads),
             ("fg_proxy", "off"),
             ("antilag2", "off"),
         ],
@@ -1255,98 +1121,114 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let hinst = unsafe { GetModuleHandleW(null()) };
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v2.13.0 — Game Setup",
+                    hwnd, hinst, "STATIC", "TEQUILA v3.0.0 — Game Setup",
                     SS_NOPREFIX, 0, 16, 10, 740, 26, 0, ui.font_title,
                 );
 
                 // Hardware info box
-                make_child(hwnd, hinst, "BUTTON", "Detected GPU & Memory Tier", BS_GROUPBOX, 0, 14, 40, 746, 66, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 26, 58, 722, 20, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.advice_line, SS_NOPREFIX, 0, 26, 80, 722, 20, 0, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "Detected GPU, CPU & Memory Tier", BS_GROUPBOX, 0, 14, 38, 746, 80, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 26, 56, 722, 18, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 26, 76, 722, 18, 0, ui.font_regular);
+                let hw_note = ui.hw.warning_line.as_deref().unwrap_or(&ui.hw.advice_line);
+                make_child(hwnd, hinst, "STATIC", hw_note, SS_NOPREFIX, 0, 26, 95, 722, 18, 0, ui.font_regular);
 
                 // Quick Preset Bar
-                make_child(hwnd, hinst, "STATIC", "Hardware Preset:", SS_NOPREFIX, 0, 16, 118, 112, 20, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", "Hardware Preset:", SS_NOPREFIX, 0, 16, 130, 112, 20, 0, ui.font_bold);
                 let cb_preset = make_child(
                     hwnd, hinst, "COMBOBOX", "",
                     WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
-                    132, 114, 492, 220, ID_COMBO_PRESET, ui.font_regular,
+                    132, 126, 492, 220, ID_COMBO_PRESET, ui.font_regular,
                 );
                 for p in PresetId::ALL {
                     let w = to_wide(p.label());
                     SendMessageW(cb_preset, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
                 }
-                SendMessageW(cb_preset, CB_SETCURSEL, ui.hw.recommended.index(), 0);
+                SendMessageW(cb_preset, CB_SETCURSEL, ui.recommended.index(), 0);
                 make_child(
                     hwnd, hinst, "BUTTON", "Apply Preset",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    632, 113, 126, 26, ID_BTN_APPLY_PRESET, ui.font_bold,
+                    632, 125, 126, 26, ID_BTN_APPLY_PRESET, ui.font_bold,
                 );
 
-                // Left Group: Display & Upscaling
-                make_child(hwnd, hinst, "BUTTON", "Display & Upscaling", BS_GROUPBOX, 0, 14, 146, 366, 290, 0, ui.font_bold);
+                // Left Group: Display, Upscaling & Overlay
+                make_child(hwnd, hinst, "BUTTON", "Display, Upscaling & HUD Overlay", BS_GROUPBOX, 0, 14, 158, 366, 396, 0, ui.font_bold);
                 let lx = 24;
                 let lw = 116;
                 let cw = 224;
-                make_labeled_combo(hwnd, hinst, "Resolution:", lx, 168, lw, cw, ID_CB_RES, CHOICES_RESOLUTION, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Upscaler:", lx, 202, lw, cw, ID_CB_UPSCALER, CHOICES_UPSCALER, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "FSR Mode:", lx, 236, lw, cw, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "FSR Version:", lx, 270, lw, cw, ID_CB_FSRVER, CHOICES_FSR_VERSION, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Frame Gen:", lx, 304, lw, cw, ID_CB_FG, CHOICES_FRAME_GEN, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "FPS Cap:", lx, 338, lw, cw, ID_CB_FPS, CHOICES_FRAME_RATE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Motion Blur:", lx, 372, lw, cw, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Input Mode:", lx, 404, lw, cw, ID_CB_CONTROLS, CHOICES_CONTROLS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Resolution:", lx, 180, lw, cw, ID_CB_RES, CHOICES_RESOLUTION, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Upscaler:", lx, 212, lw, cw, ID_CB_UPSCALER, CHOICES_UPSCALER, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Upscaler Mode:", lx, 244, lw, cw, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "FSR Version:", lx, 276, lw, cw, ID_CB_FSRVER, CHOICES_FSR_VERSION, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Frame Gen:", lx, 308, lw, cw, ID_CB_FG, CHOICES_FRAME_GEN, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Frame Generator:", lx, 340, lw, cw, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Low Latency:", lx, 372, lw, cw, ID_CB_LATENCY, CHOICES_LOW_LATENCY, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "FPS Cap:", lx, 404, lw, cw, ID_CB_FPS, CHOICES_FRAME_RATE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Motion Blur:", lx, 436, lw, cw, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "HUD Position:", lx, 468, lw, cw, ID_CB_HUDPOS, CHOICES_HUD_POS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "HUD Opacity:", lx, 500, lw, cw, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY, ui.font_regular);
 
-                // Right Group: GPU Memory, Visuals & Startup
-                make_child(hwnd, hinst, "BUTTON", "VRAM Budget, Visuals & Startup", BS_GROUPBOX, 0, 390, 146, 370, 290, 0, ui.font_bold);
+                // Right Group: Memory, Visuals, CPU & Startup
+                make_child(hwnd, hinst, "BUTTON", "VRAM Budget, Visuals & CPU Tuning", BS_GROUPBOX, 0, 390, 158, 370, 396, 0, ui.font_bold);
                 let rx = 400;
                 let rlw = 116;
                 let rcw = 228;
-                make_labeled_combo(hwnd, hinst, "VRAM / UMA Limit:", rx, 168, rlw, rcw, ID_CB_CARDBUDGET, CHOICES_CARD_BUDGET, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Console Mode:", rx, 202, rlw, rcw, ID_CB_CONSOLE, CHOICES_CONSOLE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Texture Detail:", rx, 236, rlw, rcw, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Stream Budget:", rx, 270, rlw, rcw, ID_CB_STREAM, CHOICES_STREAM_BUDGET, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Kept Mip Cache:", rx, 304, rlw, rcw, ID_CB_MIPS, CHOICES_KEPT_MIPS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Shadows & Grass:", rx, 338, rlw, rcw, ID_CB_SHADOWS, CHOICES_SHADOWS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "VRAM / UMA Limit:", rx, 180, rlw, rcw, ID_CB_CARDBUDGET, CHOICES_CARD_BUDGET, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Console Mode:", rx, 212, rlw, rcw, ID_CB_CONSOLE, CHOICES_CONSOLE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Texture Detail:", rx, 244, rlw, rcw, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Stream Budget:", rx, 276, rlw, rcw, ID_CB_STREAM, CHOICES_STREAM_BUDGET, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Kept Mip Cache:", rx, 308, rlw, rcw, ID_CB_MIPS, CHOICES_KEPT_MIPS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Shadow Quality:", rx, 340, rlw, rcw, ID_CB_SHADOWS, CHOICES_SHADOWS, ui.font_regular);
                 make_labeled_combo(hwnd, hinst, "Global Illum.:", rx, 372, rlw, rcw, ID_CB_GI, CHOICES_GI, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Shader Startup:", rx, 404, rlw, rcw, ID_CB_HOLD, CHOICES_PIPELINE_HOLD, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Input Mode:", rx, 404, rlw, rcw, ID_CB_CONTROLS, CHOICES_CONTROLS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Shader Startup:", rx, 436, rlw, rcw, ID_CB_HOLD, CHOICES_PIPELINE_HOLD, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "CPU Affinity:", rx, 468, rlw, rcw, ID_CB_CPUCORES, CHOICES_CPU_CORES, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Rec. Threads:", rx, 500, rlw, rcw, ID_CB_RECTHREADS, CHOICES_REC_THREADS, ui.font_regular);
 
                 // Game folder path
                 make_child(
                     hwnd, hinst, "STATIC", "Game Folder (contains game_scarlett_master.exe):",
-                    SS_NOPREFIX, 0, 16, 446, 340, 20, 0, ui.font_bold,
+                    SS_NOPREFIX, 0, 16, 562, 340, 20, 0, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "EDIT", "",
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                    16, 468, 636, 26, ID_EDIT_GAMEDIR, ui.font_regular,
+                    16, 584, 636, 26, ID_EDIT_GAMEDIR, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Browse...",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    660, 467, 98, 28, ID_BTN_BROWSE_GAME, ui.font_regular,
+                    660, 583, 98, 28, ID_BTN_BROWSE_GAME, ui.font_regular,
                 );
 
                 // Status & bottom buttons
                 make_child(
                     hwnd, hinst, "STATIC",
                     "Current options loaded from runner\\options.ini and runner\\data\\7952987A\\settings.ini.",
-                    SS_NOPREFIX, 0, 16, 506, 742, 20, ID_LBL_STATUS, ui.font_regular,
+                    SS_NOPREFIX, 0, 16, 620, 742, 20, ID_LBL_STATUS, ui.font_regular,
                 );
+
+                if ui.hw.gpu.vendor.is_nvidia() {
+                    make_child(
+                        hwnd, hinst, "BUTTON", "Set NVIDIA 2 GB Heap",
+                        WS_TABSTOP | BS_PUSHBUTTON, 0,
+                        16, 648, 178, 34, ID_BTN_NVHEAP, ui.font_bold,
+                    );
+                }
 
                 make_child(
                     hwnd, hinst, "BUTTON", "Save & Launch Game",
                     WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
-                    382, 534, 166, 34, ID_BTN_SAVE_LAUNCH, ui.font_bold,
+                    382, 648, 166, 34, ID_BTN_SAVE_LAUNCH, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Save Options",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    556, 534, 110, 34, ID_BTN_SAVE, ui.font_bold,
+                    556, 648, 110, 34, ID_BTN_SAVE, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Close",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    674, 534, 84, 34, ID_BTN_CLOSE, ui.font_regular,
+                    674, 648, 84, 34, ID_BTN_CLOSE, ui.font_regular,
                 );
 
                 populate_controls_from_disk(hwnd, &ui.root);
@@ -1370,18 +1252,32 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         set_control_text(hwnd, ID_EDIT_GAMEDIR, &p.to_string_lossy());
                     }
                 }
+                ID_BTN_NVHEAP => {
+                    match launch_nv_profile_uac(&ui.root) {
+                        Ok(()) => set_control_text(
+                            hwnd,
+                            ID_LBL_STATUS,
+                            "Requested Admin UAC for NVIDIA 2 GB shader heap profile (nv-profile --mb 2048).",
+                        ),
+                        Err(e) => {
+                            let m = to_wide(&e);
+                            let t = to_wide("TEQUILA Game Setup");
+                            unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
+                        }
+                    }
+                }
                 ID_BTN_APPLY_PRESET => {
                     let cb = unsafe { GetDlgItem(hwnd, ID_COMBO_PRESET) };
                     let sel = unsafe { SendMessageW(cb, CB_GETCURSEL, 0, 0) };
-                    let idx = if sel < 0 { ui.hw.recommended.index() } else { sel as usize };
-                    let preset = PresetId::ALL.get(idx).copied().unwrap_or(ui.hw.recommended);
-                    match apply_preset_to_disk(&ui.root, preset, ui.hw.total_uma_mb) {
+                    let idx = if sel < 0 { ui.recommended.index() } else { sel as usize };
+                    let preset = PresetId::ALL.get(idx).copied().unwrap_or(ui.recommended);
+                    match apply_preset_to_disk(&ui.root, preset, &ui.hw) {
                         Ok(()) => {
                             populate_controls_from_disk(hwnd, &ui.root);
                             set_control_text(
                                 hwnd,
                                 ID_LBL_STATUS,
-                                &format!("Applied preset: {} (you can customize individual fields below).", preset.label()),
+                                &format!("Applied preset: {} + {} tuning.", preset.label(), ui.hw.gpu.vendor.arch_label()),
                             );
                         }
                         Err(e) => {
@@ -1392,7 +1288,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     }
                 }
                 ID_BTN_SAVE => {
-                    match save_controls_to_disk(hwnd, &ui.root, ui.hw.recommended, ui.hw.total_uma_mb) {
+                    match save_controls_to_disk(hwnd, &ui.root, ui.recommended, ui.hw.total_uma_mb) {
                         Ok(()) => {
                             set_control_text(hwnd, ID_LBL_STATUS, "Saved options to runner\\options.ini and settings.ini.");
                             let m = to_wide("Game options saved successfully!");
@@ -1407,7 +1303,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     }
                 }
                 ID_BTN_SAVE_LAUNCH => {
-                    match save_controls_to_disk(hwnd, &ui.root, ui.hw.recommended, ui.hw.total_uma_mb) {
+                    match save_controls_to_disk(hwnd, &ui.root, ui.recommended, ui.hw.total_uma_mb) {
                         Ok(()) => {
                             let launcher = ui.root.join("launch.exe");
                             if !launcher.is_file() {
@@ -1449,7 +1345,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
     }
 }
 
-fn run_gui(hw: HardwareInfo, root: PathBuf) -> i32 {
+fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
+    let recommended = preset_from_tier(hw.tier);
     unsafe {
         let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
         let face = to_wide("Segoe UI");
@@ -1459,6 +1356,7 @@ fn run_gui(hw: HardwareInfo, root: PathBuf) -> i32 {
 
         let _ = UI.set(UiState {
             hw,
+            recommended,
             root,
             font_regular,
             font_bold,
@@ -1484,7 +1382,7 @@ fn run_gui(hw: HardwareInfo, root: PathBuf) -> i32 {
         RegisterClassExW(&wc);
 
         let win_w = 788;
-        let win_h = 616;
+        let win_h = 730;
         let mut wa = Rect::default();
         let (x, y) = if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) != 0 {
             let ww = wa.right - wa.left;
@@ -1496,7 +1394,7 @@ fn run_gui(hw: HardwareInfo, root: PathBuf) -> i32 {
             (((sx - win_w) / 2).max(20), ((sy - win_h) / 2).max(20))
         };
 
-        let title = to_wide("TEQUILA v2.13.0 — Game Setup");
+        let title = to_wide("TEQUILA v3.0.0 — Game Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1536,7 +1434,8 @@ fn attach_cli_console() {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let hw = detect_hardware();
+    let hw = hw_detect::detect_hardware();
+    let recommended = preset_from_tier(hw.tier);
     let root = resolve_root();
 
     if args.is_empty() {
@@ -1549,8 +1448,13 @@ fn main() {
         match args[i].as_str() {
             "--probe" => {
                 println!("{}", hw.summary_line);
-                println!("Tier: {}", hw.tier_label);
-                println!("Recommended: {}", hw.recommended.label());
+                println!("{}", hw.cpu_line);
+                println!("Tier: {}", hw.tier.label());
+                println!("Vendor: {} | DXR 1.1: {} | Enhanced Barriers: {}", hw.gpu.vendor.arch_label(), hw.gpu.dxr_11, hw.gpu.enhanced_barriers);
+                println!("Recommended: {}", recommended.label());
+                if let Some(w) = &hw.warning_line {
+                    println!("WARNING: {w}");
+                }
                 std::process::exit(0);
             }
             "--apply-preset" => {
@@ -1559,11 +1463,11 @@ fn main() {
                     eprintln!("Error: --apply-preset requires a preset name (auto, uma-auto, 6gb, 8gb, 8gb-quality, 12gb, 16gb, 4k)");
                     std::process::exit(2);
                 };
-                let Some(p) = PresetId::parse_cli(val, hw.recommended) else {
+                let Some(p) = PresetId::parse_cli(val, recommended) else {
                     eprintln!("Error: unknown preset '{val}'");
                     std::process::exit(2);
                 };
-                match apply_preset_to_disk(&root, p, hw.total_uma_mb) {
+                match apply_preset_to_disk(&root, p, &hw) {
                     Ok(()) => {
                         println!("Applied preset: {}", p.label());
                         std::process::exit(0);
@@ -1575,10 +1479,10 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("GameSetup.exe — Pre-Launch Game & Memory Configurator for TEQUILA");
+                println!("GameSetup.exe v3.0.0 — Pre-Launch Game & Memory Configurator for TEQUILA");
                 println!("Run with no arguments to open the GUI.");
                 println!("CLI flags:");
-                println!("  --probe                  Print detected GPU memory tier & recommended preset");
+                println!("  --probe                  Print detected GPU/CPU tier & recommended preset");
                 println!("  --apply-preset <preset>  Apply auto|uma-auto|6gb|8gb|8gb-quality|12gb|16gb|4k");
                 std::process::exit(0);
             }

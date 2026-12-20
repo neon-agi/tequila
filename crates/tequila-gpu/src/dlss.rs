@@ -702,8 +702,14 @@ pub fn prepare() -> Result<String, String> {
         log_level: u32::from(log),
         other_sinks_off: false,
     }));
-    // NGX writes its own files (logs) under this folder.
-    let data = wide(&std::env::temp_dir().to_string_lossy());
+    // NGX writes its own files (logs/data) inside TEQUILA_CACHE_DIR\ngx when set
+    // to keep the entire runtime self-contained inside the install folder.
+    let ngx_dir = std::env::var_os("TEQUILA_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| std::path::PathBuf::from(d).join("ngx"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&ngx_dir);
+    let data = wide(&ngx_dir.to_string_lossy());
     // A project identifier of ours (GUID form), engine "custom".
     const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
     // SAFETY: the export, with terminated strings, the live host device and

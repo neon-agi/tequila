@@ -264,13 +264,15 @@ pub(crate) fn show_ready_in_corner(picture: Picture, inset: u32, output: (u32, u
 /// applying aspect squeeze and returning `(Picture, inset)` ready for
 /// [`show_ready_in_corner`].
 pub(crate) fn rasterize_corner_panel(panel: &Panel, width: u32, height: u32) -> Option<(Picture, u32)> {
-    let look = Look::corner(copy::corner_scale(height));
+    let mut look = Look::corner(copy::corner_scale(height));
+    look.border = true;
     let (w, h) = size(panel, &look);
     (look.px(w + 2 * copy::CORNER_INSET) <= width && look.px(h + 2 * copy::CORNER_INSET) <= height)
         .then_some(())?;
     let sq = squeeze_of(width, height);
     let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-    let pic = squeeze(raster(panel, look), fx, fy);
+    let alpha = (panels::opacity() * 0.88).clamp(0.0, 0.94);
+    let pic = squeeze(raster_styled(panel, look, alpha, panels::background(), px_radius(look, 8)), fx, fy);
     Some((pic, look.px(copy::CORNER_INSET)))
 }
 
@@ -343,12 +345,29 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [12, 15, 22];
-const BORDER: [u8; 3] = [78, 66, 48];
-const TITLE_BAND: [u8; 3] = [20, 26, 38];
-const SELECTED_BAND: [u8; 3] = [38, 48, 68];
-const RULE: [u8; 3] = [42, 50, 66];
+const BACKGROUND: [u8; 3] = [10, 14, 22];
+const BORDER: [u8; 3] = [118, 142, 176];
+const ACCENT: [u8; 3] = [245, 180, 68];
+const TITLE_BAND: [u8; 3] = [18, 25, 39];
+const SELECTED_BAND: [u8; 3] = [38, 62, 94];
+const RULE: [u8; 3] = [92, 112, 142];
 const MARK: [u8; 3] = [238, 241, 246];
+
+/// Signed distance to a rounded rectangle centered in `[0, w] x [0, h]`.
+fn rounded_rect_alpha(x: u32, y: u32, w: u32, h: u32, r: f32) -> f32 {
+    if r <= 0.0 || w == 0 || h == 0 {
+        return 1.0;
+    }
+    let px = x as f32 + 0.5;
+    let py = y as f32 + 0.5;
+    let wf = w as f32;
+    let hf = h as f32;
+    let r = r.min(wf * 0.5).min(hf * 0.5);
+    let dx = (px - wf * 0.5).abs() - (wf * 0.5 - r);
+    let dy = (py - hf * 0.5).abs() - (hf * 0.5 - r);
+    let outside = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+    (0.5 - outside).clamp(0.0, 1.0)
+}
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
@@ -413,51 +432,117 @@ pub(crate) struct Picture {
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
 fn raster(panel: &Panel, look: Look) -> Picture {
+    raster_styled(panel, look, 0.82, panels::background(), px_radius(look, 10))
+}
+
+fn px_radius(look: Look, base: u32) -> f32 {
+    (base as f32 * look.scale).max(4.0)
+}
+
+fn raster_styled(panel: &Panel, look: Look, bg_opacity: f32, tint: [[f32; 3]; 4], radius: f32) -> Picture {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
-    let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
+    let mut rgba: Vec<[u8; 4]> = Vec::with_capacity((width * height) as usize);
+    let base_alpha = (bg_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let border_w = one as f32;
+    let wf = width.saturating_sub(1).max(1) as f32;
+    let hf = height.saturating_sub(1).max(1) as f32;
+
+    for y in 0..height {
+        let fy = y as f32 / hf;
+        let left_c = [
+            tint[0][0] + (tint[2][0] - tint[0][0]) * fy,
+            tint[0][1] + (tint[2][1] - tint[0][1]) * fy,
+            tint[0][2] + (tint[2][2] - tint[0][2]) * fy,
+        ];
+        let right_c = [
+            tint[1][0] + (tint[3][0] - tint[1][0]) * fy,
+            tint[1][1] + (tint[3][1] - tint[1][1]) * fy,
+            tint[1][2] + (tint[3][2] - tint[1][2]) * fy,
+        ];
+        for x in 0..width {
+            let fx = x as f32 / wf;
+            let cov = rounded_rect_alpha(x, y, width, height, radius);
+            let bg = [
+                (left_c[0] + (right_c[0] - left_c[0]) * fx).round().clamp(0.0, 255.0) as u8,
+                (left_c[1] + (right_c[1] - left_c[1]) * fx).round().clamp(0.0, 255.0) as u8,
+                (left_c[2] + (right_c[2] - left_c[2]) * fx).round().clamp(0.0, 255.0) as u8,
+            ];
+            let at = (y * width + x) as usize;
+            pixels[at] = bg;
+            if cov <= 0.0 {
+                rgba.push([0, 0, 0, 0]);
+                continue;
+            }
+            let dx_edge = (x as f32 + 0.5).min(width as f32 - (x as f32 + 0.5));
+            let dy_edge = (y as f32 + 0.5).min(height as f32 - (y as f32 + 0.5));
+            let near_edge = dx_edge <= border_w + 0.25 || dy_edge <= border_w + 0.25 || cov < 0.99;
+            let mut rgb = bg;
+            let mut a = (f32::from(base_alpha) * cov).round().clamp(0.0, 255.0) as u8;
+            if near_edge && look.border {
+                let ba = 0.45f32;
+                rgb = std::array::from_fn(|n| {
+                    (f32::from(bg[n]) * (1.0 - ba) + f32::from(BORDER[n]) * ba).round() as u8
+                });
+                a = a.max((170.0 * cov).round().clamp(0.0, 255.0) as u8);
+            }
+            rgba.push([rgb[0], rgb[1], rgb[2], a]);
+        }
+    }
+
+    let mut blend_rect = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3], alpha: f32| {
         let (x0, x1) = (x0.min(width), x1.min(width));
+        let alpha_u8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         for y in y0..y1.min(height) {
-            let row = (y * width) as usize;
-            if x0 < x1 {
-                pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+            for x in x0..x1 {
+                let at = (y * width + x) as usize;
+                let dst = rgba[at];
+                if dst[3] == 0 {
+                    continue;
+                }
+                let rgb = if alpha >= 1.0 {
+                    colour
+                } else {
+                    std::array::from_fn(|n| {
+                        (f32::from(dst[n]) * (1.0 - alpha) + f32::from(colour[n]) * alpha).round() as u8
+                    })
+                };
+                pixels[at] = rgb;
+                rgba[at] = [rgb[0], rgb[1], rgb[2], if alpha >= 1.0 { 255 } else { dst[3].max(alpha_u8) }];
             }
         }
     };
-    if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
-    }
     let mut y = top(panel, &look);
-    // Text, drawn once the bands are down: column, top before scaling, the
-    // glyphs' size (1, or 2 for a head row's first span), text, colour.
     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                blend_rect(one, y0, width - one, y1, TITLE_BAND, 0.55);
+                blend_rect(px(look.margin / 2), y0, width - px(look.margin / 2), y0 + px(2).max(1), ACCENT, 1.0);
+            }
+            Band::Selected => {
+                let pad_x = px(look.margin / 2);
+                blend_rect(pad_x, y0 + one, width - pad_x, y1.saturating_sub(one), SELECTED_BAND, 0.72);
+                blend_rect(pad_x, y0 + one, pad_x + px(3).max(2), y1.saturating_sub(one), ACCENT, 1.0);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
+                blend_rect(px(look.margin), line, width - px(look.margin), line + one, RULE, 0.45);
             }
             Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
-                // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
+                blend_rect(px(left), px(base), px(right), y1, RULE, 0.50);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
                     let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
+                    blend_rect(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of), 1.0);
                     x += 3;
                 }
                 y += rh;
@@ -467,26 +552,23 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, RULE);
+                blend_rect(left, top, right, bottom, RULE, 0.45);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    fill(along(at), top, along(next), bottom, colour);
+                    blend_rect(along(at), top, along(next), bottom, colour, 1.0);
                     at = next;
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(x, y0, x + one, y1, MARK);
+                    blend_rect(x, y0, x + one, y1, MARK, 1.0);
                 }
                 y += rh;
                 continue;
             }
             Band::Plain | Band::Head => {}
         }
-        // Glyphs sit in the middle of their row. In a head row the first
-        // span's are twice the size and the others stand on its baseline (a
-        // glyph's is 14 of its 18 rows down).
         let head = row.band == Band::Head;
         let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
         for (n, span) in row.spans.iter().enumerate() {
@@ -514,7 +596,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             if c.is_ascii() {
                 let glyph = font::glyph(c);
                 let left = look.margin + col * CELL_W + big;
-                // The picture's pixels for one of the glyph's.
                 let k = look.scale * big as f32;
                 let (x0, y0) = (px(left), px(top));
                 let x1 = px(left + glyph[0].len() as u32 * big).min(width);
@@ -536,9 +617,14 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                         if cover > 0.0 {
                             let at = (y * width + x) as usize;
                             let under = pixels[at];
-                            pixels[at] = std::array::from_fn(|n| {
+                            let rgb = std::array::from_fn(|n| {
                                 (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
                             });
+                            pixels[at] = rgb;
+                            let out_a = (f32::from(rgba[at][3]) + (255.0 - f32::from(rgba[at][3])) * cover)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgba[at] = [rgb[0], rgb[1], rgb[2], out_a];
                         }
                     }
                 }
@@ -559,10 +645,15 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                                 let cover = f32::from(alpha) / 255.0;
                                 let at = (y * width + x) as usize;
                                 let under = pixels[at];
-                                pixels[at] = std::array::from_fn(|n| {
+                                let rgb = std::array::from_fn(|n| {
                                     (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
                                         as u8
                                 });
+                                pixels[at] = rgb;
+                                let out_a = (f32::from(rgba[at][3]) + (255.0 - f32::from(rgba[at][3])) * cover)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                rgba[at] = [rgb[0], rgb[1], rgb[2], out_a];
                             }
                         }
                     }
@@ -575,7 +666,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         width,
         height,
         pixels,
-        rgba: None,
+        rgba: Some(rgba),
     }
 }
 
@@ -1381,10 +1472,19 @@ mod copy {
                     (raster(panel, Look::menu(s)), 0)
                 }
                 Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
+                    let mut look = Look::corner(corner_scale(height));
+                    look.border = true;
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
+                    let alpha = if place == Place::Top {
+                        0.82
+                    } else {
+                        (super::panels::opacity() * 0.88).clamp(0.0, 0.94)
+                    };
+                    (
+                        super::raster_styled(panel, look, alpha, super::panels::background(), super::px_radius(look, 8)),
+                        look.px(CORNER_INSET),
+                    )
                 }
             };
             Some((squeeze(picture, fx, fy), inset))
@@ -1505,7 +1605,7 @@ mod copy {
                     (((width - f.Width) / 2, (height - f.Height) / 2), (f.Width, f.Height))
                 }
             }
-            Place::Top => (((width - f.Width) / 2, (height - f.Height) / 2), (f.Width, f.Height)),
+            Place::Top => (((width - f.Width) / 2, (14 * height).div_ceil(941)), (f.Width, f.Height)),
         };
         super::blend::draw(
             host,

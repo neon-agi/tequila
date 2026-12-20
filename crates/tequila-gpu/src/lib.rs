@@ -34,6 +34,7 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 mod copyheaps;
+mod directslab;
 mod residency;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -103,6 +104,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+pub mod run_info;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -124,6 +126,7 @@ mod texlevels;
 mod texture;
 mod titleviews;
 pub mod planes;
+pub mod presentmon;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
@@ -136,7 +139,7 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message,
-    is_amd, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message,
+    is_amd, is_intel, is_nvidia, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message,
     on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};

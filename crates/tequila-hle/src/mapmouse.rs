@@ -324,7 +324,7 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
 /// F10 menu is closed).
 pub fn is_map_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || crate::settings::is_open() {
+    if base == 0 || crate::settings::is_open() || crate::run_menu::is_open() {
         return false;
     }
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
@@ -397,7 +397,7 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    if crate::settings::is_open() || crate::run_menu::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.

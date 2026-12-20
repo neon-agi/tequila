@@ -34,6 +34,17 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_DRAWS: AtomicU32 = AtomicU32::new(0);
+
+/// Records the average draws/frame from the most recent present telemetry window.
+pub fn set_last_draws(draws: u32) {
+    LAST_DRAWS.store(draws, Ordering::Relaxed);
+}
+
+/// Returns the average draws/frame from the most recent present telemetry window.
+pub fn last_draws() -> u32 {
+    LAST_DRAWS.load(Ordering::Relaxed)
+}
 /// Per event kind (`ORIGIN`, `VBLANK`, `FLIP`): when the last blocking wait
 /// ended, for [`even_pacing`]. Kept per kind so a blocking `FLIP` wait and an
 /// `ORIGIN` wait never overwrite one another's schedule anchor.
@@ -320,10 +331,154 @@ pub(crate) extern "system" fn statistics(
     S_OK
 }
 
+// ------------------------------------------------------------ Adaptive Title-Frame GPU Pacer
+// Pure-D3D12 PengVIn-style alternative to AMD Anti-Lag 2: sleeps briefly at the
+// start of `ingame_ticking` (never inside `Present`) when the GPU already has a
+// frame in flight, keeping GPU queue lead short without starving 1440p or calling
+// `amdxc64` Anti-Lag 2 APIs.
+
+struct PacerState {
+    gpu_ewma_ms: f64,
+    cpu_lead_ewma_ms: f64,
+    in_flight: u32,
+    last_tick: Option<Instant>,
+    last_present_submit: Option<Instant>,
+}
+
+impl Default for PacerState {
+    fn default() -> Self {
+        Self {
+            gpu_ewma_ms: 0.0,
+            cpu_lead_ewma_ms: 6.0,
+            in_flight: 0,
+            last_tick: None,
+            last_present_submit: None,
+        }
+    }
+}
+
+static PACER: std::sync::OnceLock<(std::sync::Mutex<PacerState>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+fn pacer() -> &'static (std::sync::Mutex<PacerState>, std::sync::Condvar) {
+    PACER.get_or_init(|| (std::sync::Mutex::new(PacerState::default()), std::sync::Condvar::new()))
+}
+
+/// Pure function computing how long the update thread should sleep before starting
+/// the next simulation tick (in milliseconds). Clamped to `[0.0, 12.0]` with a
+/// generous `6.0 ms` safety cushion so the GPU is never starved at 1440p.
+#[inline]
+pub(crate) fn compute_pacer_sleep_ms(
+    enabled: bool,
+    fg_or_antilag_active: bool,
+    in_flight: u32,
+    gpu_ewma_ms: f64,
+    cpu_lead_ewma_ms: f64,
+    elapsed_since_submit_ms: f64,
+) -> f64 {
+    if !enabled || fg_or_antilag_active || in_flight == 0 || gpu_ewma_ms < 4.0 {
+        return 0.0;
+    }
+    let remaining = (gpu_ewma_ms - elapsed_since_submit_ms).max(0.0);
+    // Keep at least one 6 ms cushion ahead of GPU drain so 1440p stays saturated.
+    (remaining - cpu_lead_ewma_ms.max(0.0) - 6.0).clamp(0.0, 12.0)
+}
+
+/// Called when a frame's present copy submission is sent to the graphics queue.
+pub(crate) fn pacer_on_present_submit(in_flight: u32) {
+    if !crate::perf_flags::opt_gpu_pacer() {
+        return;
+    }
+    let now = Instant::now();
+    let (lock, _) = pacer();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.in_flight = in_flight;
+    if let Some(tick) = s.last_tick.take() {
+        let lead_ms = now.duration_since(tick).as_secs_f64() * 1000.0;
+        if lead_ms.is_finite() && lead_ms > 0.5 && lead_ms < 100.0 {
+            s.cpu_lead_ewma_ms = s.cpu_lead_ewma_ms * 0.85 + lead_ms * 0.15;
+        }
+    }
+    s.last_present_submit = Some(now);
+}
+
+/// Called from `presents_landed` when a presented frame finishes on the GPU.
+pub(crate) fn pacer_on_gpu_frame_done(in_flight_after: u32, gpu_ms: f64) {
+    if !crate::perf_flags::opt_gpu_pacer() {
+        return;
+    }
+    let (lock, cv) = pacer();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.in_flight = in_flight_after;
+    if gpu_ms.is_finite() && gpu_ms >= 2.0 && gpu_ms < 250.0 {
+        if s.gpu_ewma_ms <= 0.0 {
+            s.gpu_ewma_ms = gpu_ms;
+        } else {
+            s.gpu_ewma_ms = s.gpu_ewma_ms * 0.85 + gpu_ms * 0.15;
+        }
+    }
+    cv.notify_all();
+}
+
+/// Called right before `ingame_ticking` reads input (when FG & Anti-Lag 2 are off).
+pub(crate) fn pacer_tick_start(fg_or_antilag_active: bool) {
+    if !crate::perf_flags::opt_gpu_pacer() || fg_or_antilag_active {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let (lock, cv) = pacer();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let elapsed_ms = s
+        .last_present_submit
+        .map_or(f64::INFINITY, |t| now.duration_since(t).as_secs_f64() * 1000.0);
+    let sleep_ms = compute_pacer_sleep_ms(
+        true,
+        false,
+        s.in_flight,
+        s.gpu_ewma_ms,
+        s.cpu_lead_ewma_ms,
+        elapsed_ms,
+    );
+    if sleep_ms >= 0.5 {
+        ONCE.call_once(|| {
+            tracing::info!(
+                sleep_ms = format_args!("{sleep_ms:.2}"),
+                gpu_ewma_ms = format_args!("{:.2}", s.gpu_ewma_ms),
+                cpu_lead_ms = format_args!("{:.2}", s.cpu_lead_ewma_ms),
+                "frame pacer: adaptive title-frame GPU pacer active (TEQUILA_OPT_GPU_PACER)"
+            );
+        });
+        let target = Duration::from_secs_f64(sleep_ms / 1000.0);
+        let deadline = now + target;
+        while s.in_flight > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next, _) = cv.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
+            s = next;
+        }
+    }
+    s.last_tick = Some(Instant::now());
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SIXTIETH, advance_even_schedule, compute_even_wait};
+    use super::{SIXTIETH, advance_even_schedule, compute_even_wait, compute_pacer_sleep_ms};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn pacer_sleeps_safely_and_bypasses_when_fg_or_drained() {
+        // GPU frame 35 ms, CPU lead 4 ms, just submitted (0 ms elapsed): 35 - 4 - 6 = 25 -> clamped 12 ms.
+        assert_eq!(compute_pacer_sleep_ms(true, false, 1, 35.0, 4.0, 0.0), 12.0);
+        // 1440p: GPU 22 ms, CPU lead 10 ms, 1 ms elapsed -> 22 - 1 - 10 - 6 = 5 ms.
+        assert!((compute_pacer_sleep_ms(true, false, 1, 22.0, 10.0, 1.0) - 5.0).abs() < 1e-6);
+        // Drained queue, FG/Anti-Lag active, or disabled -> 0 ms.
+        assert_eq!(compute_pacer_sleep_ms(true, false, 0, 35.0, 4.0, 0.0), 0.0);
+        assert_eq!(compute_pacer_sleep_ms(true, true, 1, 35.0, 4.0, 0.0), 0.0);
+        assert_eq!(compute_pacer_sleep_ms(false, false, 1, 35.0, 4.0, 0.0), 0.0);
+    }
 
     #[test]
     fn even_wait_prevents_early_catchup_after_late_frame() {

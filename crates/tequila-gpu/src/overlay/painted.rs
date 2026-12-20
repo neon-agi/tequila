@@ -157,6 +157,8 @@ impl WorkerState {
                 title
             },
             vram_l1_gb,
+            run_id: crate::run_info::id(),
+            pm_recording: crate::presentmon::csv_status().0,
             counted: lows.is_some(),
         }
     }
@@ -227,6 +229,7 @@ fn shade_to_straight(px: &[u8], w: u32, h: u32, strength: f32) -> Vec<[u8; 4]> {
     }
     let y_den = h_usize.saturating_sub(1).max(1) as f32;
     let x_den = w_usize.saturating_sub(1).max(1) as f32;
+    let radius = (h_usize.min(w_usize) as f32 * 0.22).clamp(2.0, 8.0);
     for (y, row) in px.chunks_exact(w_usize * 4).enumerate() {
         let fy = y as f32 / y_den;
         let left = [
@@ -250,10 +253,19 @@ fn shade_to_straight(px: &[u8], w: u32, h: u32, strength: f32) -> Vec<[u8; 4]> {
             ((right[1] - left[1]) / x_den * 65536.0) as i32,
             ((right[2] - left[2]) / x_den * 65536.0) as i32,
         ];
-        for p in row.chunks_exact(4) {
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            let cov = super::rounded_rect_alpha(x as u32, y as u32, w, h, radius);
+            if cov <= 0.0 {
+                out.push([0, 0, 0, 0]);
+                cur[0] += step[0];
+                cur[1] += step[1];
+                cur[2] += step[2];
+                continue;
+            }
             let a = u32::from(p[3]);
             let inv_a = 255 - a;
-            let under = (s_u32 * inv_a + 127) / 255;
+            let eff_s = (s_u32 as f32 * cov).round() as u32;
+            let under = (eff_s * inv_a + 127) / 255;
             let out_a = (a + under).min(255);
             if out_a == 0 {
                 out.push([0, 0, 0, 0]);
@@ -262,9 +274,15 @@ fn shade_to_straight(px: &[u8], w: u32, h: u32, strength: f32) -> Vec<[u8; 4]> {
                 let bg_r = (cur[0].max(0) >> 16) as u32;
                 let bg_g = (cur[1].max(0) >> 16) as u32;
                 let bg_b = (cur[2].max(0) >> 16) as u32;
-                let pr = (u32::from(p[0]) + (under * bg_r + 127) / 255).min(255);
-                let pg = (u32::from(p[1]) + (under * bg_g + 127) / 255).min(255);
-                let pb = (u32::from(p[2]) + (under * bg_b + 127) / 255).min(255);
+                let mut pr = (u32::from(p[0]) + (under * bg_r + 127) / 255).min(255);
+                let mut pg = (u32::from(p[1]) + (under * bg_g + 127) / 255).min(255);
+                let mut pb = (u32::from(p[2]) + (under * bg_b + 127) / 255).min(255);
+                let on_edge = x == 0 || y == 0 || x + 1 == w_usize || y + 1 == h_usize || cov < 0.99;
+                if on_edge && a == 0 {
+                    pr = ((pr * 140 + 118 * 115) / 255).min(255);
+                    pg = ((pg * 140 + 142 * 115) / 255).min(255);
+                    pb = ((pb * 140 + 176 * 115) / 255).min(255);
+                }
                 out.push([
                     ((pr * 255 + half) / out_a).min(255) as u8,
                     ((pg * 255 + half) / out_a).min(255) as u8,
@@ -316,6 +334,7 @@ mod tests {
         let canvas = canvas::Canvas::new(16, 4);
         let out = shade_to_straight(&canvas.px, canvas.w, canvas.h, 0.5);
         assert_eq!(out.len(), 64);
-        assert!(out.iter().all(|p| p[3] >= 120 && p[3] <= 135));
+        // Center pixels keep translucent glass alpha; outer rounded corner pixels clip cleanly.
+        assert!((120..=135).contains(&out[2 * 16 + 8][3]));
     }
 }

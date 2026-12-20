@@ -87,6 +87,14 @@ fn build() -> &'static [u8; 32] {
             u8::from(tequila_shader::emit::loop_exit()),
             u8::from(tequila_shader::emit::join_edges()),
             u8::from(tequila_shader::emit::amd_fast_lower()),
+            u8::from(tequila_shader::emit::amd_strict_fp()),
+            u8::from(tequila_shader::emit::uniform_first_lane_enabled()),
+            u8::from(tequila_shader::emit::loop_tails_enabled()),
+            match tequila_shader::emit::loop_fold() {
+                tequila_shader::emit::LoopFold::Off => 0,
+                tequila_shader::emit::LoopFold::Barriers => 1,
+                tequila_shader::emit::LoopFold::All => 2,
+            },
         ]);
         hash.update(&tequila_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user

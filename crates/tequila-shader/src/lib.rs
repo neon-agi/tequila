@@ -72,6 +72,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/tails.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
@@ -129,6 +130,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`TEQUILA_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "TEQUILA_AMD_FAST_FP",
     "TEQUILA_AMD_FAST_LOWER",
     "TEQUILA_BVH_FENCES",
     "TEQUILA_COHERENT_VIEWS",
@@ -137,10 +139,13 @@ pub const SWITCHES: &[&str] = &[
     "TEQUILA_HOST_WAVE",
     "TEQUILA_JOIN_EDGES",
     "TEQUILA_LOOP_EXIT",
+    "TEQUILA_LOOP_FOLD",
     "TEQUILA_LOOP_REPORT",
+    "TEQUILA_LOOP_TAILS",
     "TEQUILA_MESH_EDGE_FLAGS",
     "TEQUILA_OPT_HOIST_ENTRY",
     "TEQUILA_OPT_HOIST_LOOP",
     "TEQUILA_SHADER_LOOP_LIMIT",
     "TEQUILA_SHADER_OPT",
+    "TEQUILA_UNIFORM_FIRST_LANE",
 ];

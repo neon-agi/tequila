@@ -1,0 +1,26 @@
+# TEQUILA Golden Save Benchmark Script
+#
+# Use with:
+#   benchmark.exe --save-golden boat-run     (freezes current runner\data\ saves once)
+#   benchmark.exe --golden boat-run          (benchmarks against a fresh copy every run)
+#   benchmark.exe --golden boat-run --ab-ace (A/B suite on the exact same save!)
+#
+# Timing prefixes:
+#   r<secs>s  = seconds AFTER post-preload input unlocks (holding_input=false && frame>=10)
+#   w<secs>s  = seconds AFTER entering active world (draws/frame >= 500)
+
+# Confirm Account Picker / Title Continue prompt (harmless if already loading)
+r2.0s  key press ENTER 200
+r7.0s  key press ENTER 200
+
+# Automated In-World Measurement Window (anchors automatically once draws/frame >= 500)
+w5.0s  mark BENCH_START
+w5.0s  stick r 0.35 0.0
+w25.0s stick r -0.35 0.0
+w45.0s stick r 0.0 0.0
+w55.0s mark BENCH_END
+w57.0s quit
+
+# Fallback exit if the golden save never crosses 500 draws/frame
+r150.0s mark BENCH_TIMEOUT_END
+r152.0s quit

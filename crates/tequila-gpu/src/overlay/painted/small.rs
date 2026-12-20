@@ -20,8 +20,15 @@ pub(super) fn scale(height: u32) -> f32 {
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
     let version = option_env!("TEQUILA_VERSION").unwrap_or("dev");
+    let mut badge = match s.run_id {
+        Some(id) => format!("TEQUILA {version} #{id}"),
+        None => format!("TEQUILA {version}"),
+    };
+    if crate::run_info::is_benchmark() {
+        badge.push_str(" BENCH");
+    }
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        (format!("TEQUILA {version}"), 600, O_AMBER),
+        (badge, 600, O_AMBER),
         (format!("{:.0}", s.fps), 600, O_WHITE),
         ("FPS".into(), 400, O_LABEL),
     ];
@@ -40,6 +47,9 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             parts.push(("L1".into(), 400, O_LABEL));
             parts.push((format!("{l1_gb:.1}G"), 600, O_CYAN));
         }
+    }
+    if s.pm_recording {
+        parts.push(("PM-REC".into(), 600, O_CYAN));
     }
     let size = 18.0;
     let pad = 14.0;

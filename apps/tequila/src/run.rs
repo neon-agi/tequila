@@ -20,6 +20,13 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     tequila_hle::modules::lifecycle::wait_for_previous();
+    if let Some(run_id) = tequila_hle::run_info::id() {
+        println!(
+            "run            #{run_id} ({})  log={}",
+            tequila_hle::run_info::tag(),
+            tequila_hle::run_info::log_name()
+        );
+    }
     unsafe extern "C" {
         fn mi_collect(force: bool);
     }
@@ -113,6 +120,12 @@ pub fn run(
         Console::SeriesS => tequila_hle::console::Console::SeriesS,
     });
     println!("console        {}", tequila_hle::console::current().name());
+    println!(
+        "run_flags      console={} {}",
+        tequila_hle::console::current().name(),
+        tequila_hle::run_info::active_summary()
+    );
+    tequila_hle::presentmon::init_from_env();
     tequila_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = tequila_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -220,6 +233,7 @@ pub fn run(
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
+            tequila_hle::presentmon::shutdown();
             tequila_hle::modules::gameinput::shutdown();
         }
     }
@@ -266,6 +280,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

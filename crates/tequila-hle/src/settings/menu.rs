@@ -97,10 +97,9 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 2;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
-const TAB_UNTESTED: usize = 2;
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -209,9 +208,9 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+/// Always uses the single clean translucent TEQUILA v3.0.0 overlay (Modern style removed).
+pub(super) fn classic(_s: &State) -> bool {
+    true
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -255,10 +254,9 @@ pub(super) fn switch_style(s: &mut State) {
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
-/// Curated AMD-only Picture tab rows shown in F10 (fits cleanly on one screen,
-/// zero NVIDIA-specific options or rarely-touched clutter; other keys in
-/// `settings.ini` continue to be honoured normally).
-const AMD_PICTURE_KEYS: &[&str] = &[
+/// Curated Picture tab rows shown in F10 (GPU-vendor-aware: NVIDIA shows DLSS /
+/// Frame Generator / Reflex / CVV; AMD & Intel keep the clean uncluttered set).
+const AMD_INTEL_PICTURE_KEYS: &[&str] = &[
     "resolution",
     "frame_rate",
     "upscaler",
@@ -273,11 +271,34 @@ const AMD_PICTURE_KEYS: &[&str] = &[
     "first_person",
 ];
 
-/// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
+const NVIDIA_PICTURE_KEYS: &[&str] = &[
+    "resolution",
+    "frame_rate",
+    "upscaler",
+    "upscaler_mode",
+    "upscaler_sharpening",
+    "frame_generation",
+    "frame_generator",
+    "reflex",
+    "nvapi_cvv",
+    "exposure",
+    "gamma",
+    "taa",
+    "motion_blur",
+    "texture_detail",
+    "first_person",
+];
+
+/// The options of the Picture tab, by index, plus live HUD placement & opacity rows.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     match page {
         TAB_PICTURE => {
-            let mut list: Vec<usize> = AMD_PICTURE_KEYS
+            let keys = if tequila_gpu::is_nvidia() {
+                NVIDIA_PICTURE_KEYS
+            } else {
+                AMD_INTEL_PICTURE_KEYS
+            };
+            let mut list: Vec<usize> = keys
                 .iter()
                 .filter_map(|&key| {
                     s.opts
@@ -285,15 +306,18 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
                         .position(|o| o.def.page == Page::Picture && o.def.key == key)
                 })
                 .collect();
-            list.push(STYLE_ROW);
+            list.push(HUD_POS_ROW);
+            list.push(HUD_OPACITY_ROW);
             list
         }
-        TAB_UNTESTED => (0..s.opts.len())
-            .filter(|&i| s.opts[i].def.page == Page::Untested)
-            .collect(),
         _ => Vec::new(),
     }
 }
+
+/// Live F8 HUD placement & opacity rows in the Picture tab (not title options).
+const HUD_POS_ROW: usize = usize::MAX - 3;
+const HUD_OPACITY_ROW: usize = usize::MAX - 4;
+const HUD_OPACITIES: &[u8] = &[0, 25, 50, 75, 85, 100];
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
@@ -303,7 +327,57 @@ const IMPORT_ROW: usize = usize::MAX - 2;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= HUD_OPACITY_ROW
+}
+
+fn choice_allowed_on_host(key: &str, choice_label: &str) -> bool {
+    if tequila_gpu::is_nvidia() {
+        return true;
+    }
+    match key {
+        "upscaler" | "frame_generator" => !choice_label.eq_ignore_ascii_case("dlss"),
+        "frame_generation" => !matches!(choice_label, "3x" | "4x"),
+        _ => true,
+    }
+}
+
+fn step_allowed_edit(opt: &super::Opt, current: usize, back: bool) -> usize {
+    let n = opt.def.choices.len() + 1;
+    let mut e = current;
+    for _ in 0..n {
+        e = if back { (e + n - 1) % n } else { (e + 1) % n };
+        if e == 0 {
+            return 0;
+        }
+        if let Some(c) = opt.def.choices.get(e - 1)
+            && choice_allowed_on_host(opt.def.key, c.text)
+        {
+            return e;
+        }
+    }
+    current
+}
+
+fn step_hud_pos(s: &mut State, back: bool) {
+    let n = tequila_gpu::overlay::panels::POSITIONS.len();
+    let cur = usize::from(tequila_gpu::overlay::panels::position_code());
+    let next = if back { (cur + n - 1) % n } else { (cur + 1) % n };
+    let key = tequila_gpu::overlay::panels::POSITIONS[next].0;
+    tequila_gpu::overlay::panels::set("panel_corner", key);
+    set_value(s, "panel_corner", Some(key));
+}
+
+fn step_hud_opacity(s: &mut State, back: bool) {
+    let cur_pct = (tequila_gpu::overlay::panels::opacity() * 100.0).round() as u8;
+    let cur = HUD_OPACITIES
+        .iter()
+        .position(|&v| v == cur_pct)
+        .unwrap_or(3);
+    let n = HUD_OPACITIES.len();
+    let next = if back { (cur + n - 1) % n } else { (cur + 1) % n };
+    let val = HUD_OPACITIES[next].to_string();
+    tequila_gpu::overlay::panels::set("panel_opacity", &val);
+    set_value(s, "panel_opacity", Some(&val));
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -517,6 +591,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
+            crate::run_menu::close();
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
@@ -580,6 +655,30 @@ pub(super) fn close(s: &mut State) {
     super::look::release_cache();
 }
 
+/// Closes the F10 settings menu if it is currently open (e.g. when F9 Run Menu opens).
+pub fn close_menu() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open {
+        return;
+    }
+    s.menu.open = false;
+    s.menu.look.choosing = None;
+    super::set_menu_open(false);
+    s.menu.edit = None;
+    s.menu.rebind = None;
+    s.menu.rebind_swallow = None;
+    s.menu.dialog_release = None;
+    mouse::set_capturing_rebind(false);
+    s.menu.repeat = None;
+    s.menu.note = None;
+    s.menu.swallow = None;
+    overlay::hide();
+    super::look::release_cache();
+}
+
 fn keep_cursor_in_view(s: &mut State) {
     let page = s.menu.page;
     let at = s.menu.cursor[page];
@@ -605,8 +704,23 @@ fn act_on(s: &mut State, act: u32) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
+    if o == HUD_POS_ROW && act & (CONFIRM | RIGHT) != 0 {
+        step_hud_pos(s, false);
+        return;
+    }
+    if o == HUD_POS_ROW && act & LEFT != 0 {
+        step_hud_pos(s, true);
+        return;
+    }
+    if o == HUD_OPACITY_ROW && act & (CONFIRM | RIGHT) != 0 {
+        step_hud_opacity(s, false);
+        return;
+    }
+    if o == HUD_OPACITY_ROW && act & LEFT != 0 {
+        step_hud_opacity(s, true);
+        return;
+    }
     if o == STYLE_ROW && act & CONFIRM != 0 {
-        switch_style(s);
         return;
     }
     if o == EXPORT_ROW && act & CONFIRM != 0 {
@@ -618,11 +732,10 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
-        let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+            s.menu.edit = Some(step_allowed_edit(&s.opts[o], e, true));
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(step_allowed_edit(&s.opts[o], e, false));
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             change(s, o, pick(e));
@@ -1022,12 +1135,10 @@ pub(super) fn setting_about(def: &tequila_game::settings::Setting) -> &str {
     tequila_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// The tabs' names, as message keys. The Controls tab shares its name with
-/// the new look's (`look.tab.controls`), which every locale translates.
-const PAGE_NAMES: [&str; 3] = [
+/// The tabs' names, as message keys (Picture + Controls; Untested tab removed in v3.0.0).
+const PAGE_NAMES: [&str; 2] = [
     "menu.page.picture",
     "look.tab.controls",
-    "menu.page.untested",
 ];
 
 fn title_row(page: usize) -> Row {
@@ -1274,10 +1385,7 @@ fn show_classic(s: &State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_row(page));
-    let about_page = match page {
-        TAB_PICTURE => tequila_core::i18n::text("menu.page_about.picture"),
-        _ => tequila_core::i18n::text("menu.page_about.untested"),
-    };
+    let about_page = tequila_core::i18n::text("menu.page_about.picture");
     rows.push(row(
         Band::Plain,
         vec![
@@ -1294,16 +1402,32 @@ fn show_classic(s: &State) {
         let selected = top + slot == at;
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
-            let (label, value, when) = match o {
-                STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
-                EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
-                _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
+            let (label, value, when): (&str, String, &str) = match o {
+                HUD_POS_ROW => {
+                    let idx = usize::from(tequila_gpu::overlay::panels::position_code());
+                    let label_name = tequila_gpu::overlay::panels::POSITIONS[idx].1;
+                    ("HUD Position", format!("< {label_name} >"), "menu.when.now")
+                }
+                HUD_OPACITY_ROW => {
+                    let pct = (tequila_gpu::overlay::panels::opacity() * 100.0).round() as u32;
+                    ("HUD Opacity", format!("< {pct}% >"), "menu.when.now")
+                }
+                EXPORT_ROW => (
+                    tequila_core::i18n::text("look.share.export.label"),
+                    tequila_core::i18n::text("look.share.export.value").to_owned(),
+                    "menu.when.now",
+                ),
+                _ => (
+                    tequila_core::i18n::text("look.share.import.label"),
+                    tequila_core::i18n::text("look.share.import.value").to_owned(),
+                    "menu.when.now",
+                ),
             };
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
                 vec![
-                    span(LABEL_AT, tequila_core::i18n::text(label), tone),
-                    span(VALUE_AT, tequila_core::i18n::text(value), Tone::Value),
+                    span(LABEL_AT, label, tone),
+                    span(VALUE_AT, value, Tone::Value),
                     span(WHEN_AT, tequila_core::i18n::text(when), Tone::Now),
                 ],
             ));
@@ -1354,7 +1478,8 @@ fn show_classic(s: &State) {
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        (None, Some(STYLE_ROW)) => wrap(tequila_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        (None, Some(HUD_POS_ROW)) => wrap("Move the F8 Performance HUD between 8 even positions (Left/Right Centered, corners, top/bottom center).", (COLUMNS - 2) as usize),
+        (None, Some(HUD_OPACITY_ROW)) => wrap("Adjust the translucency of the F8 Performance HUD glass backdrop (0% clear to 100% solid).", (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&tequila_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(tequila_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),

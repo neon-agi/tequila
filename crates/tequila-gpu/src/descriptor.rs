@@ -207,6 +207,47 @@ fn mirror(handle: u64, by: host::By) {
     }
 }
 
+/// Batched [`mirror`] for `count` contiguous descriptor slots starting at `dst`.
+fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        mirror(dst, by);
+        return;
+    }
+    let Some((heap, index)) = shader_slot(dst) else {
+        return;
+    };
+    let last = dst.saturating_add(u64::from(count - 1).saturating_mul(step));
+    if heap.index(last) != Some(index + count - 1) {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            for i in 0..count {
+                host.mirror_by(index + i, dst + u64::from(i) * step, by);
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.extend(index..index + count),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    host.mirror_by(index + i, dst + u64::from(i) * step, by);
+                }
+            }
+        }
+    }
+}
+
 /// Makes the host slot for the record at `handle` now, inside a
 /// submission's drain (`crate::texevents`: after the copy of what it shows
 /// is submitted, or once a slot held on what it showed may show it, or its
@@ -1796,9 +1837,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
+        mirror_range(dst, count, step as u64, host::By::Write);
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
@@ -1823,32 +1862,29 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let read_range = |starts: *const u64, sizes: *const u32, i: u32| -> (u64, u32) {
+        // SAFETY: caller passes `i < range_count` for `starts` and (if non-null) `sizes`.
+        unsafe {
+            (
+                *starts.add(i as usize),
+                if sizes.is_null() { 1 } else { *sizes.add(i as usize) },
+            )
+        }
+    };
+    let mut di = 0u32;
+    let (mut to, mut room) = read_range(dst_starts, dst_sizes, 0);
+    for si in 0..src_ranges {
+        let (mut from, mut left) = read_range(src_starts, src_sizes, si);
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                di += 1;
+                if di >= dst_ranges {
+                    return;
+                }
+                (to, room) = read_range(dst_starts, dst_sizes, di);
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);

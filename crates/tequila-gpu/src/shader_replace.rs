@@ -149,6 +149,9 @@ struct File {
     /// emitted by `tequila-shader` itself, so it keeps the translation's `slot_views`
     /// (`BYTES_IN_HEAP`), `half_views`, and `lds_meetings`.
     keep_translation_views: bool,
+    /// Minimum wave width required by this replacement (e.g. `64` for `[WaveSize(64)]`).
+    /// Skipped cleanly on 32-lane hosts (NVIDIA, Intel Arc, or `wave_lanes = 32`).
+    min_wave_lanes: u32,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
 }
@@ -260,11 +263,12 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
             let views = views(&path);
             match views {
-                Ok((views, heap, keep_translation_views)) => {
+                Ok((views, heap, keep_translation_views, min_wave_lanes)) => {
                     let file = files.get_mut(&key).expect("checked above");
                     file.views = views;
                     file.heap = heap;
                     file.keep_translation_views = keep_translation_views;
+                    file.min_wave_lanes = min_wave_lanes;
                     Ok(())
                 }
                 Err(why) => {
@@ -326,11 +330,12 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// from the view heap; and an optional `keep-translation-views` line for a
 /// translator-emitted `.dxil` that shares `BYTES_IN_HEAP`, `half_views`, and
 /// `lds_meetings` with the native translation.
-fn views(path: &Path) -> Result<(Vec<View>, bool, bool), String> {
+fn views(path: &Path) -> Result<(Vec<View>, bool, bool, u32), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
     let mut keep_translation_views = false;
+    let mut min_wave_lanes = 0u32;
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -342,6 +347,16 @@ fn views(path: &Path) -> Result<(Vec<View>, bool, bool), String> {
         }
         if line == "keep-translation-views" {
             keep_translation_views = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("min-wave-lanes ") {
+            let lanes: u32 = rest
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| (32..=128).contains(&v) && v.is_power_of_two())
+                .ok_or_else(|| format!("line {}: invalid min-wave-lanes value '{rest}'", n + 1))?;
+            min_wave_lanes = min_wave_lanes.max(lanes);
             continue;
         }
         let bad =
@@ -371,10 +386,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool, bool), String> {
         }
         views.push(View { k: k as u8, slot, dword, positions });
     }
-    if views.is_empty() && !keep_translation_views {
+    if views.is_empty() && !keep_translation_views && min_wave_lanes == 0 {
         return Err("it declares no structure view".to_owned());
     }
-    Ok((views, heap, keep_translation_views))
+    Ok((views, heap, keep_translation_views, min_wave_lanes))
 }
 
 /// What an `.interface` file declares ([`Interface`]).
@@ -459,6 +474,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         keep_translation_views: false,
+        min_wave_lanes: 0,
         interface: None,
     };
     Ok(((hash, stage), file))
@@ -615,6 +631,17 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if file.min_wave_lanes > 32 && tequila_shader::emit::host_uses_wave32() {
+        tracing::info!(
+            hash,
+            stage,
+            min_wave_lanes = file.min_wave_lanes,
+            file = %file.path.display(),
+            "shader replacement skipped: requires wave size >= {} (host uses 32-lane waves); using translation",
+            file.min_wave_lanes
+        );
+        return None;
+    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -879,10 +906,29 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join("39f0e9aeb156a61c.compute.views");
         std::fs::write(&p, "# translator-emitted DXIL\nkeep-translation-views\n").unwrap();
-        let (v, heap, keep) = views(&p).unwrap();
+        let (v, heap, keep, min_wave) = views(&p).unwrap();
         assert!(v.is_empty());
         assert!(!heap);
         assert!(keep);
+        assert_eq!(min_wave, 0);
+
+        let w64 = dir.join("f0c91b4d2578f5bf.compute.views");
+        std::fs::write(&w64, "# Wave64 only\nmin-wave-lanes 64\n").unwrap();
+        let (v, heap, keep, min_wave) = views(&w64).unwrap();
+        assert!(v.is_empty());
+        assert!(!heap);
+        assert!(!keep);
+        assert_eq!(min_wave, 64);
+
+        let combo = dir.join("fd46520032208bed.compute.views");
+        std::fs::write(&combo, "keep-translation-views\nmin-wave-lanes 64\n").unwrap();
+        let (_, _, keep, min_wave) = views(&combo).unwrap();
+        assert!(keep);
+        assert_eq!(min_wave, 64);
+
+        let bad = dir.join("bad.compute.views");
+        std::fs::write(&bad, "min-wave-lanes 48\n").unwrap();
+        assert!(views(&bad).is_err());
 
         let empty = dir.join("empty.compute.views");
         std::fs::write(&empty, "# only comment\n").unwrap();

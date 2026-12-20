@@ -1,16 +1,22 @@
 #![windows_subsystem = "windows"]
 
-//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA
-//! (AMD Strix Halo & RDNA 3.5 Direct-UMA Runtime).
+//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.0.0
+//! (Multi-Vendor NVIDIA / AMD / Intel & Strix Halo Direct-UMA Runtime).
 //!
 //! Features:
-//! - Live DXGI hardware & UMA memory detection (Radeon 8060S / Strix Halo, L1/L0 VRAM, RAM).
+//! - Live DXGI / D3D12 / CPUID multi-vendor GPU & CPU topology detection
+//!   (discrete RTX/Arc/Radeon strictly preferred over integrated UMA; DXR 1.1 + EB check).
 //! - Native Win32 GUI wizard (double-click) AND unattended CLI mode (`--install-dir`,
-//!   `--game-dir`, `--preset`, `--no-desktop-shortcut`, `--no-start-menu`, `--probe`).
+//!   `--game-dir`, `--preset`, `--nv-profile`, `--no-desktop-shortcut`, `--no-start-menu`, `--probe`).
 //! - Zero-copy external game-folder linking via `runner\game_dir.txt` (never copies 100+ GB).
+//! - Strict install-folder self-containment: binaries, SDKs, caches, saves, logs & benchmark reports
+//!   all stay inside `<InstallDir>`.
 //! - Upgrade-safe: preserves existing `runner\data\7952987A\storage` saves and warm `runner\cache\`,
 //!   backing up `settings.ini` to `settings.ini.bak` when switching presets.
 //! - Native COM `IShellLinkW` Desktop & Start Menu `.lnk` shortcut creation (zero external tools).
+
+#[path = "../tools/hw_detect.rs"]
+mod hw_detect;
 
 use std::env;
 use std::ffi::{OsStr, OsString, c_void};
@@ -34,7 +40,6 @@ type Hicon = *mut c_void;
 type Hcursor = *mut c_void;
 type Hbrush = *mut c_void;
 type Hfont = *mut c_void;
-type Hmodule = *mut c_void;
 type Hresult = i32;
 type Lresult = isize;
 type Wparam = usize;
@@ -110,35 +115,10 @@ struct Guid {
     data4: [u8; 8],
 }
 
-const IID_IDXGI_FACTORY1: Guid = Guid {
-    data1: 0x770a_ae78,
-    data2: 0xf26f,
-    data3: 0x4dba,
-    data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
-};
-
-const IID_ID3D12_DEVICE: Guid = Guid {
-    data1: 0x1898_19f1,
-    data2: 0x1db6,
-    data3: 0x4b57,
-    data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
-};
-
-const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
-const D3D12_FEATURE_ARCHITECTURE1: u32 = 16;
 const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
 const KEY_WRITE: u32 = 0x20006;
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
-
-#[repr(C)]
-struct D3d12FeatureDataArchitecture1 {
-    node_index: u32,
-    tile_based_renderer: i32,
-    uma: i32,
-    cache_coherent_uma: i32,
-    isolated_mmu: i32,
-}
 
 const CLSID_SHELL_LINK: Guid = Guid {
     data1: 0x0002_1401,
@@ -160,33 +140,6 @@ const IID_IPERSIST_FILE: Guid = Guid {
     data3: 0x0000,
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
-
-#[repr(C)]
-struct MemoryStatusEx {
-    dw_length: u32,
-    dw_memory_load: u32,
-    ull_total_phys: u64,
-    ull_avail_phys: u64,
-    ull_total_page_file: u64,
-    ull_avail_page_file: u64,
-    ull_total_virtual: u64,
-    ull_avail_virtual: u64,
-    ull_avail_extended_virtual: u64,
-}
-
-#[repr(C)]
-struct DxgiAdapterDesc1 {
-    description: [u16; 128],
-    vendor_id: u32,
-    device_id: u32,
-    sub_sys_id: u32,
-    revision: u32,
-    dedicated_video_memory: usize,
-    dedicated_system_memory: usize,
-    shared_system_memory: usize,
-    adapter_luid: [u32; 2],
-    flags: u32,
-}
 
 #[repr(C)]
 struct WndClassExW {
@@ -235,10 +188,6 @@ struct BrowseInfoW {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
-    fn FreeLibrary(h_lib_module: Hmodule) -> i32;
-    fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const u8) -> *const c_void;
-    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
@@ -325,6 +274,14 @@ unsafe extern "system" {
         dw_flags: u32,
         psz_path: *mut u16,
     ) -> Hresult;
+    fn ShellExecuteW(
+        hwnd: Hwnd,
+        verb: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
 }
 
 #[link(name = "advapi32")]
@@ -361,215 +318,63 @@ fn from_wide_nul(buf: &[u16]) -> String {
 }
 
 // ============================================================================
-// Hardware & Strix Halo UMA Detection (DXGI + GlobalMemoryStatusEx)
+// Hardware & Multi-Vendor GPU/CPU Detection (via shared tools/hw_detect.rs)
 // ============================================================================
 
-#[derive(Clone, Debug)]
-struct HardwareInfo {
-    is_amd: bool,
-    is_strix_halo: bool,
-    total_uma_mb: u64,
-    recommended_preset: PresetId,
-    summary_line: String,
-    uma_advice: String,
-}
-
-fn query_adapter_uma(adapter: *mut c_void, dedicated_mb: u64, shared_mb: u64) -> bool {
-    let fallback = dedicated_mb <= 2048 && shared_mb >= 3000;
-    unsafe {
-        let dll = to_wide("d3d12.dll");
-        let d3d12 = LoadLibraryW(dll.as_ptr());
-        if d3d12.is_null() {
-            return fallback;
-        }
-        let sym = GetProcAddress(d3d12, b"D3D12CreateDevice\0".as_ptr());
-        let mut result = fallback;
-        if !sym.is_null() {
-            type CreateDeviceFn =
-                unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> Hresult;
-            let create_dev: CreateDeviceFn = std::mem::transmute(sym);
-            let mut dev: *mut c_void = null_mut();
-            if create_dev(adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12_DEVICE, &mut dev) == S_OK && !dev.is_null() {
-                let vtbl = *(dev as *const *const usize);
-                type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-                type CheckFeatureFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> Hresult;
-                let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
-                let check_feat: CheckFeatureFn = std::mem::transmute(*vtbl.add(13));
-                let mut arch = D3d12FeatureDataArchitecture1 {
-                    node_index: 0,
-                    tile_based_renderer: 0,
-                    uma: 0,
-                    cache_coherent_uma: 0,
-                    isolated_mmu: 0,
-                };
-                if check_feat(
-                    dev,
-                    D3D12_FEATURE_ARCHITECTURE1,
-                    (&raw mut arch).cast(),
-                    std::mem::size_of::<D3d12FeatureDataArchitecture1>() as u32,
-                ) == S_OK
-                {
-                    result = arch.uma != 0;
-                }
-                release(dev);
-            }
-        }
-        FreeLibrary(d3d12);
-        result
+fn preset_from_tier(tier: hw_detect::MemoryTier) -> PresetId {
+    match tier {
+        hw_detect::MemoryTier::Entry6Gb => PresetId::Entry6Gb,
+        hw_detect::MemoryTier::Balanced8Gb => PresetId::Balanced1080p,
+        hw_detect::MemoryTier::Quality8Gb => PresetId::Quality1080p,
+        hw_detect::MemoryTier::Performance12Gb => PresetId::Performance1440p,
+        hw_detect::MemoryTier::Quality16Gb => PresetId::Quality1440p,
+        hw_detect::MemoryTier::UmaAuto16Gb
+        | hw_detect::MemoryTier::UmaAuto24Gb
+        | hw_detect::MemoryTier::UmaAuto32GbPlus => PresetId::UmaAuto,
     }
 }
 
-fn classify_gpu_preset(
-    is_uma: bool,
-    is_strix_halo: bool,
-    dedicated_mb: u64,
-    os_ram_mb: u64,
-) -> (&'static str, PresetId) {
-    if !is_uma {
-        if dedicated_mb < 7_000 {
-            ("6 GB Entry Discrete GPU", PresetId::Entry6Gb)
-        } else if dedicated_mb < 10_500 {
-            if os_ram_mb >= 14_000 {
-                ("8 GB Discrete GPU", PresetId::Quality1080p)
-            } else {
-                ("8 GB Discrete GPU", PresetId::Balanced1080p)
+fn nv_profile_heap_mb(tequila_exe: &Path) -> Option<u32> {
+    let out = Command::new(tequila_exe)
+        .args(["nv-profile", "--exe", "game_scarlett_master.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut min_mb: Option<u32> = None;
+    for line in text.lines() {
+        if let Some(idx) = line.find("shader heap ") {
+            let rest = &line[idx + "shader heap ".len()..];
+            if let Some(mib_str) = rest.strip_suffix(" MiB").or_else(|| rest.split(" MiB").next()) {
+                let digits = mib_str.trim();
+                if let Ok(mb) = digits.parse::<u32>() {
+                    min_mb = Some(min_mb.map_or(mb, |cur| cur.min(mb)));
+                }
             }
-        } else if dedicated_mb < 14_500 {
-            ("12 GB Discrete GPU", PresetId::Performance1440p)
-        } else {
-            ("16 GB or more Discrete GPU", PresetId::Quality1440p)
         }
+    }
+    min_mb
+}
+
+fn maybe_apply_nvidia_shader_heap(tequila_exe: &Path, log: &mut Vec<String>) {
+    if !tequila_exe.is_file() {
+        log.push("Skipped NVIDIA 2 GB shader heap profile (tequila.exe missing).".to_owned());
+        return;
+    }
+    if let Some(cur_mb) = nv_profile_heap_mb(tequila_exe)
+        && cur_mb >= 1024
+    {
+        log.push(format!("NVIDIA shader heap already set to {cur_mb} MiB (>= 1024 MiB) — no UAC prompt needed."));
+        return;
+    }
+    let verb = to_wide("runas");
+    let file = to_wide(&tequila_exe.to_string_lossy());
+    let params = to_wide("nv-profile --mb 2048 --exe \"game_scarlett_master.exe\"");
+    let rc = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), 0) };
+    if rc > 32 {
+        log.push("Requested Admin UAC to apply NVIDIA 2 GB shader heap profile (nv-profile --mb 2048).".to_owned());
     } else {
-        let total_uma_mb = dedicated_mb.saturating_add(os_ram_mb);
-        if dedicated_mb <= 2_048 && total_uma_mb >= 15_000 {
-            ("UMA BIOS Auto / 512 MB+ Unified Memory", PresetId::UmaAuto)
-        } else if total_uma_mb < 20_000 {
-            if dedicated_mb >= 7_000 {
-                ("8 GB UMA Carveout (16 GB Unified RAM)", PresetId::Balanced1080p)
-            } else {
-                ("6 GB UMA Entry Tier (16 GB Unified RAM)", PresetId::Entry6Gb)
-            }
-        } else if total_uma_mb < 28_000 {
-            ("24 GB UMA Unified Memory", PresetId::UmaAuto)
-        } else if total_uma_mb >= 56_000 {
-            ("64 GB or more UMA Unified Memory (Full Potential)", PresetId::UmaAuto)
-        } else if is_strix_halo || total_uma_mb >= 28_000 {
-            ("32 GB UMA Unified Memory (Full Potential)", PresetId::UmaAuto)
-        } else {
-            ("12 GB UMA Tier", PresetId::Performance1440p)
-        }
-    }
-}
-
-fn detect_hardware() -> HardwareInfo {
-    let mut mem = MemoryStatusEx {
-        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-        dw_memory_load: 0,
-        ull_total_phys: 0,
-        ull_avail_phys: 0,
-        ull_total_page_file: 0,
-        ull_avail_page_file: 0,
-        ull_total_virtual: 0,
-        ull_avail_virtual: 0,
-        ull_avail_extended_virtual: 0,
-    };
-    let total_ram_mb = unsafe {
-        if GlobalMemoryStatusEx(&mut mem) != 0 {
-            mem.ull_total_phys / (1024 * 1024)
-        } else {
-            0
-        }
-    };
-
-    let mut best: Option<(String, u32, u32, u64, u64, bool)> = None;
-    unsafe {
-        let dll_name = to_wide("dxgi.dll");
-        let dxgi = LoadLibraryW(dll_name.as_ptr());
-        if !dxgi.is_null() {
-            let sym = GetProcAddress(dxgi, b"CreateDXGIFactory1\0".as_ptr());
-            if !sym.is_null() {
-                type CreateFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> Hresult;
-                let create_factory: CreateFactory1Fn = std::mem::transmute(sym);
-                let mut factory: *mut c_void = null_mut();
-                if create_factory(&IID_IDXGI_FACTORY1, &mut factory) == S_OK && !factory.is_null() {
-                    let factory_vtbl = *(factory as *const *const usize);
-                    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-                    type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult;
-                    let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*factory_vtbl.add(12));
-                    let factory_release: ReleaseFn = std::mem::transmute(*factory_vtbl.add(2));
-
-                    let mut idx = 0u32;
-                    loop {
-                        let mut adapter: *mut c_void = null_mut();
-                        if enum_adapters1(factory, idx, &mut adapter) != S_OK || adapter.is_null() {
-                            break;
-                        }
-                        idx += 1;
-                        let adapter_vtbl = *(adapter as *const *const usize);
-                        type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> Hresult;
-                        let get_desc1: GetDesc1Fn = std::mem::transmute(*adapter_vtbl.add(10));
-                        let adapter_release: ReleaseFn = std::mem::transmute(*adapter_vtbl.add(2));
-
-                        let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
-                        if get_desc1(adapter, &mut desc) == S_OK {
-                            let is_software = (desc.flags & 2) != 0;
-                            if !is_software {
-                                let name = from_wide_nul(&desc.description);
-                                let l1 = (desc.dedicated_video_memory as u64) / (1024 * 1024);
-                                let l0 = (desc.shared_system_memory as u64) / (1024 * 1024);
-                                let take = match &best {
-                                    None => true,
-                                    Some((_, bv, _, bl1, _, _)) => {
-                                        (desc.vendor_id == 0x1002 && *bv != 0x1002) || l1 > *bl1
-                                    }
-                                };
-                                if take {
-                                    let is_uma = query_adapter_uma(adapter, l1, l0);
-                                    best = Some((name, desc.vendor_id, desc.device_id, l1, l0, is_uma));
-                                }
-                            }
-                        }
-                        adapter_release(adapter);
-                    }
-                    factory_release(factory);
-                }
-            }
-            FreeLibrary(dxgi);
-        }
-    }
-
-    let (gpu_name, vendor_id, device_id, dedicated_vram_mb, shared_mem_mb, is_uma) =
-        best.unwrap_or_else(|| ("Unknown DirectX 12 GPU".to_owned(), 0, 0, 8192, 8192, false));
-    let is_amd = vendor_id == 0x1002;
-    let is_strix_halo = is_amd && (device_id == 0x1586 || gpu_name.contains("8060S") || gpu_name.contains("8050S"));
-    let (tier_label, recommended_preset) =
-        classify_gpu_preset(is_uma, is_strix_halo, dedicated_vram_mb, total_ram_mb);
-
-    let arch_kind = if is_uma { "UMA" } else { "Discrete" };
-    let summary_line = format!(
-        "GPU: {} [{}] ({:04X}:{:04X}) | L1: {} MB | Shared L0: {} MB | OS RAM: {:.1} GB",
-        gpu_name,
-        arch_kind,
-        vendor_id,
-        device_id,
-        dedicated_vram_mb,
-        shared_mem_mb,
-        total_ram_mb as f64 / 1024.0
-    );
-
-    let uma_advice = format!(
-        "Detected Tier: {} — Auto-selected preset below (customize anytime in GameSetup.exe or F10).",
-        tier_label
-    );
-
-    let total_uma_mb = if is_uma { dedicated_vram_mb.saturating_add(total_ram_mb) } else { 0 };
-    HardwareInfo {
-        is_amd,
-        is_strix_halo,
-        total_uma_mb,
-        recommended_preset,
-        summary_line,
-        uma_advice,
+        log.push("NVIDIA 2 GB shader heap profile was not applied (UAC cancelled or failed). You can run it anytime from GameSetup.exe.".to_owned());
     }
 }
 
@@ -604,10 +409,10 @@ impl PresetId {
     fn label(self) -> &'static str {
         match self {
             PresetId::Entry6Gb => "6 GB VRAM / 12 GB RAM — 1080p FSR Performance (Series S, -1 Mip)",
-            PresetId::Balanced1080p => "8 GB VRAM / 16 GB RAM (Balanced) — 1080p FSR Balanced (Series X)",
-            PresetId::Quality1080p => "8 GB VRAM / 16 GB RAM (Quality) — 1080p FSR Quality (Series X)",
-            PresetId::Performance1440p => "12 GB VRAM / 16 GB RAM — 1440p FSR Performance (Series X)",
-            PresetId::Quality1440p => "16 GB VRAM / 32 GB RAM — 1440p FSR Quality (Full Series X)",
+            PresetId::Balanced1080p => "8 GB VRAM / 16 GB RAM (Balanced) — 1080p FSR Balanced (Lossless Series X)",
+            PresetId::Quality1080p => "8 GB VRAM / 16 GB RAM (Quality) — 1080p FSR Quality (Lossless Series X)",
+            PresetId::Performance1440p => "12 GB VRAM / 16 GB RAM — 1440p FSR Performance (Lossless Series X)",
+            PresetId::Quality1440p => "16 GB VRAM / 32 GB RAM — 1440p FSR Quality (Lossless Series X)",
             PresetId::Quality4K => "16 GB VRAM / 32 GB RAM (4K) — 4K FSR Quality (2560x1440 -> 3840x2160)",
             PresetId::UmaAuto => "UMA Auto Mode (BIOS Auto / 512 MB+) — Full Unified Memory Potential",
             PresetId::KeepExisting => "Keep Existing settings.ini (Runtime Upgrade Only)",
@@ -653,7 +458,7 @@ impl PresetId {
                 ("ram_budget", "16384"),
                 ("stream_budget", "2600"),
                 ("kept_mips_mb", "256"),
-                ("alias_share", "on"),
+                ("alias_share", "off"),
                 ("drawn_cap", "4096"),
                 ("purge_dxil", "on"),
             ],
@@ -664,7 +469,7 @@ impl PresetId {
                 ("ram_budget", "16384"),
                 ("stream_budget", "2800"),
                 ("kept_mips_mb", "256"),
-                ("alias_share", "on"),
+                ("alias_share", "off"),
                 ("drawn_cap", "4096"),
                 ("purge_dxil", "on"),
             ],
@@ -735,7 +540,8 @@ impl PresetId {
     }
 }
 
-struct InstallConfig {
+struct InstallConfig<'a> {
+    hw: &'a hw_detect::HardwareReport,
     source_root: PathBuf,
     install_dir: PathBuf,
     game_dir: Option<PathBuf>,
@@ -743,6 +549,7 @@ struct InstallConfig {
     total_uma_mb: u64,
     desktop_shortcut: bool,
     start_menu_shortcut: bool,
+    apply_nv_profile: bool,
     dry_run: bool,
 }
 
@@ -1083,8 +890,8 @@ fn register_uninstall_entry(install_dir: &Path) {
             let bytes = val.to_le_bytes();
             let _ = RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4);
         };
-        set_sz("DisplayName", "TEQUILA v2.13.0");
-        set_sz("DisplayVersion", "2.13.0");
+        set_sz("DisplayName", "TEQUILA v3.0.0");
+        set_sz("DisplayVersion", "3.0.0");
         set_sz("Publisher", "TEQUILA");
         set_sz("InstallLocation", &install_dir.to_string_lossy());
         set_sz("DisplayIcon", &format!("{},0", launch_exe.display()));
@@ -1147,23 +954,44 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
     let dst_data = dst_runner.join("data").join("7952987A");
     let dst_cache = dst_runner.join("cache");
     let dst_logs = dst_runner.join("logs");
+    let dst_bench = dst_runner.join("bench");
 
     if !cfg.dry_run {
         fs::create_dir_all(&dst_bin).map_err(|e| format!("Failed to create runner\\bin: {e}"))?;
         fs::create_dir_all(&dst_data).map_err(|e| format!("Failed to create runner\\data: {e}"))?;
         fs::create_dir_all(&dst_cache).map_err(|e| format!("Failed to create runner\\cache: {e}"))?;
         fs::create_dir_all(&dst_logs).map_err(|e| format!("Failed to create runner\\logs: {e}"))?;
+        fs::create_dir_all(dst_bench.join("reports")).map_err(|e| format!("Failed to create runner\\bench\\reports: {e}"))?;
+        fs::create_dir_all(dst_bench.join("golden")).map_err(|e| format!("Failed to create runner\\bench\\golden: {e}"))?;
+        fs::create_dir_all(dst_bench.join("suites")).map_err(|e| format!("Failed to create runner\\bench\\suites: {e}"))?;
     }
 
     if src_launcher.is_file() {
         copy_file_safe(&src_launcher, &cfg.install_dir.join("launch.exe"), cfg.dry_run)?;
         log.push(format!("Installed launch.exe -> {}", cfg.install_dir.join("launch.exe").display()));
     }
-    for helper_exe in ["GameSetup.exe", "uninstall.exe"] {
+    for helper_exe in ["benchmark.exe", "GameSetup.exe", "uninstall.exe"] {
         if let Some(src_helper) = resolve_source_file(&effective_source, helper_exe) {
             let dst_helper = cfg.install_dir.join(helper_exe);
             copy_file_safe(&src_helper, &dst_helper, cfg.dry_run)?;
             log.push(format!("Installed {helper_exe} -> {}", dst_helper.display()));
+        }
+    }
+
+    // Seed default benchmark script/suite templates without overwriting user reports or golden saves.
+    for (src_rel, dst_rel) in [
+        ("runner\\bench\\fresh-boot.script", "fresh-boot.script"),
+        ("runner\\bench\\golden-save.script", "golden-save.script"),
+        ("runner\\bench\\suite-example.ini", "suite-example.ini"),
+        ("presets\\bench-fresh-boot.script", "fresh-boot.script"),
+        ("presets\\bench-golden-save.script", "golden-save.script"),
+        ("presets\\bench-suite-example.ini", "suite-example.ini"),
+    ] {
+        let dst_p = dst_bench.join(dst_rel);
+        if !dst_p.is_file()
+            && let Some(src_p) = resolve_source_file(&effective_source, src_rel)
+        {
+            copy_file_safe(&src_p, &dst_p, cfg.dry_run)?;
         }
     }
 
@@ -1245,11 +1073,24 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
             copy_file_safe(&src_preset, &dst_settings, cfg.dry_run)?;
             if !cfg.dry_run {
                 let opts_file = dst_runner.join("options.ini");
+                let (vendor_opts, vendor_settings) =
+                    hw_detect::vendor_and_cpu_overrides(&cfg.hw.gpu, cfg.hw.cpu_tuning);
                 for &(k, v) in cfg.preset.option_overrides() {
                     let _ = upsert_option_key(&opts_file, k, v);
                 }
+                for (k, v) in vendor_opts {
+                    let _ = upsert_option_key(&opts_file, k, v);
+                }
+                for (k, v) in vendor_settings {
+                    let _ = upsert_option_key(&dst_settings, k, v);
+                }
             }
-            log.push(format!("Applied preset: {}", cfg.preset.label()));
+            log.push(format!(
+                "Applied preset: {} + {} / {} tuning",
+                cfg.preset.label(),
+                cfg.hw.gpu.vendor.arch_label(),
+                cfg.hw.cpu.topology_label()
+            ));
         } else {
             log.push(format!("Warning: preset file {preset_file} not found in package; skipped."));
         }
@@ -1333,6 +1174,10 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
         register_uninstall_entry(&cfg.install_dir);
     }
 
+    if cfg.apply_nv_profile && cfg.hw.gpu.vendor.is_nvidia() && !cfg.dry_run {
+        maybe_apply_nvidia_shader_heap(&dst_bin.join("tequila.exe"), &mut log);
+    }
+
     Ok(log.join("\r\n"))
 }
 
@@ -1350,9 +1195,11 @@ const ID_CHK_STARTMENU: i32 = 107;
 const ID_BTN_INSTALL: i32 = 108;
 const ID_BTN_CLOSE: i32 = 109;
 const ID_EDIT_LOG: i32 = 110;
+const ID_CHK_NVPROFILE: i32 = 111;
 
 struct UiState {
-    hw: HardwareInfo,
+    hw: hw_detect::HardwareReport,
+    recommended_preset: PresetId,
     source_root: PathBuf,
     font_regular: Hfont,
     font_bold: Hfont,
@@ -1480,13 +1327,13 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v2.13.0 — Direct-UMA Runtime Setup",
+                    hwnd, hinst, "STATIC", "TEQUILA v3.0.0 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
                     SS_NOPREFIX, 0, 18, 14, 688, 28, 0, ui.font_title,
                 );
                 let subtitle = if detect_embedded_payload().is_some() {
-                    "Standalone self-contained installer • Preserves existing saves & warm shader cache • No game files included"
+                    "Self-contained installer • Preserves saves & caches • Everything stays inside install folder • No game files"
                 } else {
-                    "Zero-dependency installer • Preserves existing saves & warm shader cache • No game files included"
+                    "Zero-dependency installer • Preserves saves & caches • Everything stays inside install folder • No game files"
                 };
                 make_child(
                     hwnd, hinst, "STATIC",
@@ -1495,9 +1342,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                 );
 
                 // Hardware detection group
-                make_child(hwnd, hinst, "BUTTON", "Detected Hardware", BS_GROUPBOX, 0, 16, 70, 692, 96, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 28, 92, 668, 34, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.uma_advice, SS_NOPREFIX, 0, 28, 126, 668, 34, 0, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "Detected Hardware (GPU & CPU)", BS_GROUPBOX, 0, 16, 70, 692, 102, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 28, 90, 668, 22, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 28, 112, 668, 22, 0, ui.font_regular);
+                let advice_or_warn = ui.hw.warning_line.as_deref().unwrap_or(&ui.hw.advice_line);
+                make_child(hwnd, hinst, "STATIC", advice_or_warn, SS_NOPREFIX, 0, 28, 134, 668, 32, 0, ui.font_regular);
 
                 // Install destination
                 make_child(hwnd, hinst, "STATIC", "Install Folder (where launch.exe & runner\\ will live):", SS_NOPREFIX, 0, 18, 178, 688, 20, 0, ui.font_bold);
@@ -1540,22 +1389,31 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     let w = to_wide(preset.label());
                     SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
                 }
-                SendMessageW(combo, CB_SETCURSEL, ui.hw.recommended_preset.index(), 0);
+                SendMessageW(combo, CB_SETCURSEL, ui.recommended_preset.index(), 0);
 
                 // Shortcuts
                 let chk_d = make_child(
                     hwnd, hinst, "BUTTON", "Create Desktop shortcut (TEQUILA)",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    18, 358, 300, 24, ID_CHK_DESKTOP, ui.font_regular,
+                    18, 358, 240, 24, ID_CHK_DESKTOP, ui.font_regular,
                 );
                 SendMessageW(chk_d, BM_SETCHECK, BST_CHECKED, 0);
 
                 let chk_s = make_child(
                     hwnd, hinst, "BUTTON", "Create Start Menu shortcut",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    336, 358, 300, 24, ID_CHK_STARTMENU, ui.font_regular,
+                    264, 358, 195, 24, ID_CHK_STARTMENU, ui.font_regular,
                 );
                 SendMessageW(chk_s, BM_SETCHECK, BST_CHECKED, 0);
+
+                if ui.hw.gpu.vendor.is_nvidia() {
+                    let chk_nv = make_child(
+                        hwnd, hinst, "BUTTON", "Apply NVIDIA 2 GB Shader Heap Profile",
+                        WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                        464, 358, 246, 24, ID_CHK_NVPROFILE, ui.font_regular,
+                    );
+                    SendMessageW(chk_nv, BM_SETCHECK, BST_CHECKED, 0);
+                }
 
                 // Status log box
                 let ready_msg = if let Some(p) = detect_embedded_payload() {
@@ -1618,9 +1476,17 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     let game_text = get_control_text(hwnd, ID_EDIT_GAME);
                     let combo = unsafe { GetDlgItem(hwnd, ID_COMBO_PRESET) };
                     let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) } as usize;
-                    let preset = PresetId::ALL.get(sel).copied().unwrap_or(ui.hw.recommended_preset);
+                    let preset = PresetId::ALL.get(sel).copied().unwrap_or(ui.recommended_preset);
                     let desktop = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_DESKTOP), BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
                     let start_menu = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_STARTMENU), BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+                    let apply_nv = if ui.hw.gpu.vendor.is_nvidia() {
+                        unsafe {
+                            let h = GetDlgItem(hwnd, ID_CHK_NVPROFILE);
+                            !h.is_null() && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+                        }
+                    } else {
+                        false
+                    };
 
                     let btn = unsafe { GetDlgItem(hwnd, ID_BTN_INSTALL) };
                     unsafe { EnableWindow(btn, 0); }
@@ -1628,6 +1494,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     unsafe { UpdateWindow(hwnd); }
 
                     let cfg = InstallConfig {
+                        hw: &ui.hw,
                         source_root: ui.source_root.clone(),
                         install_dir: PathBuf::from(install_text.trim()),
                         game_dir: (!game_text.trim().is_empty()).then(|| PathBuf::from(game_text.trim())),
@@ -1635,6 +1502,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         total_uma_mb: ui.hw.total_uma_mb,
                         desktop_shortcut: desktop,
                         start_menu_shortcut: start_menu,
+                        apply_nv_profile: apply_nv,
                         dry_run: false,
                     };
 
@@ -1670,7 +1538,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
     }
 }
 
-fn run_gui(hw: HardwareInfo, source_root: PathBuf) -> i32 {
+fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
+    let recommended_preset = preset_from_tier(hw.tier);
     unsafe {
         let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
         let face = to_wide("Segoe UI");
@@ -1680,6 +1549,7 @@ fn run_gui(hw: HardwareInfo, source_root: PathBuf) -> i32 {
 
         let _ = UI.set(UiState {
             hw,
+            recommended_preset,
             source_root,
             font_regular,
             font_bold,
@@ -1711,7 +1581,7 @@ fn run_gui(hw: HardwareInfo, source_root: PathBuf) -> i32 {
         let x = ((sx - win_w) / 2).max(40);
         let y = ((sy - win_h) / 2).max(40);
 
-        let title = to_wide("TEQUILA v2.13.0 Setup");
+        let title = to_wide("TEQUILA v3.0.0 Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1749,7 +1619,8 @@ fn run_gui(hw: HardwareInfo, source_root: PathBuf) -> i32 {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let hw = detect_hardware();
+    let hw = hw_detect::detect_hardware();
+    let recommended_preset = preset_from_tier(hw.tier);
     let source_root = find_source_root();
 
     if args.is_empty() {
@@ -1763,9 +1634,10 @@ fn main() {
 
     let mut install_dir: Option<PathBuf> = None;
     let mut game_dir: Option<PathBuf> = None;
-    let mut preset = hw.recommended_preset;
+    let mut preset = recommended_preset;
     let mut desktop = true;
     let mut start_menu = true;
+    let mut apply_nv_profile = false;
     let mut dry_run = false;
     let mut probe_only = false;
 
@@ -1774,6 +1646,7 @@ fn main() {
         match args[i].to_ascii_lowercase().as_str() {
             "--probe" | "-p" => probe_only = true,
             "--dry-run" => dry_run = true,
+            "--nv-profile" => apply_nv_profile = true,
             "--no-desktop-shortcut" => desktop = false,
             "--no-start-menu" => start_menu = false,
             "--no-shortcuts" => {
@@ -1790,26 +1663,31 @@ fn main() {
             }
             "--preset" if i + 1 < args.len() => {
                 i += 1;
-                match PresetId::parse_cli(&args[i]) {
-                    Some(p) => preset = p,
-                    None => {
-                        eprintln!("Unknown preset '{}'. Valid: uma-auto, 6gb, 8gb, 8gb-quality, 12gb, 16gb, 4k, keep", args[i]);
-                        std::process::exit(2);
+                if args[i].eq_ignore_ascii_case("auto") || args[i].eq_ignore_ascii_case("recommended") {
+                    preset = recommended_preset;
+                } else {
+                    match PresetId::parse_cli(&args[i]) {
+                        Some(p) => preset = p,
+                        None => {
+                            eprintln!("Unknown preset '{}'. Valid: auto, uma-auto, 6gb, 8gb, 8gb-quality, 12gb, 16gb, 4k, keep", args[i]);
+                            std::process::exit(2);
+                        }
                     }
                 }
             }
             "--version" | "-v" => {
-                println!("TEQUILA-Setup v2.13.0");
+                println!("TEQUILA-Setup v3.0.0");
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("TEQUILA-Setup.exe v2.13.0 — Native Windows Installer for TEQUILA");
+                println!("TEQUILA-Setup.exe v3.0.0 — Native Windows Installer for TEQUILA");
                 println!("Run with no arguments to launch the GUI wizard.");
                 println!("CLI flags:");
-                println!("  --probe                           Print detected GPU/VRAM/UMA/RAM info");
+                println!("  --probe                           Print detected GPU/CPU/VRAM/UMA/RAM info");
                 println!("  --install-dir <path>              Target TEQUILA install folder");
                 println!("  --game-dir <path>                 Optional existing game folder (zero-copy link)");
-                println!("  --preset <uma-auto|6gb|8gb|8gb-quality|12gb|16gb|4k|keep>");
+                println!("  --preset <auto|uma-auto|6gb|8gb|8gb-quality|12gb|16gb|4k|keep>");
+                println!("  --nv-profile                      Apply NVIDIA 2 GB shader heap profile (Admin UAC)");
                 println!("  --no-desktop-shortcut             Skip Desktop .lnk creation");
                 println!("  --no-start-menu                   Skip Start Menu .lnk creation");
                 println!("  --no-shortcuts                    Skip all shortcuts");
@@ -1826,9 +1704,18 @@ fn main() {
 
     println!("TEQUILA Hardware Probe:");
     println!("  {}", hw.summary_line);
-    println!("  {}", hw.uma_advice);
-    println!("  Recommended preset: {}", hw.recommended_preset.label());
-    println!("  Strix Halo detected: {} (AMD: {})", hw.is_strix_halo, hw.is_amd);
+    println!("  {}", hw.cpu_line);
+    println!("  {}", hw.advice_line);
+    if let Some(w) = &hw.warning_line {
+        println!("  WARNING: {w}");
+    }
+    println!("  Recommended preset: {}", recommended_preset.label());
+    println!(
+        "  Vendor: {} | DXR 1.1: {} | Enhanced Barriers: {}",
+        hw.gpu.vendor.arch_label(),
+        hw.gpu.dxr_11,
+        hw.gpu.enhanced_barriers
+    );
 
     if probe_only {
         std::process::exit(0);
@@ -1840,6 +1727,7 @@ fn main() {
     };
 
     let cfg = InstallConfig {
+        hw: &hw,
         source_root,
         install_dir,
         game_dir,
@@ -1847,6 +1735,7 @@ fn main() {
         total_uma_mb: hw.total_uma_mb,
         desktop_shortcut: desktop,
         start_menu_shortcut: start_menu,
+        apply_nv_profile,
         dry_run,
     };
 

@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -83,6 +83,29 @@ fn mark_host_queue_active(kind: u32) {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `WAITING.len()` so empty-queue checks avoid locking.
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Microseconds spent inside nested `host.execute_late` / `host.execute`
+    /// calls during `drain_held()`, subtracted from `EXEC_STAGES_US[5]` so
+    /// the 6 `ExecuteCommandLists` stages remain mutually exclusive.
+    static DRAIN_EXEC_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn waiting_add(q: usize) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&q) {
+        waiting.push(q);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
+
+fn waiting_remove(q: usize) {
+    let mut waiting = lock(&WAITING);
+    waiting.retain(|&w| w != q);
+    WAITING_LEN.store(waiting.len(), Ordering::Release);
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -291,7 +314,11 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
+        let t = crate::cardzones::times().then(std::time::Instant::now);
         let (taken, order) = crate::list::detach(&lists[..first]);
+        if let Some(t) = t {
+            crate::host::note_exec_stage(0, t.elapsed().as_micros() as u64);
+        }
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
@@ -311,7 +338,11 @@ fn submit_cut(this: This, lists: &[This]) {
     // the present runs what the queues still hold before it shows anything.
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
+        let t = crate::cardzones::times().then(std::time::Instant::now);
         let parts = crate::list::detach_parts(&lists[first..]);
+        if let Some(t) = t {
+            crate::host::note_exec_stage(0, t.elapsed().as_micros() as u64);
+        }
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -330,14 +361,20 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        waiting_add(this as usize);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
+    let rel_t = crate::cardzones::times().then(std::time::Instant::now);
+    if rel_t.is_some() {
+        DRAIN_EXEC_US.with(|c| c.set(0));
+    }
     release_held(false, Releaser::Queue);
+    if let Some(t) = rel_t {
+        let total = t.elapsed().as_micros() as u64;
+        let nested = DRAIN_EXEC_US.with(|c| c.replace(0));
+        crate::host::note_exec_stage(5, total.saturating_sub(nested));
+    }
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -358,11 +395,19 @@ fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut queues = Vec::new();
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        {
+            let w = lock(&WAITING);
+            queues.clear();
+            queues.extend_from_slice(&w);
+        }
+        if queues.is_empty() {
+            break;
+        }
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -412,6 +457,9 @@ fn drain_held(all: bool) {
                     }
                     Held::Run(mut lists, mut order, mut after) => {
                         if crate::perf_flags::opt_coalesce_parts() {
+                            // SAFETY: live queue under `RELEASING` lock (`drain_held`).
+                            let kind = unsafe { (*(q as *const Queue)).kind };
+                            let other_q = crate::queues::other(crate::queues::for_kind(kind));
                             loop {
                                 let mut k = 0usize;
                                 let mut extra_after = [0u64; 2];
@@ -426,6 +474,11 @@ fn drain_held(all: bool) {
                                         }
                                         Some(Held::Value(w)) => match value_met(w) {
                                             Some(met_after) => {
+                                                // Never hoist a cross-queue wait ahead of an
+                                                // independent pre-wait part (`G1` overlap fix).
+                                                if met_after[other_q] > after[other_q] {
+                                                    break false;
+                                                }
                                                 for (ea, ma) in extra_after.iter_mut().zip(met_after) {
                                                     *ea = (*ea).max(ma);
                                                 }
@@ -433,7 +486,12 @@ fn drain_held(all: bool) {
                                             }
                                             None => break false,
                                         },
-                                        Some(Held::Run(..)) => break true,
+                                        Some(Held::Run(_, _, next_after)) => {
+                                            if next_after[other_q] > after[other_q] {
+                                                break false;
+                                            }
+                                            break true;
+                                        }
                                         None | Some(Held::Signal(..)) => break false,
                                     }
                                 };
@@ -490,7 +548,12 @@ fn drain_held(all: bool) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
+                            let exec_t = crate::cardzones::times().then(std::time::Instant::now);
                             host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            if let Some(t) = exec_t {
+                                let us = t.elapsed().as_micros() as u64;
+                                DRAIN_EXEC_US.with(|c| c.set(c.get().saturating_add(us)));
+                            }
                         } else {
                             let _ = after;
                             let ran = {
@@ -498,7 +561,12 @@ fn drain_held(all: bool) {
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
+                                        let exec_t = crate::cardzones::times().then(std::time::Instant::now);
                                         host.execute(&runs);
+                                        if let Some(t) = exec_t {
+                                            let us = t.elapsed().as_micros() as u64;
+                                            DRAIN_EXEC_US.with(|c| c.set(c.get().saturating_add(us)));
+                                        }
                                         true
                                     }
                                     None => false,
@@ -531,7 +599,7 @@ fn drain_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                waiting_remove(q);
             }
         }
         if !moved {
@@ -548,7 +616,7 @@ fn drain_held(all: bool) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -585,7 +653,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -749,6 +817,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -919,12 +988,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            waiting_add(this as usize);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }

@@ -1,14 +1,14 @@
 # TEQUILA
 
-**A Direct-UMA compatibility runtime for AMD Strix Halo APUs, handhelds and RDNA 2 / 3 / 3.5 / 4 GPUs on Windows 11.**
+**A multi-vendor DirectX 12 compatibility runtime for NVIDIA RTX, AMD Radeon (RDNA 2 / 3 / 3.5 / 4 & Strix Halo / handheld APUs), and Intel Arc GPUs on Windows 11.**
 
-Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM**.
+Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM** with **100% lossless Xbox Series X visuals**.
 
 > **Disclaimer:** this repository, its installer and its releases contain **no third-party application files, code or copyrighted assets**. You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`) and is not affiliated with or endorsed by any developer or publisher.
 
-**[⬇ Download the latest release](https://github.com/neon-agi/tequila/releases)** (`v2.13.1`): a standalone installer (`TEQUILA-v2.13.1-Setup.exe`) or a portable ZIP (`TEQUILA-v2.13.1-portable-windows-amd.zip`).
+**[⬇ Download the latest release](https://github.com/neon-agi/tequila/releases)** (`v3.0.0`): standalone installer (**`TEQUILA-v3.0.0-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.0.0-portable-windows-x64.zip`**).
 
-**Contents:** [Quick start](#quick-start) · [Which preset?](#which-preset-should-i-use) · [Launcher & hotkeys](#launcher-flags--hotkeys) · [Benchmarks](#benchmarks) · [BIOS UMA guide](#bios-uma-memory-guide-32-gb-strix-halo) · [How it works](#how-it-works) · [Stability rules](#stability-rules) · [Build](#build-from-source)
+**Contents:** [Quick start](#quick-start) · [Self-contained folder guarantee](#100-self-contained-install-folder) · [Multi-vendor GPU & CPU matrix](#multi-vendor-gpu--cpu-auto-tuning) · [Benchmarks](#benchmarks-v300--lossless-xbox-series-x) · [Automated benchmarking & reports](#automated-benchmarking--sharing-reports) · [New & changed settings](#new--changed-settings-in-v300) · [Launcher & hotkeys](#launcher-flags--hotkeys) · [BIOS UMA guide](#bios-uma-memory-guide-32-gb-strix-halo) · [Stability rules](#stability-rules) · [Build](#build-from-source)
 
 ---
 
@@ -19,115 +19,190 @@ Benchmarked on **Ryzen AI Max+ 392 · Radeon 8060S · 32 GB unified RAM**.
 | | |
 | :-- | :-- |
 | **OS** | Windows 11 x64 |
-| **CPU** | x86-64-v3 (`AVX2`): AMD Zen 2–5 or Intel Core. AVX-512 is used automatically on Zen 4 / 5 |
-| **GPU** | DirectX 12 Ultimate with Ray Tracing Tier 1.1: `6 GB+` VRAM, or a `16 GB+` unified-memory APU |
-| **Driver** | AMD Adrenalin **26.11+** (or the current OEM driver on handhelds) |
+| **CPU** | x86-64-v3 (`AVX2`): AMD Zen 2–5 or Intel Core (hybrid P+E, dual-CCD, and X3D auto-detected). AVX-512 is used automatically on Zen 4 / 5 |
+| **GPU** | DirectX 12 Ultimate with **Ray Tracing Tier 1.1** and **Enhanced Barriers**: `6 GB+` VRAM discrete GPU, or `16 GB+` unified-memory APU |
+| **Drivers** | AMD Adrenalin **26.11+**, current NVIDIA Game Ready driver, or current Intel Arc Graphics driver |
 
 ### Option 1: Installer (recommended)
 
-1. Download **`TEQUILA-v2.13.1-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases) and run it.
-2. The installer will:
-   - detect your GPU, VRAM and RAM (UMA or discrete) and pick the matching preset;
-   - link your existing application folder **without copying 100+ GB**;
-   - install **`GameSetup.exe`** (change preset, resolution, FSR, frame generation, memory limits, quality options, controls) and **`uninstall.exe`** (removes TEQUILA and leaves your application files alone);
-   - keep your saved data and shader cache (`runner\cache\`) on upgrades, and back up `settings.ini` to `settings.ini.bak` when you switch presets.
+1. Download **`TEQUILA-v3.0.0-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases) and run it.
+2. The installer automatically:
+   - detects your **GPU vendor & architecture** (strictly preferring discrete RTX / Arc / Radeon over integrated Ryzen/Intel iGPUs, plus DXR 1.1 & Enhanced Barriers check) and **CPU topology** (`hybrid P+E`, `asymmetric X3D`, `dual-CCD`, `4C/6C`);
+   - links your existing game folder **without copying 100+ GB** (`runner\game_dir.txt`);
+   - installs **`launch.exe`**, **`benchmark.exe`**, **`GameSetup.exe`**, and **`uninstall.exe`**;
+   - offers an optional NVIDIA-only **"Apply NVIDIA 2 GB Shader Heap Profile"** checkbox (elevates via UAC only if your driver heap is below `1024 MiB`);
+   - preserves your saved games (`runner\data\`) and warm shader cache (`runner\cache\`) on upgrades, backing up `settings.ini` to `settings.ini.bak` when switching presets.
 3. Start with **`launch.exe`** (or **Save & Launch** in `GameSetup.exe`).
 
-> **First launch:** shaders compile once for your GPU (about 10–25 minutes, progress shown on screen). Later launches boot in roughly **8 seconds**.
+> **First launch:** shaders compile once for your GPU (about 10–25 minutes, progress shown on screen). v3.0.0 persists compiled pipeline blobs and collects allocator arenas immediately upon preload completion and hold release for rock-solid first runs. Subsequent launches boot in roughly **8 seconds**.
 
 ### Option 2: Portable ZIP
 
-1. Extract `TEQUILA-v2.13.1-portable-windows-amd.zip` anywhere (for example `D:\Games\TEQUILA\`).
-2. Run `GameSetup.exe`, choose your application folder and preset.
-3. Run `launch.exe`.
+1. Extract **`TEQUILA-v3.0.0-portable-windows-x64.zip`** anywhere (for example `D:\Games\TEQUILA\`).
+2. Run **`GameSetup.exe`**, choose your game folder and preset.
+3. Run **`launch.exe`**.
 
-*Upgrading a portable install: overwrite only `launch.exe`, `GameSetup.exe`, `uninstall.exe`, `presets\` and `runner\bin\`. Keep `runner\cache\`, `runner\data\` and `runner\options.ini`.*
+*Upgrading a portable install: overwrite only `launch.exe`, `benchmark.exe`, `GameSetup.exe`, `uninstall.exe`, `presets\` and `runner\bin\`. Keep `runner\cache\`, `runner\data\`, `runner\bench\` and `runner\options.ini`.*
 
 ### Unattended install
 
 ```powershell
-# Show detected hardware tier and recommended preset
-.\TEQUILA-v2.13.1-Setup.exe --probe
+# Show detected GPU, CPU topology, DXR/EB status, tier, and recommended preset
+.\TEQUILA-v3.0.0-Setup.exe --probe
 
-# Install with a zero-copy link and a preset (uma-auto, 6gb, 8gb, 8gb-quality, 12gb, 16gb, 4k)
-.\TEQUILA-v2.13.1-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset uma-auto
+# Install with zero-copy link, auto-detected preset, and optional NVIDIA 2 GB shader heap
+.\TEQUILA-v3.0.0-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
+```
+
+Valid `--preset` values: `auto`, `uma-auto`, `6gb`, `8gb`, `8gb-quality`, `12gb`, `16gb`, `4k`, `keep`.
+
+---
+
+## 100% self-contained install folder
+
+Everything TEQUILA writes, caches, logs, or captures stays **strictly inside your install folder** — zero hidden `%APPDATA%` clutter, zero `%TEMP%` NGX leaks, zero stray reports elsewhere on disk:
+
+```text
+<InstallDir>\
+├── launch.exe            # Launcher (reads runner\options.ini, manages restarts & logs)
+├── benchmark.exe         # Automated benchmark, PresentMon capture & PortWatch report pack generator
+├── GameSetup.exe         # Pre-launch hardware detector & multi-vendor options configurator
+├── uninstall.exe         # Surgical uninstaller (never touches game\ or non-TEQUILA files)
+├── presets\              # Lossless Xbox Series X & 6 GB entry preset templates + bench scripts
+└── runner\
+    ├── bin\              # tequila.exe, Agility SDK (D3D12\), fsr\, xess\, presentmon\, shader-replace\ (97 .dxil)
+    ├── cache\            # Warm shader cache, compiled pipeline blobs, dstorage, images, and ngx\ (DLSS data)
+    ├── data\             # Saves & in-game settings.ini (protected on upgrades and optional uninstall keep)
+    ├── logs\             # Per-run logs (runNNN-*.log), latest play.log mirror, runs.tsv, raw PresentMon CSVs
+    ├── bench\            # Automated bench scripts, suites, golden snapshots, history.jsonl & reports\
+    │   ├── golden\       # Isolated golden save snapshots (never modifies runner\data\ saves)
+    │   ├── reports\      # Shareable bench-runNNN.md, portwatch-runNNN.md, *-pm.csv & proof PNGs
+    │   └── suites\       # Custom A/B suite INI files
+    ├── options.ini       # Runtime & overlay configuration
+    ├── controls.ini      # Mouse & keyboard / right-stick bindings
+    └── bindings.ini      # Custom key mappings
 ```
 
 ---
 
-## Which preset should I use?
+## Multi-vendor GPU & CPU auto-tuning
 
-Fixed presets enforce their VRAM and RAM limits (check live in the **`F9`** overlay). **UMA Auto** unlocks the full unified memory pool on APUs and handhelds, even with BIOS VRAM on `Auto` (512 MB).
+All presets at **`>= 8 GB` discrete VRAM** and **`>= 24 GB` UMA** use **100% lossless Xbox Series X visuals** (`rt_dynamic_shadows = on`, `global_illumination_quality = medium`, `texture_detail = full`, `upscaler_sharpening = off`, all shadow/volumetrics/mirror/BVH/grass keys at `default`). Only the **`6 GB` discrete / `16 GB` UMA entry tier** uses `console = series-s` and `texture_detail = 1 level down` to prevent OOM crashes.
 
-| Hardware | Preset | Target |
-| :-- | :-- | :-- |
-| Strix Halo (32–128 GB) | **UMA Auto** (or `16 GB 4K`) | 1440p / 4K FSR Quality |
-| 16 GB handhelds | **UMA Auto** (or `6 GB`) | 1080p FSR Performance + `2x FG` |
-| 24–32 GB handhelds | **UMA Auto** (or `8 GB`) | 1080p FSR Balanced / Performance |
-| 6 GB | `6 GB / 12 GB RAM` | 1080p FSR Performance |
-| 8 GB | `8 GB / 16 GB RAM` | 1080p FSR Balanced / Quality |
-| 12 GB | `12 GB / 16 GB RAM` | 1440p FSR Performance / Balanced |
-| 16 GB or more | `16 GB / 32 GB RAM` or `16 GB 4K` | 1440p / 4K FSR Quality |
+### GPU architecture matrix
 
-> **4 GB GPUs** (and handhelds without Ray Tracing Tier 1.1, such as the Steam Deck) are below the minimum: ray tracing structures, sparse geometry, render targets and descriptor heaps need about `3.6 GB` of non-spillable VRAM.
+| GPU Family | Default Upscaler | Default Frame Gen | Low Latency & Extra Tuning |
+| :-- | :-- | :-- | :-- |
+| **NVIDIA RTX 20 (Turing)** | DLSS | FSR 3.1 FG | `reflex = on`, `nvapi_cvv = on`, optional `2 GB` shader heap profile |
+| **NVIDIA RTX 30 (Ampere)** | DLSS | FSR 3.1 FG | `reflex = on`, optional `2 GB` shader heap profile |
+| **NVIDIA RTX 40 (Ada)** | DLSS | DLSS-G | `reflex = on`, optional `2 GB` shader heap profile |
+| **NVIDIA RTX 50 (Blackwell)** | DLSS | DLSS-G (`2x/3x/4x`) | `reflex = on`, optional `2 GB` shader heap profile |
+| **AMD RDNA 2 (RX 6000, 680M/660M)** | FSR `3.1.6` | FSR `3.1` FG | `antilag2 = off`, `fg_proxy = off`, RDNA 2 shader guards auto-active |
+| **AMD RDNA 3 (RX 7000, 780M/760M, Z1E)** | FSR `3.1.6` | FSR `3.1` FG | `antilag2 = off`, `fg_proxy = off`, `wave64`-only overrides skipped on wave32 |
+| **AMD RDNA 3.5 (Strix Halo 8060S/8050S, 890M/860M)** | FSR `3.1.6` | FSR `3.1` FG | `antilag2 = off`, `fg_proxy = off`, native `amd_fast_lower`, `uma_mode = on` on `>= 24 GB` UMA |
+| **AMD RDNA 4 (RX 9000)** | FSR **Auto (`FSR 4`)** | FSR **Auto** | `antilag2 = off`, `fg_proxy = off`, RDNA 4 `amd_leave_out = default` |
+| **Intel Arc (Alchemist / Battlemage / Lunar & Core Ultra)** | FSR `3.1.6` | FSR `3.1` FG (or optional `XeSS FG` via `runner\bin\xess\`) | `antilag2 = off`, `fg_proxy = off`, `TEQUILA_XESS_PATH` pinned to install folder |
+
+### CPU topology tuning (`tools/hw_detect.rs`)
+
+| CPU Topology | `cpu_cores` | `recording_threads` | `compile_threads` |
+| :-- | :---: | :---: | :---: |
+| **4 physical cores** | `fast` | `5` (with async compute) | `4` (if `<= 8T`) / `default` |
+| **6 physical cores (non-hybrid or `<= 4` P-cores)** | `fast` | `6` | `4` (if `<= 8T`) / `default` |
+| **8+ cores / hybrid P+E / dual-CCD / X3D** | `fast` | `default` (`8T-SQ`) | `default` |
+
+*Override manually anytime in `GameSetup.exe` (`CPU Affinity` / `Rec. Threads`) or `runner\options.ini`.*
 
 ---
+
+## Benchmarks (`v3.0.0` — Lossless Xbox Series X)
+
+Measured via **`benchmark.exe --golden downtown`** (isolated copy, real saves untouched) on **Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA (`16,206 MB` `L1`) · Driver `32.0.32029.2010` · FSR `3.1.6` Quality · FG `off` · `rt_dynamic_shadows = on` · `global_illumination_quality = medium` · `texture_detail = full` · `upscaler_sharpening = off` · all `[untested]` keys `default` · `97` `.dxil` overrides (`refused = 0`)**.
+
+| Preset (Internal → Output) | PresentMon Avg FPS | 1% / 0.1% Low | Med / p95 / p99 ms | Jitter med / p95 | GPU Busy (% bound) | Peak L1 / Proc RAM | Flip Mode |
+| :-- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1080p Quality** (`1280×720 → 1920×1080`, Run #123) | **`50.62 fps`** (`2,531 f`) | `34.33 / 15.60 fps` | `19.75 / 21.64 / 23.04 ms` | `0.55 / 2.00 ms` | `18.15 ms` (`87.7%`) | `8.01 / 9.27 GB` | `100%` HW Indep Flip |
+| **1440p Quality** (`1712×960 → 2560×1440`, Run #124) | **`43.31 fps`** (`2,165 f`) | `19.72 / 5.20 fps` | `23.15 / 25.24 / 26.40 ms` | `0.36 / 1.81 ms` | `22.00 ms` (`94.1%`) | `8.45 / 9.36 GB` | `100%` HW Indep Flip |
+| **4K Quality** (`2560×1440 → 3840×2160`, Run #125) | **`28.48 fps`** (`1,424 f`) | `16.08 / 5.51 fps` | `36.74 / 37.93 / 39.08 ms` | `0.42 / 1.48 ms` | `33.66 ms` (`92.0%`) | `10.46 / 9.59 GB` | `100%` HW Indep Flip |
+
+- All 3 runs completed with **`0` dropped presents**, **`0` errors**, **`0 MB` spill into shared `L0`**, and **`100% Hardware: Independent Flip`**.
+- Full raw logs, PresentMon CSVs, and proof screenshots are stored under `runner\bench\reports\` (see `docs\SESSION_02_V130_STRIX_HALO.md` §24).
+
+---
+
+## Automated benchmarking & sharing reports
+
+`benchmark.exe` ships with every install (and can also be triggered directly from the in-game **`F9`** menu or **`launch.exe --benchmark`**). It bundles **PresentMon 2.6.0**, captures a mid-run proof PNG with the Full Perf HUD visible, and **never touches your real saves** (every run uses an isolated `runner\bench\active_data\` folder).
+
+### Common commands (run from `<InstallDir>`)
+
+```powershell
+# 1. Snapshot your current save once as a repeatable golden benchmark scene
+.\benchmark.exe --save-golden downtown
+
+# 2. Run a single automated benchmark against that snapshot
+.\benchmark.exe --golden downtown --settings .\presets\settings-1440p-quality.ini --label my-1440p-run
+
+# 3. View your autonomous history ledger or compare two runs side by side
+.\benchmark.exe --history
+.\benchmark.exe --compare 123 124
+.\benchmark.exe --compare-latest
+
+# 4. Run built-in A/B comparisons or a custom INI suite
+.\benchmark.exe --ab-ace
+.\benchmark.exe --ab-fence
+.\benchmark.exe --suite .\runner\bench\suite-example.ini
+```
+
+### Sharing a benchmark report
+
+After each run completes, share the generated files directly from **`<InstallDir>\runner\bench\reports\`**:
+
+| Artifact | Path | What it contains |
+| :--- | :--- | :--- |
+| **Summary report** | `runner\bench\reports\bench-run<NNN>.md` | FPS, p99, jitter, CPU prep, GPU gfx/cmp breakdown |
+| **PortWatch submission pack** | `runner\bench\reports\portwatch-run<NNN>.md` | Hardware, driver, settings, PresentMon summary & artifact list |
+| **PresentMon CSV (trimmed)** | `runner\bench\reports\portwatch-run<NNN>-pm.csv` | `BENCH_START..BENCH_END` PresentMon v2 CSV for leaderboard upload |
+| **Proof screenshot** | `runner\bench\reports\portwatch-run<NNN>.png` | Mid-benchmark PNG with the translucent Full Perf HUD visible |
+| **Full raw log & CSVs** | `runner\logs\run<NNN>-*.log` / `run<NNN>-pm.csv` / `run<NNN>-frames.csv` | Complete telemetry for debugging |
+
+---
+
+## New & changed settings in `v3.0.0`
+
+| Setting | File / Menu | Default | Description |
+| :--- | :--- | :---: | :--- |
+| **`panel_corner`** | `options.ini` / `F10` / `F9` / `GameSetup` | `top-left` | **8 even HUD placements:** `top-left`, `top-center`, `top-right`, `left-center` (*Left Centered*), `right-center` (*Right Centered*), `bottom-left`, `bottom-center`, `bottom-right` |
+| **`panel_opacity`** | `options.ini` / `F10` / `GameSetup` | `75` | Translucent obsidian-glass card opacity (`0`, `25`, `50`, `75`, `85`, `100`) |
+| **`upscaler`** | `settings.ini` / `F10` / `GameSetup` | Vendor auto | Restored multi-vendor choice: `dlss` (NVIDIA), `fsr`, `off` |
+| **`frame_generator`** | `settings.ini` / `F10` / `GameSetup` | Vendor auto | Multi-vendor frame generator: `dlss` (RTX 40/50), `fsr`, `xess` (in `GameSetup` via `runner\bin\xess\`) |
+| **`xess_fg`** | `options.ini` / `GameSetup` | `off` | Intel XeSS Frame Generation multiplier (`off`, `2`, `3`, `4`); `TEQUILA_XESS_PATH` pinned inside `<InstallDir>\runner\bin\xess\` |
+| **`fsr_version` / `fsr_fg_version`** | `options.ini` / `GameSetup` | `default` | Vendor-neutral auto: FSR 4 on RDNA 4, auto-pins `3.1.6` / `3.1` on RDNA 1–3.5 & APUs |
+| **`amd_fast_fp`** | `options.ini` | `default` | AMD RDNA fast FP flags (`default`/`0` = strict-safe `0x19`, `1` = opt-in `0x1f`) |
+| **`tlas_fast_build`** | `options.ini` | `off` | Optional fast TLAS ray-tracing build mode |
+| **`gpu_pacer`** | `options.ini` | `off` | Optional title-frame GPU pacer when Anti-Lag 2 & FG are off |
+| **`ace_compute`** | `options.ini` / `F9` | `default` | Hardware ACE async compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) |
+| **`fence_wait`** | `options.ini` / `F9` | `default` | Blocking `WaitOnAddress` detour for the title's busy-wait GPU fence spin loop |
+| **`recording_threads`** | `options.ini` / `F9` / `GameSetup` | `default` | `default` (`8T-SQ`), `5` (with async compute), `6`, `7`, or `8` |
+| **`UI Style: Modern` & `Untested` tab** | Removed | — | Stripped from `F10` in favor of a clean 2-tab translucent glass menu (`Picture`, `Controls`) |
+
+---
+
 ## Launcher flags & hotkeys
 
 ```powershell
-.\launch.exe                # normal start
-.\launch.exe --profile      # GPU/CPU pass telemetry in runner\logs\play.log
+.\launch.exe                # normal start (auto-detects console profile & GPU/CPU defaults)
+.\launch.exe --profile      # GPU/CPU pass telemetry in runner\logs\runNNN-*.log
+.\launch.exe --benchmark    # launch benchmark.exe directly
 ```
 
 | Key | Action |
 | :-- | :-- |
-| **`F9`** | Performance overlay: FPS, frame-time graph, RAM / VRAM pools, version |
-| **`F10`** | Settings menu: upscaler, FSR `2x` frame generation, sharpening, quality options, and the live **Controls** tab (keyboard stick keys `I/K/J/L`, `Mouse1`–`Mouse5`, Classic / Modern / Custom profiles saved to `runner\controls.ini`) |
+| **`F8`** | Cycle the translucent obsidian-glass **Performance HUD** (`Full` → `Mini` → `Off`) |
+| **`F9`** | Run menu: HUD mode/placement, drop marker, toggle PresentMon CSV, queue/ACE/fence controls, Restart & Benchmark trigger |
+| **`F10`** | Clean 2-tab translucent glass **Settings** menu (`Picture` with live HUD Position & Opacity, `Controls` with live rebinding) |
 | **`F6`** | Capture / release the 1:1 mouse camera (`[` / `]` change sensitivity) |
-
-Auto-switching keyboard+mouse / PlayStation / Xbox button prompts are on by default.
-
----
-
-## Benchmarks
-
-**Setup:** Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA · FSR 3.1.6 Quality · GI Medium · VRR · frame generation off unless stated. Scenes are grouped by draw calls per frame so equal complexity is compared.
-
-| Resolution | Internal → Output |
-| :-- | :-- |
-| **1080p** | `1280×720 → 1920×1080` |
-| **1440p** | `1712×960 → 2560×1440` |
-| **4K** | `2560×1440 → 3840×2160` |
-
-### Frame rate and 99th-percentile frame time (higher fps is better; lower p99 is better)
-
-| Scene complexity (draws / frame) | 1080p | 1440p | 4K |
-| :-- | :--: | :--: | :--: |
-| **Light** (3,000–5,500) | **42.2 fps** · 31.0 ms | **35.7 fps** · 32.2 ms | **24.0 fps** · 61.1 ms |
-| **Medium** (5,500–7,500) | **38.1 fps** · 31.0 ms | **32.5 fps** · 34.8 ms | **21.0–21.6 fps** · n/a |
-| **Heavy** (7,500–10,000) | **33.4 fps** · 34.6 ms | **29.6 fps** · 39.1 ms | **20.3 fps** · 95.7 ms |
-| **Very heavy** (10,000+) | **30.6 fps** · 39.0 ms | **27.2 fps** · 40.8 ms | **18.1 fps** · 75.0 ms |
-| **Frame generation `2x`** | **74.9–87.1 fps** | **57.5 fps** | n/a |
-
-### Smoothness and memory
-
-| | 1080p | 1440p | 4K |
-| :-- | :--: | :--: | :--: |
-| **Frame-time jitter**, median / p95 (light scene) | 1.08 / 4.16 ms | 1.00 / 3.50 ms | 2.34 ms median |
-| **CPU draw prep**, ms per 1k draws | 0.23–0.29 | 0.31 | 0.16 |
-| **Process RAM** | 8.2–9.4 GB | 5.5 GB median | 7.7–7.9 GB |
-| **GPU memory in `L1`** | 8.5–9.1 GB | 12.1 GB median | 9.8–11.2 GB |
-| **Spill into shared `L0`** | 0 MB | 0 MB | 0 MB |
-
-Everything fits inside the `16.2 GB` dedicated pool, and a warm boot takes about 8.5 seconds. In a 2 h 26 m endurance run at 1440p, `84.1%` of 1-second windows stayed under 45 ms, with `1,993 MB` of mips kept resident.
-
-### Improvement over the `v0.0.1` baseline
-
-| Resolution | Light scene fps | p99 frame time |
-| :-- | :--: | :--: |
-| **1080p** | **+30.8%** (32.4 → 42.2) | `-12.6 ms` (light scene) |
-| **1440p** | **+10.9%** (32.2 → 35.7) | `-10.8 ms` (light), `-8.5 ms` (heavy) |
-| **4K** | **+8.4%** (22.1 → 24.0) | `-9.1 ms` (medium), `-49 ms` (very heavy) |
+| **`F7`** | Toggle first-person view |
 
 ---
 
@@ -135,31 +210,9 @@ Everything fits inside the `16.2 GB` dedicated pool, and a warm boot takes about
 
 TEQUILA works with `Auto` (512 MB), `8 GB` and `16 GB` BIOS UMA carveouts.
 
-- **No BIOS change (`Auto`):** pick **UMA Auto** in `GameSetup.exe`. TEQUILA detects total unified RAM (32 GB → up to `15 GiB`, 64 GB+ → up to `20 GiB`) and unlocks the GPU budget, full streaming, `1.5–2 GB` of kept mips, hot `.dxil` and whole-buffer geometry.
-- **Dedicated 4K:** set UMA to **`16 GB`** so the whole `9.8–11.2 GB` working set stays inside dedicated `L1`. Close heavy browsers and IDEs, since Windows keeps only 16 GB of RAM.
+- **No BIOS change (`Auto`):** pick **UMA Auto** in `GameSetup.exe`. TEQUILA detects total unified RAM (32 GB → up to `15 GiB`, 64 GB+ → up to `20 GiB`) and unlocks the GPU budget, full streaming, kept mips, hot `.dxil` and whole-buffer geometry.
+- **Dedicated 4K:** set UMA to **`16 GB`** so the entire `10.46 GB` 4K Quality working set stays inside dedicated `L1`.
 - **1080p / 1440p with multitasking:** `Auto` or `8 GB` UMA leaves 24+ GB to Windows while `UMA Auto` keeps shaders and geometry resident.
-
----
-
-## How it works
-
-### Direct Strix Halo UMA memory engine
-- **Parallel direct `GPU_UPLOAD` heap** (`TEQUILA_UMA_DIRECT_HEAP=1`): a persistently mapped heap written by all Zen 5 cores removes thousands of `CopyBufferRegion` calls per frame and cuts copy-queue stalls by `92%`.
-- **AVX-512 diff-copy on `WRITE_BACK L0`** (`TEQUILA_UMA_DIRECT_BUFOBJ=1`, `TEQUILA_UMA_DIRECT_TAKEN=1`): dirty-page tracking plus masked diff-copy shows `95–99.8%` of copy traffic was unchanged bytes (`7.79 → 0.10–0.40 MB` per frame).
-- **Zero-slack pools:** sparse tiles in `8 MiB` card tiles, small copies packed into `256 KiB` copy heaps (about `1.1 GB` RAM saved), unused write-combined pages decommitted early (`274 MB` saved).
-
-### RDNA 3.5 shader translator and curated SM 6.6 overrides
-- **Native fast lowering** (`TEQUILA_AMD_FAST_LOWER=1`): hardware `legacyF32ToF16` (1 op instead of 42), native `FMax` / `FMin` / `Frc` and NaN-safe constant `legacy_mul`, while variable-operand `legacy_mul` and `med3` stay exact.
-- **Entry hoisting and loop-preheader LICM:** uniform CBV and root-table reads move behind early-out branches, which removes VGPR bloat in culled mesh pipelines. Also: `dwordx4` load coalescing, 2-bit `t252` shift packing, AMD user-SGPR root signatures.
-- **Hand-tuned 4K overrides:** post-process early-outs, a wave-size-64 histogram pass without redundant loads, a scalarized final-output pass, and ray-tracing compute shaders upgraded to `float16_t` math and `Load4`.
-
-### Submission, ray tracing and frame pacing
-- **Fast dynamic BLAS and barrier coalescing** (`TEQUILA_OPT_RT_FAST_DYNAMIC_BLAS=1`): total RT builds take `0.58–1.05 ms`.
-- **Submission coalescing** (`TEQUILA_OPT_COALESCE_PARTS=1`, `TEQUILA_OPT_COALESCE_EXEC=1`): queue-wait cuts of `38–68%`.
-- **Warm PSO retention:** pixel shaders and thousands of graphics PSOs are built at startup, so previously seen content stays hitch-free.
-- **GPU-completion present pacing** (`TEQUILA_OPT_PACE_PRESENT=1`): frame `N` is submitted first, then `Present` waits on frame `N-1`, giving `-51%` median jitter and `6–9 ms` tighter p99.
-- **Startup and memory:** tiered `.dxil` purge, `2,048 MB` kept-mip cache inside `16 GB` `L1`, many skipped `CreateRootSignature` calls on warm boots, and trimmed compile workers.
-- **Overlay and input:** F9 telemetry renders off-present at 2 Hz (no frame spikes); F10 stays focused on AMD essentials plus live controls rebinding.
 
 ---
 
@@ -167,10 +220,10 @@ TEQUILA works with `Auto` (512 MB), `8 GB` and `16 GB` BIOS UMA carveouts.
 
 Verified on Strix Halo (Radeon 8060S):
 
-- Keep **`fsr_version = 3.1.6`** in `runner\options.ini` (FSR 4 falls back to slow FP8 on RDNA 3.5).
-- Keep **`fg_proxy = off`** (alternating black frames with 2x FG) and **`antilag2 = off`** (GPU hangs).
+- Keep **`fsr_version = default`** (auto-pins `3.1.x` on pre-RDNA-4) or **`3.1.6`** on RDNA 1–3.5 APUs to avoid slow FSR 4 FP8 fallback.
+- Keep **`fg_proxy = off`** (prevents alternating black frames with 2x FG) and **`antilag2 = off`** (prevents GPU hangs on 8060S).
 - Keep **`global_illumination_quality`** at `medium` or `high` (`low` makes lighting flicker).
-- Keep **`TEQUILA_ALIAS_SHARE=0`** (edge halos on RDNA 3.5) and **`uma_zerocopy = off`**.
+- Keep **`alias_share = off`** on `>= 8 GB` discrete & `>= 24 GB` UMA systems (prevents blue silhouette edge halos on RDNA 3.5) and **`uma_zerocopy = off`**.
 - Never enable **`vrs_enabled = on`** or bulk-enable untested settings in `settings.ini`.
 
 ---
@@ -180,26 +233,28 @@ Verified on Strix Halo (Radeon 8060S):
 **Prerequisites:** Windows 11 x64, the Rust toolchain from `rust-toolchain.toml`, Visual Studio 2022 C++ Build Tools (MSVC) and a Windows 10/11 SDK (`dxc.exe`).
 
 ```powershell
-# 1. Runtime (portable x86-64-v3 + runtime AVX-512; compiles the HLSL overrides via dxc)
+# 1. Runtime (portable x86-64-v3 + runtime AVX-512; compiles the 97 HLSL overrides via dxc)
 cargo build --offline --locked --release -p tequila
 Copy-Item target\release\tequila.exe ..\installed\runner\bin\tequila.exe -Force
-Copy-Item target\shader-replace\* ..\installed\runner\bin\shader-replace\ -Recurse -Force
+Copy-Item target\shader-replace\* ..\installed\runner\bin\shader-replace\ -Force
 
-# 2. Launcher, configurator, uninstaller, installer
+# 2. Launcher, benchmark runner, configurator, uninstaller, installer stub
 $flags = "--edition","2024","-C","opt-level=3","-C","target-cpu=x86-64-v3","-C","strip=symbols","-C","link-arg=/DEBUG:NONE","-D","warnings"
+New-Item -ItemType Directory -Path target\installer -Force | Out-Null
 rustc @flags launcher\main.rs    -o ..\installed\launch.exe
+rustc @flags benchmark\main.rs   -o ..\installed\benchmark.exe
 rustc @flags gamesetup\main.rs   -o ..\installed\GameSetup.exe
 rustc @flags uninstaller\main.rs -o ..\installed\uninstall.exe
 rustc @flags installer\main.rs   -o target\installer\TEQUILA-Setup.exe
 
 # 3. Package the installer, portable ZIP and SHA-256 checksums
-powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v2.13.1
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.0.0
 ```
 
 ---
 
 ## Credits & license
 
-- TEQUILA Strix Halo Direct-UMA engine, RDNA 3.5 shader overrides, pacing, launcher and installer: **[neon-agi/tequila](https://github.com/neon-agi/tequila)**.
+- TEQUILA multi-vendor D3D12 / Direct-UMA engine, shader overrides, automated benchmarking, HUD overlay, launcher and installer: **[neon-agi/tequila](https://github.com/neon-agi/tequila)**.
 - Inspired by compatibility layers such as [Proton](https://github.com/ValveSoftware/Proton) and [FEX](https://github.com/FEX-Emu/FEX).
 - Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

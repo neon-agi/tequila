@@ -107,6 +107,117 @@ pub(crate) fn opt_pace_present() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_ace_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "TEQUILA_OPT_ACE_COMPUTE",
+        "hardware ACE D3D12_COMMAND_LIST_TYPE_COMPUTE queue",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_twin_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "TEQUILA_OPT_TWIN_FAST",
+        "lazy depth-plane twin, targeted twin barriers, fused depth_written, compute stencil twin_in",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_rt_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "TEQUILA_OPT_RT_FAST",
+        "skip empty give_sizes UAV barrier and cache device-local RT live.table",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_taken_watch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "TEQUILA_OPT_TAKEN_WATCH",
+        "dirty-page watch::writes filter for direct_taken_upload",
+    )
+}
+
+/// Opt-in (default OFF): adaptive title-frame GPU pacer (auto-off with FG / Anti-Lag 2).
+/// Runs #61–#62 measured `off` faster than `on` on Strix Halo 1440p Quality.
+#[inline]
+pub(crate) fn opt_gpu_pacer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("TEQUILA_OPT_GPU_PACER")
+            .and_then(|v| v.to_str().map(str::trim).map(str::to_owned))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: PengVIn-style adaptive title-frame GPU pacer (auto-off with FG / Anti-Lag 2) (TEQUILA_OPT_GPU_PACER)");
+        on
+    })
+}
+
+/// Opt-in (default OFF): whether to pass `PREFER_FAST_BUILD` for per-frame TLAS builds.
+#[inline]
+pub(crate) fn opt_tlas_fast_build() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("TEQUILA_OPT_TLAS_FAST_BUILD")
+            .and_then(|v| v.to_str().map(str::trim).map(str::to_owned))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: opt-in TLAS PREFER_FAST_BUILD (TEQUILA_OPT_TLAS_FAST_BUILD)");
+        on
+    })
+}
+
+/// Opt-in (default OFF): adaptive `0.25 / 0.25 / 0.50` graphics submission splitting (`sendprep`).
+/// Runs #88–#89 showed `-0.85 fps` avg due to +16 WDDM `ExecuteCommandLists` calls/frame despite `-1.49 ms` p99.
+#[inline]
+pub(crate) fn opt_send_as_prepared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("TEQUILA_SEND_AS_PREPARED")
+            .and_then(|v| v.to_str().map(str::trim).map(str::to_owned))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: opt-in adaptive 0.25/0.25/0.5 graphics submission splitting (sendprep) (TEQUILA_SEND_AS_PREPARED)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn opt_ace_disjoint_sends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "TEQUILA_OPT_ACE_DISJOINT_SENDS",
+        "skip cross-queue ACE waits for disjoint texture-object uploads",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_const_raw_srv_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "TEQUILA_OPT_CONST_RAW_SRV_CACHE",
+        "per-list cache for constant-buffer raw SRV dynamic slots",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_rt_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "TEQUILA_OPT_RT_OPT",
+        "lossless RT CPU optimizations (ONE_READ, PREBUILD_MEMO, KEPT_PLACE, LIVE_LEAN, SAID_LOCAL)",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -128,5 +239,21 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn opt_in_parsing_defaults_off() {
+        let parse_opt_in = |value: Option<&OsStr>| {
+            value
+                .and_then(|v| v.to_str())
+                .map(str::trim)
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+        };
+        assert!(!parse_opt_in(None));
+        assert!(!parse_opt_in(Some(OsStr::new("0"))));
+        assert!(!parse_opt_in(Some(OsStr::new("off"))));
+        assert!(parse_opt_in(Some(OsStr::new("1"))));
+        assert!(parse_opt_in(Some(OsStr::new("on"))));
+        assert!(parse_opt_in(Some(OsStr::new("TRUE"))));
     }
 }

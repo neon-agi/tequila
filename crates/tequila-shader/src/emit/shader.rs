@@ -896,6 +896,19 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
+        self.m.set_allow_fmad_contract(fast_fp);
+        if fast_fp && !self.outputs.is_empty() {
+            let strict_ids: Vec<u32> = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, 3 | 4 | 5 | 17 | 18 | 19))
+                .map(|(idx, _)| idx as u32)
+                .collect();
+            self.m.set_strict_outputs(strict_ids);
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -1227,6 +1240,9 @@ impl Shader {
         // to one join, as DXC writes them; before the latches are made one)
         if super::join_edges() {
             self.m.skip_empty_edges();
+        }
+        if super::loop_tails_enabled() {
+            self.m.duplicate_loop_tails();
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.

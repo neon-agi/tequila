@@ -25,13 +25,15 @@ use std::sync::{Mutex, RwLock};
 /// big buffers cost more than the copies they saved.
 pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
-const KERNEL_PAGE: usize = 4096;
+pub(crate) const KERNEL_PAGE: usize = 4096;
 
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// 4 KiB kernel page number → the asking that last found it written.
+    written_4k: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -48,6 +50,7 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    written_4k: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -249,6 +252,9 @@ pub(crate) fn wrote(at: usize, len: usize) {
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
     }
+    for kpage in at / KERNEL_PAGE..at.saturating_add(len).div_ceil(KERNEL_PAGE) {
+        j.written_4k.insert(kpage, now);
+    }
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -308,13 +314,19 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, written_4k, .. } = j;
     let mut last_page = usize::MAX;
+    let mut last_kpage = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
             written.insert(page, now);
+        }
+        let kpage = at / KERNEL_PAGE;
+        if kpage != last_kpage {
+            last_kpage = kpage;
+            written_4k.insert(kpage, now);
         }
     }
     true
@@ -419,17 +431,27 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, written_4k, .. } = j;
     let mut last_page = usize::MAX;
+    let mut last_kpage = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
             written.insert(page, now);
         }
+        let kpage = at / KERNEL_PAGE;
+        if kpage != last_kpage {
+            last_kpage = kpage;
+            written_4k.insert(kpage, now);
+        }
     }
+    let sub_per = PAGE / KERNEL_PAGE;
     for page in guarded {
         written.insert(page, now);
+        for sub in 0..sub_per {
+            written_4k.insert(page * sub_per + sub, now);
+        }
     }
     Some((
         now,
@@ -438,6 +460,87 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             .map(|(&p, &w)| (p, w))
             .collect(),
     ))
+}
+
+/// 4 KiB-granularity write-watch query for committed `MEM_WRITE_WATCH` buffers
+/// (`bufobj` / `taken` WB L0 diff-copy). Appends all 4 KiB kernel page indices
+/// in `[start, end)` written after `since` into `out` (cleared first) and
+/// returns `Some(now)`. Keeps both 64 KiB `written` and 4 KiB `written_4k`
+/// journals coherent. Returns `None` if the range is not write-watched.
+pub(crate) fn writes_4k(start: usize, end: usize, since: u64, out: &mut Vec<usize>) -> Option<u64> {
+    let _zone = tequila_tracy::zone_fine!("write watch: 4k writes in a range");
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
+    if start >= end {
+        return Some(since);
+    }
+    let (first_4k, last_4k) = (start / KERNEL_PAGE, end.div_ceil(KERNEL_PAGE));
+    let (first_64k, last_64k) = (start / PAGE, end.div_ceil(PAGE));
+    // Fast read-only path when already covered by an ahead asking.
+    {
+        let j = journal_read();
+        if j.ahead.iter().any(|&(a, b)| a <= first_64k && last_64k <= b) {
+            for (&p, &w) in j.written_4k.range(first_4k..last_4k) {
+                if w > since {
+                    out.push(p);
+                }
+            }
+            return Some(j.ahead_asked);
+        }
+    }
+    let mut j = journal_write();
+    let j = &mut *j;
+    if j.ahead.iter().any(|&(a, b)| a <= first_64k && last_64k <= b) {
+        for (&p, &w) in j.written_4k.range(first_4k..last_4k) {
+            if w > since {
+                out.push(p);
+            }
+        }
+        return Some(j.ahead_asked);
+    }
+    let mut count = last_4k - first_4k;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    let failed = crate::vmcalls::timed(
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first_4k * KERNEL_PAGE) as *const _,
+                (last_4k - first_4k) * KERNEL_PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        },
+        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+    ) != 0;
+    if failed {
+        return None;
+    }
+    j.asked += 1;
+    let now = j.asked;
+    let Journal { found, written, written_4k, .. } = j;
+    let mut last_page = usize::MAX;
+    let mut last_kpage = usize::MAX;
+    for &at in &found[..count] {
+        let page = at / PAGE;
+        if page != last_page {
+            last_page = page;
+            written.insert(page, now);
+        }
+        let kpage = at / KERNEL_PAGE;
+        if kpage != last_kpage {
+            last_kpage = kpage;
+            written_4k.insert(kpage, now);
+        }
+    }
+    for (&p, &w) in written_4k.range(first_4k..last_4k) {
+        if w > since {
+            out.push(p);
+        }
+    }
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -1780,5 +1883,53 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KERNEL_PAGE, PAGE, writes, writes_4k};
+
+    #[test]
+    fn writes_4k_tracks_single_kernel_page_and_keeps_64k_coherent() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let len = 128 << 10;
+        // SAFETY: allocates a private 128 KiB write-watched region and frees it before return.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!base.is_null(), "VirtualAlloc(MEM_WRITE_WATCH) failed");
+        let start = base as usize;
+        let end = start + len;
+        let mut dirty = Vec::new();
+
+        // Clear initial allocation dirty state.
+        let t0 = writes_4k(start, end, 0, &mut dirty).expect("writes_4k should succeed on MEM_WRITE_WATCH");
+        assert!(writes_4k(start, end, t0, &mut dirty).is_some());
+        assert!(dirty.is_empty(), "expected no dirty pages right after reset");
+
+        // Dirty exactly 1 byte in 4 KiB page #3.
+        unsafe {
+            (base.cast::<u8>().add(3 * KERNEL_PAGE + 17)).write_volatile(0xAB);
+        }
+        let t1 = writes_4k(start, end, t0, &mut dirty).expect("writes_4k after write");
+        assert_eq!(dirty, vec![start / KERNEL_PAGE + 3], "expected only 4 KiB page #3 dirty");
+
+        // Second query with since = t1 sees zero dirty pages.
+        let _t2 = writes_4k(start, end, t1, &mut dirty).expect("writes_4k second query");
+        assert!(dirty.is_empty(), "expected zero dirty pages with since=t1");
+
+        // 64 KiB journal remains coherent and sees the containing 64 KiB block as dirty.
+        let (_, pages_64k) = writes(start, end).expect("64k writes() should succeed");
+        let block_64k = (start + 3 * KERNEL_PAGE) / PAGE;
+        assert!(
+            pages_64k.iter().any(|&(p, w)| p == block_64k && w >= t1),
+            "expected 64 KiB block {block_64k} dirty with w >= {t1}, got {pages_64k:?}"
+        );
+
+        unsafe {
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 }

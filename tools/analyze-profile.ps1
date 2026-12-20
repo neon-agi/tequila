@@ -22,6 +22,7 @@
 [CmdletBinding()]
 param(
     [string]$Log = '',
+    [int]$Run = 0,
     [string]$PresentMon = '',
     [int]$Top = 25,
     [int]$MinDraws = 500,
@@ -29,9 +30,45 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$repoParent = Split-Path -Parent (Split-Path -Parent $here)
+if ($Run -gt 0 -and -not $Log) {
+    $runPad = '{0:D3}' -f $Run
+    $searchDirs = @(
+        (Join-Path $repoParent 'installed\runner\logs'),
+        (Join-Path $repoParent 'runner\logs'),
+        (Join-Path $repoParent 'docs\runs')
+    )
+    foreach ($dir in $searchDirs) {
+        if (-not (Test-Path $dir)) { continue }
+        $hit = Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "^run($runPad|$Run)-.*\.log$" } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($hit) { $Log = $hit.FullName; break }
+    }
+    if (-not $Log) { throw "No log file found for Run #$Run" }
+}
 if (-not $Log) {
-    $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-    $Log = Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'runner\logs\play.log'
+    $logDirs = @(
+        (Join-Path $repoParent 'installed\runner\logs'),
+        (Join-Path $repoParent 'runner\logs')
+    )
+    foreach ($ld in $logDirs) {
+        $latest = Join-Path $ld 'latest.txt'
+        if (Test-Path $latest) {
+            $name = (Get-Content $latest -TotalCount 1 -ErrorAction SilentlyContinue)
+            if ($name) {
+                $cand = Join-Path $ld $name.Trim()
+                if (Test-Path $cand) { $Log = $cand; break }
+            }
+        }
+        $play = Join-Path $ld 'play.log'
+        if (Test-Path $play) { $Log = $play; break }
+    }
+    if (-not $Log) {
+        $Log = Join-Path $repoParent 'runner\logs\play.log'
+    }
 }
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $lines = New-Object System.Collections.Generic.List[string]
@@ -57,10 +94,15 @@ $reItem = [regex]'^(.*) ([\d.]+) \(([\d.]+), ([\d.]+)\)$'
 $reDrawItem = [regex]'^(.*) ([\d.]+)$'
 
 $mode = 'unknown'; $res = ''; $render = ''
+$runId = ''; $runTag = ''; $runFlags = ''
+$markers = New-Object System.Collections.Generic.List[string]
 $windows = New-Object System.Collections.Generic.List[object]
 $pendingTimes = $null
 $profileSeen = $false
 foreach ($l in $raw) {
+    if ($l -match '^run\s+#(\d+)\s+\(([^)]*)\)') { $runId = $matches[1]; $runTag = $matches[2]; continue }
+    if ($l -match '^run_flags\s+(.*)$') { $runFlags = $matches[1]; continue }
+    if ($l -match '=== BENCHMARK MARKER #(\d+)') { $markers.Add($matches[1]); continue }
     if ($l -match '^settings\s+.*options set: (.*)$') {
         $opts = $matches[1]
         if ($opts -match 'resolution=(\d+x\d+)') { $res = $matches[1] }
@@ -127,6 +169,12 @@ foreach ($l in $raw) {
 $world = @($windows | Where-Object { $_.Draws -ge $MinDraws })
 Say "# TEQUILA profile summary"
 Say ""
+if ($runId) {
+    $tagPart = if ($runTag) { " ($runTag)" } else { '' }
+    Say "- Run: **#$runId**$tagPart"
+}
+if ($runFlags) { Say "- Flags: ``$runFlags``" }
+if ($markers.Count -gt 0) { Say "- Markers: $(($markers | ForEach-Object { "#$_" }) -join ', ')" }
 Say "- Log: ``$Log`` ($((Get-Item $Log).LastWriteTime.ToString('yyyy-MM-dd HH:mm')))"
 Say "- Output resolution: $res; windows: $($windows.Count) (in-world >= $MinDraws draws: $($world.Count)); GPU card times (--profile): $(if ($profileSeen) { 'yes' } else { 'NO - run launch.exe --profile for per-pass GPU times' })"
 Say ""

@@ -41,13 +41,11 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
         // Navi 10 (0x731f: RX 5700 XT), Navi 14 (0x7340s: RX 5500), Navi 12 (0x7360).
         0x7310..=0x737f => Some(AmdGen::Rdna1),
-        // Navi 21 (0x73bf: RX 6800, 6800 XT, 6900 XT; 0x73a5: RX 6950 XT), Navi 22 (0x73df:
-        // RX 6700 XT, 6750 XT), Navi 23 (0x73ff, 0x73ef: RX 6600, 6600 XT, 6650 XT), Navi 24
-        // (0x743f: RX 6400, 6500 XT).
-        0x73a0..=0x73ff | 0x7420..=0x743f => Some(AmdGen::Rdna2),
-        // Navi 31 (0x744c: RX 7900 XTX, XT, GRE), Navi 32 (0x747e: RX 7700 XT, 7800 XT),
-        // Navi 33 (0x7480: RX 7600, 7600 XT).
-        0x7440..=0x749f => Some(AmdGen::Rdna3),
+        // Rembrandt (0x1681: Radeon 680M/660M) + Navi 21/22/23/24 discrete RDNA 2.
+        0x73a0..=0x73ff | 0x7420..=0x743f | 0x1681 => Some(AmdGen::Rdna2),
+        // Phoenix / Hawk Point (0x15bf, 0x1900: Radeon 780M/760M, ROG Ally Z1 Extreme)
+        // + Navi 31/32/33 discrete RDNA 3.
+        0x7440..=0x749f | 0x15bf | 0x1900 => Some(AmdGen::Rdna3),
         // Strix Halo (0x1586: Radeon 8060S/8050S/8040S), Strix Point (0x150e: 890M/880M),
         // Krackan Point (0x1114: 860M/840M).
         0x1586 | 0x150e | 0x1114 => Some(AmdGen::Rdna35),
@@ -102,8 +100,11 @@ mod tests {
         assert_eq!(generation(0x73ef), Some(AmdGen::Rdna2)); // RX 6650 XT
         assert_eq!(generation(0x743f), Some(AmdGen::Rdna2)); // RX 6500 XT
         assert_eq!(generation(0x731f), Some(AmdGen::Rdna1)); // RX 5700 XT
+        // APU families explicitly mapped in v3.0.0.
+        assert_eq!(generation(0x1681), Some(AmdGen::Rdna2)); // Rembrandt (Radeon 680M)
+        assert_eq!(generation(0x15bf), Some(AmdGen::Rdna3)); // Phoenix (Radeon 780M / ROG Ally Z1E)
+        assert_eq!(generation(0x1900), Some(AmdGen::Rdna3)); // Hawk Point (Radeon 780M / 760M)
         // Integrated GPUs and ids the table does not know keep the driver rule.
-        assert_eq!(generation(0x15bf), None); // Radeon 780M
         assert_eq!(generation(0x164e), None); // Ryzen 7000 desktop graphics
         assert_eq!(generation(0x7380), None);
         assert_eq!(generation(0x0000), None);

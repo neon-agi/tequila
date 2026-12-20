@@ -126,8 +126,8 @@ pub use sampler::StaticSampler;
 pub use lower::{
     amd_fast_lower, bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled,
     heap_first_lane_enabled as heap_first_lane, heap_nonuniform_programs, host_float_bits,
-    host_is_amd_now, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_host_rdna2,
+    host_is_amd_now, host_nvidia, host_uses_wave32, loop_tails_enabled, set_host_amd,
+    set_host_max_wave, set_host_nvidia, set_host_rdna2, uniform_first_lane_enabled,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -238,6 +238,33 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("TEQUILA_JOIN_EDGES"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopFold {
+    Off,
+    Barriers,
+    All,
+}
+
+/// `TEQUILA_LOOP_FOLD`: fold iteration-limit checks for unconditional
+/// `Jump(header)` back-edges into a dominating loop-exit branch so lanes
+/// leave via the normal loop exit instead of jumping to `abort_block()`
+/// (`ret void`) before a post-loop `s_barrier` (which causes TDRs and
+/// bloats VGPR live ranges on AMD).
+/// Values: `0`/`off`/`none`/`false`/`no` => `Off`;
+/// `all`/`1`/`on`/`true`/`yes` => `All`; unset/other => `Barriers` (default).
+pub fn loop_fold() -> LoopFold {
+    static MODE: std::sync::OnceLock<LoopFold> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_loop_fold(std::env::var("TEQUILA_LOOP_FOLD").ok().as_deref()))
+}
+
+fn parse_loop_fold(value: Option<&str>) -> LoopFold {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "none" | "false" | "no") => LoopFold::Off,
+        Some("all" | "1" | "on" | "true" | "yes") => LoopFold::All,
+        _ => LoopFold::Barriers,
+    }
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -277,6 +304,36 @@ pub fn defer_pixel_discards() -> bool {
 
 /// `TEQUILA_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
+/// Enable RDNA 3.5-safe LLVM fast-math flags (`0x19` on AMD RDNA 3/3.5, `0x1f`
+/// when `TEQUILA_AMD_FAST_FP=1`), float peepholes, and non-strict `FMad` contraction.
+pub(crate) const FAST_FP: u32 = 512;
+
+const ALL_SHADER_OPT: u32 = bitcode::opt::ALL | FAST_FP;
+
+/// `TEQUILA_AMD_FAST_FP`: whether AMD RDNA 3/3.5 emits strict-safe FMF (`0x19`,
+/// stripping `nnan`/`ninf` so indirect lighting never gets black NaN blocks).
+/// Unset defaults to `true` on AMD hosts (safe `0x19`); `TEQUILA_AMD_FAST_FP=1`
+/// opts into full `0x1f` flags, `TEQUILA_AMD_FAST_FP=0` forces `0x19`.
+pub fn amd_strict_fp() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let keep_fast = *OVERRIDE.get_or_init(|| {
+        match std::env::var("TEQUILA_AMD_FAST_FP")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            Some("0" | "off" | "false" | "no") => Some(false),
+            _ => None,
+        }
+    });
+    strict_fp_for(lower::host_is_amd(), keep_fast)
+}
+
+fn strict_fp_for(is_amd: bool, keep_fast: Option<bool>) -> bool {
+    is_amd && !keep_fast.unwrap_or(false)
+}
+
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -284,7 +341,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(ALL_SHADER_OPT, |n| n & ALL_SHADER_OPT)
 }
 
 /// `TEQUILA_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1602,5 +1659,46 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+
+    #[test]
+    fn parse_loop_fold_modes_and_amd_switches() {
+        use super::{
+            LoopFold, host_is_amd_now, loop_tails_enabled, parse_loop_fold, set_host_amd,
+            uniform_first_lane_enabled,
+        };
+        assert_eq!(parse_loop_fold(None), LoopFold::Barriers);
+        assert_eq!(parse_loop_fold(Some("")), LoopFold::Barriers);
+        assert_eq!(parse_loop_fold(Some("barriers")), LoopFold::Barriers);
+        for off in ["0", "off", "OFF", "none", "false", "no", " 0 "] {
+            assert_eq!(parse_loop_fold(Some(off)), LoopFold::Off, "{off:?}");
+        }
+        for all in ["all", "ALL", "1", "on", "true", "yes", " all "] {
+            assert_eq!(parse_loop_fold(Some(all)), LoopFold::All, "{all:?}");
+        }
+        let prev = host_is_amd_now();
+        set_host_amd(true);
+        assert!(uniform_first_lane_enabled());
+        assert!(loop_tails_enabled());
+        set_host_amd(false);
+        assert!(!uniform_first_lane_enabled());
+        assert!(!loop_tails_enabled());
+        set_host_amd(prev);
+    }
+
+    #[test]
+    fn strict_fp_gating_and_fast_fp_default() {
+        use super::{FAST_FP, bitcode, parse_shader_opt, strict_fp_for};
+        assert!(strict_fp_for(true, None));
+        assert!(strict_fp_for(true, Some(false)));
+        assert!(!strict_fp_for(true, Some(true)));
+        assert!(!strict_fp_for(false, None));
+        assert!(!strict_fp_for(false, Some(false)));
+        assert_eq!(parse_shader_opt(None) & FAST_FP, FAST_FP);
+        assert_eq!(
+            parse_shader_opt(None) & bitcode::opt::GUARDS,
+            bitcode::opt::GUARDS
+        );
+        assert_eq!(parse_shader_opt(Some("0")), 0);
     }
 }

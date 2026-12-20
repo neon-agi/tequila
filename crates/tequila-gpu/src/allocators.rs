@@ -30,20 +30,25 @@ use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: direct lists, copy queue lists, and hardware ACE
+/// compute-queue lists (`crate::queues::compute_type`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; 3]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
@@ -61,7 +66,8 @@ impl<T> Home<T> {
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
+        let mut drained =
+            Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len() + by_kind[COMPUTE].len());
         for q in &mut *by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
@@ -163,7 +169,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
     home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
@@ -178,7 +184,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{COMPUTE, COPY, DIRECT, Home, drain_preserving_capacity};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -224,14 +230,29 @@ mod tests {
 
         home.push(DIRECT, 10u32, &free_count);
         home.push(COPY, 20u32, &free_count);
-        assert_eq!(free_count.load(Relaxed), 2);
+        home.push(COMPUTE, 30u32, &free_count);
+        assert_eq!(free_count.load(Relaxed), 3);
 
         let drained = home.drain_all(&free_count);
-        assert_eq!(drained, [10, 20]);
+        assert_eq!(drained, [10, 20, 30]);
         assert_eq!(free_count.load(Relaxed), 0);
 
         drop(home);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn compute_kind_stays_separate_from_direct_and_copy() {
+        let free_count = AtomicUsize::new(0);
+        let home = Arc::new(Home::new());
+        home.push(DIRECT, "d", &free_count);
+        home.push(COPY, "cp", &free_count);
+        home.push(COMPUTE, "cs", &free_count);
+        assert_eq!(home.pop(COMPUTE, &free_count), Some("cs"));
+        assert_eq!(home.pop(COMPUTE, &free_count), None);
+        assert_eq!(home.pop(DIRECT, &free_count), Some("d"));
+        assert_eq!(home.pop(COPY, &free_count), Some("cp"));
+        assert_eq!(free_count.load(Relaxed), 0);
     }
 }
 
@@ -263,7 +284,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
     };
 }
 

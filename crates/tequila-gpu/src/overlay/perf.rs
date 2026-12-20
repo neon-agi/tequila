@@ -1,4 +1,4 @@
-//! The TEQUILA performance overlay (`F9`), in a corner of the output:
+//! The TEQUILA performance overlay (`F8`), in a corner of the output:
 //! - Press 1 (**Full / `Size::Medium`**): complete hardware + frame pacing +
 //!   memory pools + crucial applied settings (`RT`, `upscaler`, `mode`,
 //!   `resolution`, `frame gen`, `ANTI-LAG 2`, `pipelines`) and `version: TEQUILA <release>`.
@@ -6,7 +6,7 @@
 //! - Press 3 (**Off / `Size::Off`**): hidden.
 //!
 //! **Zero-spike Present architecture:**
-//! - Hidden: `frame()` checks one relaxed atomic (and polls F9 at most every 100 ms).
+//! - Hidden: `frame()` checks one relaxed atomic (and polls F8 at most every 100 ms).
 //! - Shown: `frame()` ONLY appends one `f32` frame time into a tiny staging vector
 //!   and drains it every **500 ms** (2 Hz) to a dedicated background worker thread.
 //!   All `GlobalMemoryStatusEx`, `GetProcessMemoryInfo`, DXGI `QueryVideoMemoryInfo`,
@@ -70,8 +70,12 @@ pub fn key(held: bool) {
     }
 }
 
-/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`].
+/// F8 read while the game's window has the focus, at most every [`POLL_EVERY_MS`].
 fn poll_key() {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::on() {
+        return;
+    }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
@@ -89,12 +93,12 @@ fn poll_key() {
         !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
     };
     if ours {
-        // SAFETY: as above.
-        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        // SAFETY: as above. (VK_F8 = 0x77; F9 is the interactive Run Menu.)
+        key(unsafe { GetAsyncKeyState(0x77) } as u16 & 0x8000 != 0);
     }
 }
 
-/// The time between two readings of F9 by [`poll_key`] (10 Hz cuts idle Win32
+/// The time between two readings of F8 by [`poll_key`] (10 Hz cuts idle Win32
 /// syscall overhead in half while remaining instant for human presses).
 const POLL_EVERY_MS: u64 = 100;
 
@@ -750,6 +754,15 @@ mod sampler {
                 format!("TEQUILA {}", option_env!("TEQUILA_VERSION").unwrap_or("source")),
                 Tone::Fixed,
             ));
+            if let Some(id) = crate::run_info::id() {
+                let tag = crate::run_info::tag();
+                let run_val = if tag.is_empty() {
+                    format!("#{id}")
+                } else {
+                    format!("#{id} ({tag})")
+                };
+                rows.push(line("run", run_val, Tone::Fixed));
+            }
             if let Some(session) = session_elapsed() {
                 rows.push(line(tequila_core::i18n::text("perf.session"), session, Tone::Value));
             }
@@ -781,6 +794,22 @@ mod sampler {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(tequila_core::i18n::text(key), "-", Tone::Dim));
                 }
+            }
+
+            // Optional Intel PresentMon ETW telemetry (polled off-Present when PresentMonService runs).
+            if let Some(pm) = crate::presentmon::live_stats() {
+                let pct = if pm.frame_ms > 0.0 {
+                    (pm.gpu_busy_ms * 100.0 / pm.frame_ms).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let pm_tone = if pct >= 90.0 { Tone::Fixed } else { Tone::Value };
+                rows.push(line("PM GPU", format!("{:.1} ms ({pct:.0}%)", pm.gpu_busy_ms), pm_tone));
+                rows.push(line("PM CPU", format!("{:.1} ms  w {:.1}", pm.cpu_busy_ms, pm.cpu_wait_ms), Tone::Value));
+                rows.push(line("PM Disp", format!("{:.1} ms  {}", pm.display_latency_ms, pm.present_mode_short), Tone::Value));
+            }
+            if let (true, frames) = crate::presentmon::csv_status() {
+                rows.push(line("PM CSV", format!("REC ({frames} f)"), Tone::Rgb(GENERATED)));
             }
 
             // GPU, RAM, VRAM / UMA L1 & memory pool breakdown.

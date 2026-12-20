@@ -834,6 +834,11 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// `TEQUILA_LOOP_FOLD` ([`super::loop_fold`]): dominating loop-exit IR block
+    /// `e -> (header h, exit target out)`.
+    folded: HashMap<usize, (usize, usize)>,
+    /// Loop headers whose back-edge limit check was folded into `folded`.
+    folded_headers: HashSet<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -4517,6 +4522,30 @@ pub fn amd_fast_lower() -> bool {
     ov.unwrap_or_else(host_is_amd)
 }
 
+fn amd_switch(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => host_is_amd(),
+    }
+}
+
+/// `TEQUILA_UNIFORM_FIRST_LANE`: preserve `dx.op.waveReadLaneFirst` on
+/// proven-uniform (`alike`) `v_readfirstlane_b32` reads so `amdxc64.dll`
+/// keeps scalarized branches/loads in SGPRs instead of spilling VGPRs.
+/// Default ON on AMD, OFF on non-AMD.
+pub fn uniform_first_lane_enabled() -> bool {
+    amd_switch("TEQUILA_UNIFORM_FIRST_LANE")
+}
+
+/// `TEQUILA_LOOP_TAILS`: duplicate side-entered join tails inside loops
+/// before `single_latches()` so AMD's DXIL compiler sees structured
+/// single-entry loop regions without per-lane join flags.
+/// Default ON on AMD, OFF on non-AMD.
+pub fn loop_tails_enabled() -> bool {
+    amd_switch("TEQUILA_LOOP_TAILS")
+}
+
 /// `TEQUILA_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
@@ -5557,6 +5586,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
+            folded: HashMap::new(),
+            folded_headers: HashSet::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -6258,6 +6289,7 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        self.fold_limits();
         if let Some((b, Some(mut idx))) = self.mesh_alloc.as_ref().map(|p| p.alloc_at) {
             // Never let a whole-wave section skip silently disable M1: advance `idx`
             // past any skipped section `(start, sec.end)` containing `idx`.
@@ -7873,6 +7905,46 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
+        // Plain-integer constant (offset, width) fast path — avoids DXIL UBfe/IBfe
+        // which crash amdxc64.dll+0xe8f875 on AMD GPUs.
+        if let (Some((_, raw_off)), Some((_, raw_w))) =
+            (self.s.m.int_k(off), self.s.m.int_k(width))
+        {
+            let o = (raw_off & 31) as u32;
+            let w = (raw_w & 0xFFFF_FFFF) as u32;
+            if w == 0 {
+                return self.s.m.i32(0);
+            }
+            if !signed {
+                if o == 0 && w >= 32 {
+                    return a;
+                }
+                if o == 0 && w < 32 {
+                    let m = self.s.m.i32((1u32 << w) - 1);
+                    return self.s.m.bin(c, Bin::And, a, m);
+                }
+                if o + w >= 32 {
+                    let ko = self.s.m.i32(o);
+                    return self.s.m.bin(c, Bin::LShr, a, ko);
+                }
+                let ko = self.s.m.i32(o);
+                let sh = self.s.m.bin(c, Bin::LShr, a, ko);
+                let m = self.s.m.i32((1u32 << w) - 1);
+                return self.s.m.bin(c, Bin::And, sh, m);
+            } else {
+                if o == 0 && w >= 32 {
+                    return a;
+                }
+                if o + w >= 32 {
+                    let ko = self.s.m.i32(o);
+                    return self.s.m.bin(c, Bin::AShr, a, ko);
+                }
+                let k_shl = self.s.m.i32(32 - o - w);
+                let shl = self.s.m.bin(c, Bin::Shl, a, k_shl);
+                let k_shr = self.s.m.i32(32 - w);
+                return self.s.m.bin(c, Bin::AShr, shl, k_shr);
+            }
+        }
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -14534,6 +14606,13 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 if alike && self.alike.is_some() {
+                    if uniform_first_lane_enabled() {
+                        // Preserve explicit scalarization on AMD so amdxc64 keeps
+                        // uniform vector-memory loads/branches in SGPRs.
+                        let (r, _, _) = self.first_lane(a, None);
+                        let r = self.helper_reads_own(a, r);
+                        return int(self, r);
+                    }
                     // Every lane of the console wave holds the same there (`alike`), inside
                     // EXEC or not: the first lane's value is this lane's own. No other lane
                     // is asked, so it does not matter which lanes the host runs together.
@@ -18221,6 +18300,15 @@ impl<'a> Lower<'a> {
                 self.counters.get_mut(&t).expect("header").1.push((next, c));
                 Term::Br(self.block[t].expect("reachable"))
             }
+            LaneExit::Jump(t) if self.folded_headers.contains(&t) && self.rpo[t] <= self.rpo[b] => {
+                // (`TEQUILA_LOOP_FOLD`: iteration limit is enforced at the dominating loop exit branch)
+                let (phi, _) = self.counters[&t];
+                let one = self.s.m.i32(1);
+                let next = self.s.m.bin(self.cur, Bin::Add, phi, one);
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -18351,6 +18439,30 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                let cond = if let Some(&(h, out)) = self.folded.get(&b) {
+                    let (phi, _) = self.counters[&h];
+                    let limit = self.iteration_limit();
+                    if out == taken {
+                        let stop = self.s.m.cmp(self.cur, pred::IUGE, phi, limit);
+                        if super::loop_report() {
+                            let no = self.s.m.bool(false);
+                            let stopped = self.s.m.select(self.cur, cond, no, stop);
+                            self.report_limit(h, stopped);
+                        }
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    } else {
+                        let ok = self.s.m.cmp(self.cur, pred::IULT, phi, limit);
+                        if super::loop_report() {
+                            let over = self.over_limit(phi);
+                            let no = self.s.m.bool(false);
+                            let stop = self.s.m.select(self.cur, cond, over, no);
+                            self.report_limit(h, stop);
+                        }
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    }
+                } else {
+                    cond
+                };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -18447,6 +18559,181 @@ impl<'a> Lower<'a> {
             }
         }
         (!inside.contains(&other)).then_some(h)
+    }
+
+    /// `TEQUILA_LOOP_FOLD` ([`super::loop_fold`]): for each counted loop whose
+    /// back-edges are all unconditional `LaneExit::Jump(h)` (and not already
+    /// handled by `TEQUILA_LOOP_EXIT`), find the deepest RPO exit branch `e`
+    /// inside the natural loop that dominates every latch and fold the limit
+    /// check into `e`'s branch condition instead of branching to `abort_block()`.
+    fn fold_limits(&mut self) {
+        match super::loop_fold() {
+            super::LoopFold::Off => return,
+            super::LoopFold::Barriers => {
+                let has_barrier = !self.s.pixel
+                    && self.x.p.blocks.iter().enumerate().any(|(b, blk)| {
+                        self.block[b].is_some() && blk.insts.iter().any(|i| i.name() == "s_barrier")
+                    });
+                if !has_barrier {
+                    return;
+                }
+            }
+            super::LoopFold::All => {}
+        }
+        let n = self.x.p.blocks.len();
+        if n == 0 {
+            return;
+        }
+        let mut order: Vec<usize> = (0..n)
+            .filter(|&b| self.block[b].is_some() && self.rpo[b] != usize::MAX)
+            .collect();
+        order.sort_by_key(|&b| self.rpo[b]);
+        if order.is_empty() {
+            return;
+        }
+        // Cooper-Harvey-Kennedy immediate dominators over reachable IR blocks.
+        let mut idom = vec![usize::MAX; n];
+        idom[order[0]] = order[0];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in order.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &self.x.p.blocks[b].preds {
+                    if self.block[p].is_none() || idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while self.rpo[x] > self.rpo[y] {
+                                x = idom[x];
+                            }
+                            while self.rpo[y] > self.rpo[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != idom[b] {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            if a == usize::MAX || b == usize::MAX {
+                return false;
+            }
+            loop {
+                if b == a {
+                    return true;
+                }
+                let next = idom[b];
+                if next == b || next == usize::MAX {
+                    return false;
+                }
+                b = next;
+            }
+        };
+
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_by_key(|&h| self.rpo[h]);
+        for h in headers {
+            let latches: Vec<usize> = self.x.p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q])
+                .collect();
+            if latches.is_empty() {
+                continue;
+            }
+            // All latches must be unconditional jumps back to `h` and not
+            // already handled by `TEQUILA_LOOP_EXIT` (`folded_latch`).
+            let all_plain_jumps = latches.iter().all(|&q| {
+                if !matches!(self.x.st.exits[q], LaneExit::Jump(t) if t == h) {
+                    return false;
+                }
+                let reach_preds: Vec<usize> = self.x.p.blocks[q]
+                    .preds
+                    .iter()
+                    .copied()
+                    .filter(|&p| self.block[p].is_some())
+                    .collect();
+                if let [from] = reach_preds[..]
+                    && let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[from]
+                {
+                    let other = if taken == q { not_taken } else { taken };
+                    if self.folded_latch(from, q, other) == Some(h) {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !all_plain_jumps {
+                continue;
+            }
+            // Natural loop body via backward BFS from latches, stopping at `h`.
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut work = Vec::new();
+            for &q in &latches {
+                if !body[q] {
+                    body[q] = true;
+                    work.push(q);
+                }
+            }
+            while let Some(x) = work.pop() {
+                for &p in &self.x.p.blocks[x].preds {
+                    if self.block[p].is_some() && !body[p] {
+                        body[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            // Deepest RPO branch inside the loop that dominates every latch
+            // and leaves the loop on exactly one side without colliding with
+            // `TEQUILA_LOOP_EXIT` or another folded loop.
+            let mut best: Option<(usize, usize)> = None;
+            for e in 0..n {
+                if !body[e] || self.folded.contains_key(&e) {
+                    continue;
+                }
+                let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[e] else {
+                    continue;
+                };
+                if body[taken] == body[not_taken] {
+                    continue;
+                }
+                if !latches.iter().all(|&q| dominates(e, q)) {
+                    continue;
+                }
+                let (out, stay) = if body[taken] {
+                    (not_taken, taken)
+                } else {
+                    (taken, not_taken)
+                };
+                if self.rpo[out] <= self.rpo[e] || self.rpo[stay] <= self.rpo[e] {
+                    continue;
+                }
+                if self.folded_latch(e, taken, not_taken).is_some()
+                    || self.folded_latch(e, not_taken, taken).is_some()
+                {
+                    continue;
+                }
+                if best.is_none_or(|(prev, _)| self.rpo[e] > self.rpo[prev]) {
+                    best = Some((e, out));
+                }
+            }
+            if let Some((e, out)) = best {
+                self.folded.insert(e, (h, out));
+                self.folded_headers.insert(h);
+            }
+        }
     }
 
     /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the

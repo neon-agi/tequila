@@ -376,8 +376,11 @@ pub(crate) struct Twin {
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
-    /// draws the twin into the plane.
-    pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// draws the twin into the plane. Allocated lazily on first actual
+    /// depth-plane UAV view request (`plane_or_make`).
+    plane: std::sync::OnceLock<Option<std::sync::Arc<HostTexture>>>,
+    /// Descriptor used to lazily materialize `plane` on demand.
+    plane_desc: Option<ResourceDesc>,
     /// Precomputed copyable footprints for the stencil plane's `through`
     /// buffer so `record_twin_copy` allocates zero heap memory and makes zero
     /// `GetCopyableFootprints` driver calls per barrier.
@@ -386,6 +389,14 @@ pub(crate) struct Twin {
     /// (`[0]`) or `plane` (`[1]`), so `twin_out` skips copying/drawing back
     /// any plane no shader ever bound for UAV writes.
     pub(crate) uav_bound: [std::sync::atomic::AtomicBool; 2],
+    /// Number of `twin_out` passes observed while `colour` had no UAV bound.
+    /// Once `>= 2` without any colour UAV view ever being created, `twin_in`
+    /// skips copying into `colour` until `uav_bound[0]` becomes true.
+    unasked_colour_passes: std::sync::atomic::AtomicU32,
+    /// Cross-list clean flag: stores `depth.write_gen().wrapping_add(1)` when
+    /// a whole-resource `twin_out` copied `colour` into a read-only depth texture.
+    /// `0` means dirty / unsynced.
+    colour_synced_gen: std::sync::atomic::AtomicU64,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -404,6 +415,85 @@ impl Twin {
     #[inline]
     pub(crate) fn plane_uav_bound(&self) -> bool {
         self.uav_bound[1].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn note_unasked_colour_pass(&self) {
+        let cur = self.unasked_colour_passes.load(std::sync::atomic::Ordering::Relaxed);
+        if cur < 4 {
+            self.unasked_colour_passes.store(cur + 1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn colour_unasked_settled(&self) -> bool {
+        !self.colour_uav_bound()
+            && self.unasked_colour_passes.load(std::sync::atomic::Ordering::Relaxed) >= 2
+    }
+
+    #[inline]
+    pub(crate) fn colour_synced(&self, depth: &HostTexture) -> bool {
+        let g = self.colour_synced_gen.load(std::sync::atomic::Ordering::Acquire);
+        g != 0 && g == depth.write_gen().wrapping_add(1)
+    }
+
+    #[inline]
+    pub(crate) fn set_colour_synced(&self, depth: Option<&HostTexture>) {
+        let g = depth.map_or(0, |d| d.write_gen().wrapping_add(1));
+        self.colour_synced_gen.store(g, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns the depth-plane twin only if it has already been allocated.
+    #[inline]
+    pub(crate) fn plane_if_made(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        self.plane.get().and_then(|o| o.as_ref())
+    }
+
+    /// Returns the depth-plane twin, allocating it on first use if this is a
+    /// depth+stencil twin.
+    pub(crate) fn plane_or_make(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        let desc = self.plane_desc?;
+        self.plane
+            .get_or_init(|| {
+                use windows::Win32::Graphics::Direct3D12::*;
+                const UNORDERED_ACCESS: u32 = 0x8;
+                let host = crate::host::host()?;
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                let mut texture: Option<ID3D12Resource> = None;
+                // SAFETY: `desc` has the validated host layout; out pointer is ours.
+                let made = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        (&raw const desc).cast(),
+                        D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                        None,
+                        &mut texture,
+                    )
+                };
+                if let Err(e) = made {
+                    tracing::warn!(error = %e, desc = ?desc, "no twin for a depth plane");
+                }
+                texture.map(|texture| {
+                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+                    crate::residency::set_resource(
+                        &host.device,
+                        &texture,
+                        crate::residency::Priority::Critical,
+                    );
+                    crate::host::name(&texture, || {
+                        format!(
+                            "depth plane twin {}x{} f{}",
+                            desc.width, desc.height, desc.format
+                        )
+                    });
+                    std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+                })
+            })
+            .as_ref()
     }
 }
 
@@ -452,14 +542,13 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
+    let plane = twin.plane_or_make();
     #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
+    if plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    plane.map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
 /// Records that a host UAV descriptor was actually created on `colour`
@@ -574,48 +663,34 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    let plane = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
+    let plane_desc = if stencil {
+        let mut pd = d;
+        pd.format = if (118..=120).contains(&desc.format) {
             53
         } else {
             39
         };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
+        Some(pd)
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let made = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
-        plane,
+        plane: std::sync::OnceLock::new(),
+        plane_desc,
         footprints,
         uav_bound: Default::default(),
+        unasked_colour_passes: std::sync::atomic::AtomicU32::new(0),
+        colour_synced_gen: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-    }))
+    });
+    if !crate::perf_flags::opt_twin_fast() {
+        let _ = made.plane_or_make();
+    }
+    Some(made)
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -1188,6 +1263,9 @@ pub(crate) struct HostTexture {
     /// A view in one of [`HostTexture::casts`] was made of it
     /// ([`cast_at`]): counted while it lives.
     cast_viewed: std::sync::atomic::AtomicBool,
+    /// Monotonic write generation (bumped on depth/writable barrier transitions
+    /// or host write uses) so cross-list `Twin` sync flags stay 100% exact.
+    write_gen: std::sync::atomic::AtomicU64,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -1821,7 +1899,7 @@ pub(crate) fn census() -> Census {
                         c.twins[7] += t.colour.bytes;
                     }
                     let mut plane_asked = false;
-                    if let Some(p) = &t.plane {
+                    if let Some(p) = t.plane_if_made() {
                         all_bytes += p.bytes;
                         c.twins[2] += 1;
                         c.twins[3] += p.bytes;
@@ -1867,7 +1945,7 @@ pub(crate) fn census() -> Census {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
             format!(
@@ -1921,6 +1999,7 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            write_gen: std::sync::atomic::AtomicU64::new(0),
             rest: None,
         }
     }
@@ -1943,6 +2022,16 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own
+    }
+
+    #[inline]
+    pub(crate) fn write_gen(&self) -> u64 {
+        self.write_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bump_write_gen(&self) {
+        self.write_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// The state it rests in, if it is a texture of the layer's own
@@ -3533,3 +3622,31 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod twin_tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    #[test]
+    fn twin_unasked_colour_settles_after_two_passes_and_resets_when_bound() {
+        let uav_bound = AtomicBool::new(false);
+        let passes = AtomicU32::new(0);
+        let note = |p: &AtomicU32| {
+            let cur = p.load(Ordering::Relaxed);
+            if cur < 4 {
+                p.store(cur + 1, Ordering::Relaxed);
+            }
+        };
+        let settled = |b: &AtomicBool, p: &AtomicU32| {
+            !b.load(Ordering::Relaxed) && p.load(Ordering::Relaxed) >= 2
+        };
+
+        assert!(!settled(&uav_bound, &passes));
+        note(&passes);
+        assert!(!settled(&uav_bound, &passes));
+        note(&passes);
+        assert!(settled(&uav_bound, &passes));
+        uav_bound.store(true, Ordering::Relaxed);
+        assert!(!settled(&uav_bound, &passes));
+    }
+}

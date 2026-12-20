@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+mod tails;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -296,9 +297,181 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    fast_fp: bool,
+    allow_fmad_contract: bool,
+    strict_outputs: Vec<u32>,
 }
 
 impl Module {
+    pub(crate) fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
+    }
+
+    pub(crate) fn set_allow_fmad_contract(&mut self, on: bool) {
+        self.allow_fmad_contract = on;
+    }
+
+    pub(crate) fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// True if `v` may produce NaN/Inf (`Const::Float` non-finite, `SDiv`,
+    /// `Exp`/`Log`/`Rsqrt`, or up to `depth` hops through `FAbs`/`fneg`/`Select`/`Phi`/`Bitcast`).
+    fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return !k.is_finite();
+        }
+        let V::Inst(idx) = v else {
+            return false;
+        };
+        let inst = &self.insts[idx as usize];
+        let is_f32 = self.types[inst.ty.0 as usize] == TypeDef::Float;
+        match &inst.op {
+            Op::Bin(Bin::SDiv, _, _) if is_f32 => true,
+            Op::Bin(Bin::Sub, a, b)
+                if is_f32 && depth > 0 && self.float_k(*a).is_some_and(|k| k == 0.0) =>
+            {
+                self.may_be_non_finite(*b, depth - 1)
+            }
+            Op::Call(f, args) if is_f32 => {
+                let Some(func) = self.funcs.get(*f as usize) else {
+                    return false;
+                };
+                let name = &func.name;
+                if name == "dx.op.unary.f32" && args.len() == 2 {
+                    match self.int_value(args[0]) {
+                        Some(21 | 23 | 25) => true,
+                        Some(6) if depth > 0 => self.may_be_non_finite(args[1], depth - 1),
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            Op::Select(_, t, f) if depth > 0 => {
+                self.may_be_non_finite(*t, depth - 1) || self.may_be_non_finite(*f, depth - 1)
+            }
+            Op::Phi(incoming) if depth > 0 => incoming
+                .iter()
+                .any(|&(arg, _)| self.may_be_non_finite(arg, depth - 1)),
+            Op::Cast(Cast::Bitcast, x) => self.may_be_non_finite(*x, depth),
+            _ => false,
+        }
+    }
+
+    fn ptr_global_base(&self, mut ptr: V) -> Option<u32> {
+        for _ in 0..8 {
+            match ptr {
+                V::Global(g) => return Some(g),
+                V::Inst(idx) => match &self.insts[idx as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Marks instructions that must keep strict IEEE/uncontracted float semantics:
+    /// - backward cone (including through LDS loads/stores) of `strict_outputs`
+    ///   (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`),
+    /// - backward cone of `dx.op.isSpecialFloat.*` and `fcmp ord` / `fcmp uno`,
+    /// - all f32 `Bin::SDiv` (`v_rcp_f32`),
+    /// - f32 `Add`/`Sub`/`Mul` consuming any `may_be_non_finite(op, 2)` operand.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        let mut lds_stores: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(ptr, _) => {
+                        if let Some(g) = self.ptr_global_base(*ptr) {
+                            lds_stores.entry(g).or_default().push(i);
+                        }
+                    }
+                    Op::Call(f, args) => {
+                        let name = &self.funcs[*f as usize].name;
+                        let is_strict_out = (name.starts_with("dx.op.storeOutput.")
+                            || name.starts_with("dx.op.storeVertexOutput."))
+                            && args
+                                .get(1)
+                                .and_then(|&id| self.int_value(id))
+                                .is_some_and(|id| {
+                                    u32::try_from(id).is_ok_and(|u| self.strict_outputs.contains(&u))
+                                });
+                        if is_strict_out || name.starts_with("dx.op.isSpecialFloat.") {
+                            strict[i as usize] = true;
+                            for &a in args {
+                                if let V::Inst(j) = a
+                                    && !strict[j as usize]
+                                {
+                                    strict[j as usize] = true;
+                                    work.push(j);
+                                }
+                            }
+                        }
+                    }
+                    Op::Cmp(p, a, b) if *p == pred::ORD || *p == pred::UNO => {
+                        strict[i as usize] = true;
+                        for &x in [a, b].iter().copied() {
+                            if let V::Inst(j) = x
+                                && !strict[j as usize]
+                            {
+                                strict[j as usize] = true;
+                                work.push(j);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(idx) = work.pop() {
+            let op = &self.insts[idx as usize].op;
+            if let Op::Load(ptr) = op
+                && let Some(g) = self.ptr_global_base(*ptr)
+                && let Some(stores) = lds_stores.get(&g)
+            {
+                for &si in stores {
+                    if !strict[si as usize] {
+                        strict[si as usize] = true;
+                        work.push(si);
+                    }
+                }
+            }
+            for_each_operand(op, |v| {
+                if let V::Inst(j) = v
+                    && !strict[j as usize]
+                {
+                    strict[j as usize] = true;
+                    work.push(j);
+                }
+            });
+        }
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let idx = i as usize;
+                let inst = &self.insts[idx];
+                if self.types[inst.ty.0 as usize] != TypeDef::Float {
+                    continue;
+                }
+                match inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => strict[idx] = true,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if self.may_be_non_finite(a, 2) || self.may_be_non_finite(b, 2) =>
+                    {
+                        strict[idx] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        strict
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -2469,6 +2642,11 @@ impl Module {
 
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
+        let strict_fp = if self.fast_fp {
+            self.strict_fp_insts()
+        } else {
+            Vec::new()
+        };
         let mut inst_id = base;
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
@@ -2479,7 +2657,23 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_fneg = *op == Bin::Sub
+                            && self.float_k(*a).is_some_and(|k| k == 0.0);
+                        if self.fast_fp
+                            && self.types[inst.ty.0 as usize] == TypeDef::Float
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                            && !is_fneg
+                            && !strict_fp[i as usize]
+                        {
+                            // On AMD RDNA 3 / 3.5 emit 0x19 (UnsafeAlgebra | NoSignedZeros | AllowReciprocal),
+                            // stripping nnan (0x02) and ninf (0x04) so indirect lighting keeps NaN guards.
+                            let fmf = if super::amd_strict_fp() { 0x19u64 } else { 0x1fu64 };
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, fmf]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
