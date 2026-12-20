@@ -761,7 +761,6 @@ fn prepare_run_data(
     series_s: bool,
     custom_settings: bool,
     strict_4k: bool,
-    current_res: bool,
 ) -> Result<PathBuf, String> {
     let bench_dir = runner_dir.join("bench");
     let active_data = bench_dir.join("active_data");
