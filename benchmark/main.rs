@@ -82,6 +82,7 @@ struct WindowSample {
 struct PmStats {
     source: String,
     frames: usize,
+    duration_s: f64,
     fps_avg: f64,
     med_ms: f64,
     p95_ms: f64,
@@ -666,7 +667,7 @@ fn print_missing_golden_guide(has_live_saves: bool) {
     println!("|                  NO GOLDEN SAVE SNAPSHOT FOUND                         |");
     println!("+------------------------------------------------------------------------+");
     println!("| A golden save lets benchmark.exe skip the intro/setup and run clean,   |");
-    println!("| repeatable scene-targeted benchmarks in ~90 seconds.                   |");
+    println!("| repeatable 70-second scene-targeted benchmarks (~2 min total).         |");
     println!("|                                                                        |");
     println!("| HOW TO CREATE YOUR OWN GOLDEN SAVE (3 steps):                          |");
     println!("|   1. Run launch.exe, finish initial setup & load into your scene.      |");
@@ -1517,6 +1518,7 @@ fn parse_presentmon_csv(
         PmStats {
             source: source.to_owned(),
             frames: ft.len(),
+            duration_s: total_ms / 1000.0,
             fps_avg: 1000.0 * ft.len() as f64 / total_ms.max(0.001),
             med_ms: median(&ft_sorted),
             p95_ms: pct(&ft_sorted, 95.0),
@@ -1813,8 +1815,8 @@ fn json_esc(s: &str) -> String {
 fn summary_to_jsonl(s: &RunSummary) -> String {
     let pm_json = match &s.pm {
         Some(p) => format!(
-            "{{\"source\":\"{}\",\"frames\":{},\"fps_avg\":{:.2},\"med_ms\":{:.2},\"p95_ms\":{:.2},\"p99_ms\":{:.2},\"low1_fps\":{:.2},\"low01_fps\":{:.2},\"jmed_ms\":{:.2},\"jp95_ms\":{:.2},\"gpu_busy_ms\":{:.2},\"gpu_bound_pct\":{:.1},\"cpu_busy_ms\":{:.2},\"dropped\":{}}}",
-            json_esc(&p.source), p.frames, p.fps_avg, p.med_ms, p.p95_ms, p.p99_ms,
+            "{{\"source\":\"{}\",\"frames\":{},\"duration_s\":{:.1},\"fps_avg\":{:.2},\"med_ms\":{:.2},\"p95_ms\":{:.2},\"p99_ms\":{:.2},\"low1_fps\":{:.2},\"low01_fps\":{:.2},\"jmed_ms\":{:.2},\"jp95_ms\":{:.2},\"gpu_busy_ms\":{:.2},\"gpu_bound_pct\":{:.1},\"cpu_busy_ms\":{:.2},\"dropped\":{}}}",
+            json_esc(&p.source), p.frames, p.duration_s, p.fps_avg, p.med_ms, p.p95_ms, p.p99_ms,
             p.low1_fps, p.low01_fps, p.jmed_ms, p.jp95_ms, p.gpu_busy_ms,
             p.gpu_bound_pct, p.cpu_busy_ms, p.dropped
         ),
@@ -1885,6 +1887,7 @@ fn load_history(bench_dir: &Path) -> Vec<RunSummary> {
             PmStats {
                 source: json_str_field(sub, "source").unwrap_or_default(),
                 frames: json_f64_field(sub, "frames").unwrap_or(0.0) as usize,
+                duration_s: json_f64_field(sub, "duration_s").unwrap_or(0.0),
                 fps_avg: json_f64_field(sub, "fps_avg").unwrap_or(0.0),
                 med_ms: json_f64_field(sub, "med_ms").unwrap_or(0.0),
                 p95_ms: json_f64_field(sub, "p95_ms").unwrap_or(0.0),
@@ -1990,7 +1993,7 @@ fn format_report_pack(s: &RunSummary) -> String {
         md.push_str(&format!("| GPU Queue Time | `gfx {:.2} ms / compute {:.2} ms` |\n", g, c));
     }
     if let Some(p) = &s.pm {
-        md.push_str(&format!("| Frame CSV Source | `{}` ({} frames) |\n", p.source, p.frames));
+        md.push_str(&format!("| Frame CSV Source | `{}` ({} frames, {:.1}s) |\n", p.source, p.frames, p.duration_s));
         md.push_str(&format!("| CSV Avg / 1% / 0.1% Low FPS | `{:.2}` / `{:.2}` / `{:.2}` |\n", p.fps_avg, p.low1_fps, p.low01_fps));
         md.push_str(&format!("| CSV Med / p95 / p99 ms | `{:.2}` / `{:.2}` / `{:.2}` |\n", p.med_ms, p.p95_ms, p.p99_ms));
         md.push_str(&format!("| CSV Jitter med / p95 ms | `{:.2}` / `{:.2}` |\n", p.jmed_ms, p.jp95_ms));
@@ -2226,9 +2229,24 @@ fn execute() -> Result<(), String> {
     } else {
         "fresh-boot.script"
     };
-    let script_path = cfg
-        .script
-        .unwrap_or_else(|| bench_dir.join(default_script_name));
+    let script_path = match cfg.script {
+        Some(p) => p,
+        None => {
+            let p = bench_dir.join(default_script_name);
+            // Auto-migrate legacy 50s default scripts (w55.0s) to the current 70s template without overwriting custom scripts.
+            let is_legacy_50s = p.is_file()
+                && fs::read_to_string(&p)
+                    .is_ok_and(|s| s.contains("w55.0s mark BENCH_END"));
+            if !p.is_file() || is_legacy_50s {
+                let tpl = root.join("presets").join(format!("bench-{default_script_name}"));
+                if tpl.is_file() {
+                    let _ = fs::create_dir_all(&bench_dir);
+                    let _ = fs::copy(&tpl, &p);
+                }
+            }
+            p
+        }
+    };
     if !script_path.is_file() {
         return Err(format!("Benchmark script not found: {}", script_path.display()));
     }

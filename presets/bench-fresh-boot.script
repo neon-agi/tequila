@@ -58,11 +58,12 @@ r53.0s key press ENTER 5500
 # Automated In-World Measurement Window (anchors automatically once draws/frame >= 500)
 w5.0s  mark BENCH_START
 w5.0s  stick r 0.35 0.0
-w25.0s stick r -0.35 0.0
-w45.0s stick r 0.0 0.0
-w55.0s mark BENCH_END
-w57.0s quit
+w30.0s stick r -0.35 0.0
+w55.0s stick r 0.25 0.0
+w68.0s stick r 0.0 0.0
+w75.0s mark BENCH_END
+w77.0s quit
 
 # Fallback exit if credits/intro never crosses 500 draws/frame
-r180.0s mark BENCH_TIMEOUT_END
-r182.0s quit
+r220.0s mark BENCH_TIMEOUT_END
+r222.0s quit

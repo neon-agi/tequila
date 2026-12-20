@@ -988,7 +988,10 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
         ("presets\\bench-suite-example.ini", "suite-example.ini"),
     ] {
         let dst_p = dst_bench.join(dst_rel);
-        if !dst_p.is_file()
+        let is_legacy_50s = matches!(dst_rel, "fresh-boot.script" | "golden-save.script")
+            && dst_p.is_file()
+            && fs::read_to_string(&dst_p).is_ok_and(|s| s.contains("w55.0s mark BENCH_END"));
+        if (!dst_p.is_file() || is_legacy_50s)
             && let Some(src_p) = resolve_source_file(&effective_source, src_rel)
         {
             copy_file_safe(&src_p, &dst_p, cfg.dry_run)?;
