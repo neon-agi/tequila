@@ -636,6 +636,68 @@ fn list_golden(bench_dir: &Path) {
     }
 }
 
+fn find_any_golden(bench_dir: &Path) -> Option<String> {
+    let golden_root = bench_dir.join("golden");
+    if golden_root.join("downtown").join(TITLE_ID_DIR).join("saves").is_dir() {
+        return Some("downtown".to_owned());
+    }
+    let Ok(entries) = fs::read_dir(&golden_root) else {
+        return None;
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir())
+            && entry.path().join(TITLE_ID_DIR).join("saves").is_dir()
+        {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    names.into_iter().next()
+}
+
+fn has_live_user_saves(runner_dir: &Path) -> bool {
+    let saves_dir = runner_dir.join("data").join(TITLE_ID_DIR).join("saves");
+    fs::read_dir(saves_dir).is_ok_and(|mut it| it.next().is_some())
+}
+
+fn print_missing_golden_guide(has_live_saves: bool) {
+    println!("+------------------------------------------------------------------------+");
+    println!("|                  NO GOLDEN SAVE SNAPSHOT FOUND                         |");
+    println!("+------------------------------------------------------------------------+");
+    println!("| A golden save lets benchmark.exe skip the intro/setup and run clean,   |");
+    println!("| repeatable PortWatch-compliant benchmarks in ~90 seconds.              |");
+    println!("|                                                                        |");
+    println!("| HOW TO CREATE YOUR OWN GOLDEN SAVE (3 steps):                          |");
+    println!("|   1. Run launch.exe, finish initial setup & load into a dense area     |");
+    println!("|      (e.g. Downtown).                                                  |");
+    println!("|   2. Manual-save in-game via the phone, then close the game cleanly.   |");
+    println!("|   3. Run:  .\\benchmark.exe --save-golden downtown                      |");
+    println!("|      (Snapshots ONLY saves\\ — settings.xml & settings.ini stay clean.) |");
+    println!("|                                                                        |");
+    println!("| HOW TO USE IT:                                                         |");
+    println!("|   .\\benchmark.exe                 Auto-uses your golden save           |");
+    println!("|   .\\benchmark.exe --portwatch-4k  Exact PortWatch Lab 4K target        |");
+    println!("|   .\\benchmark.exe --golden <name> Pick a specific named snapshot       |");
+    println!("|   .\\benchmark.exe --fresh-boot    Skip golden save (full intro boot)   |");
+    println!("|                                                                        |");
+    if has_live_saves {
+        println!("| NOTE: Existing saves were detected in runner\\data\\7952987A\\saves\\!     |");
+        println!("|       You can snapshot them right now below without relaunching.       |");
+    } else {
+        println!("| NOTE: TEQUILA-Setup.exe includes a preloaded 'downtown' golden save;   |");
+        println!("|       Portable ZIP builds keep zero save files for clean distribution. |");
+    }
+    println!("+------------------------------------------------------------------------+\n");
+}
+
+fn pause_enter() {
+    print!("\nPress Enter to close...");
+    let _ = io::stdout().flush();
+    let mut buf = [0u8; 1];
+    let _ = io::stdin().read(&mut buf);
+}
+
 fn upsert_ini_keys(path: &Path, updates: &[(&str, &str)]) -> Result<(), String> {
     let base = fs::read_to_string(path).unwrap_or_else(|_| "[picture]\r\n".to_owned());
     let mut remaining: Vec<(&str, &str)> = updates.to_vec();
@@ -2114,6 +2176,7 @@ fn execute() -> Result<(), String> {
         _ => {}
     }
 
+    let interactive_launch = env::args().len() == 1 || cfg.from_launcher;
     let hw = hw_detect::detect_hardware();
     let tequila_exe = runner_dir.join("bin").join("tequila.exe");
     let game_exe = resolve_game_exe(root, &runner_dir)?;
@@ -2121,15 +2184,42 @@ fn execute() -> Result<(), String> {
         return Err(format!("TEQUILA runtime binary not found: {}", tequila_exe.display()));
     }
 
-    // Auto-select preloaded `downtown` golden save unless explicitly overridden or --fresh-boot is passed.
+    // Auto-select preloaded `downtown` (or any saved golden snapshot) unless overridden or --fresh-boot is passed.
     let active_golden: Option<String> = if cfg.fresh_boot {
         None
     } else if cfg.golden.is_some() {
         cfg.golden.clone()
-    } else if bench_dir.join("golden").join("downtown").join(TITLE_ID_DIR).join("saves").is_dir() {
-        Some("downtown".to_owned())
+    } else if cfg.script.is_some() {
+        find_any_golden(&bench_dir)
+    } else if let Some(found) = find_any_golden(&bench_dir) {
+        Some(found)
     } else {
-        None
+        let live_saves = has_live_user_saves(&runner_dir);
+        print_missing_golden_guide(live_saves);
+        if interactive_launch {
+            if live_saves {
+                print!("[S] Snapshot your current save as 'downtown' and benchmark now | [F] Run fresh-boot benchmark (no save) | [Enter] Exit: ");
+            } else {
+                print!("[F] Run fresh-boot benchmark (no save) | [Enter] Exit: ");
+            }
+            let _ = io::stdout().flush();
+            let mut choice = String::new();
+            let _ = io::stdin().read_line(&mut choice);
+            match choice.trim().to_ascii_lowercase().as_str() {
+                "s" if live_saves => {
+                    save_golden(&runner_dir, &bench_dir, "downtown")?;
+                    Some("downtown".to_owned())
+                }
+                "f" => None,
+                _ => {
+                    println!("Exited without launching benchmark. Create a golden save anytime with: .\\benchmark.exe --save-golden downtown");
+                    return Ok(());
+                }
+            }
+        } else {
+            println!("Continuing with fresh-boot.script (pass --fresh-boot to silence this notice).\n");
+            None
+        }
     };
 
     let default_script_name = if active_golden.is_some() {
@@ -2675,18 +2765,19 @@ fn execute() -> Result<(), String> {
     println!("Report written : {}", report_path.display());
     println!("Ledger updated : {}", bench_dir.join("history.jsonl").display());
 
-    if cfg.from_launcher {
-        print!("\nPress Enter to close...");
-        let _ = io::stdout().flush();
-        let mut buf = [0u8; 1];
-        let _ = io::stdin().read(&mut buf);
+    if interactive_launch {
+        pause_enter();
     }
     Ok(())
 }
 
 fn main() {
+    let double_clicked = env::args().len() == 1;
     if let Err(msg) = execute() {
         eprintln!("ERROR: {msg}");
+        if double_clicked {
+            pause_enter();
+        }
         std::process::exit(1);
     }
 }
