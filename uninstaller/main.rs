@@ -369,6 +369,7 @@ fn perform_uninstall(
     // 3. Remove known TEQUILA preset templates in `presets\`, then remove `presets\` only if empty.
     let presets_dir = root.join("presets");
     if presets_dir.is_dir() && !is_protected_path(root, &presets_dir) {
+        remove_tequila_subdir_guarded(root, &presets_dir.join("golden"), dry_run, &mut log);
         for pf in KNOWN_PRESET_FILES {
             remove_file_guarded(root, &presets_dir.join(pf), dry_run, &mut log);
         }

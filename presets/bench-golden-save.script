@@ -21,6 +21,6 @@ w45.0s stick r 0.0 0.0
 w55.0s mark BENCH_END
 w57.0s quit
 
-# Fallback exit if the golden save never crosses 500 draws/frame
-r150.0s mark BENCH_TIMEOUT_END
-r152.0s quit
+# Fallback exit if the golden save never crosses 500 draws/frame (generous for cold first-run map load)
+r360.0s mark BENCH_TIMEOUT_END
+r362.0s quit

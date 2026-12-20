@@ -16,8 +16,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Restored multi-vendor `upscaler` (`dlss`, `fsr`, `off`), `frame_generation` (`off`, `2x`, `3x`, `4x`), and `frame_generator` (`dlss`, `fsr`, plus `xess` in `GameSetup.exe`).
 - **Wave-Lane Guard for Shader Overrides (`shader_replace.rs`):**
   - Added `min-wave-lanes <N>` directive (`fd46520032208bed`, `f0c91b4d2578f5bf` require `64`) so wave64-only overrides skip cleanly on wave32 GPUs without incrementing `REFUSED`.
-- **Automated Benchmarking & PortWatch Pack Packaging (`benchmark.exe`, `tools/package-release.ps1`):**
-  - `benchmark.exe`, `runner\bench\` templates, and bundled PresentMon 2.6.0 are now included in both `TEQUILA-v3.0.0-Setup.exe` and `TEQUILA-v3.0.0-portable-windows-x64.zip`.
+- **Automated PortWatch-Compliant Benchmarking & Preloaded Golden Save (`benchmark.exe`, `presets/golden/downtown/`, `tools/package-release.ps1`, `installer/main.rs`):**
+  - Preloaded the clean saves-only **`downtown`** golden snapshot (~320 KB, zero stale `storage\settings\settings.xml`) inside `presets\golden\downtown\` and seeded automatically into `runner\bench\golden\downtown\` on install and portable extraction.
+  - `benchmark.exe` is now **PortWatch-compliant by default** (`RT=on`, `FG=off`, lossless Series X, `upscaler_sharpening=off`, unprofiled raw FPS, `PortWatch Compliance` row in `portwatch-run<NNN>.md`), auto-selects `downtown` unless `--golden`/`--fresh-boot` is passed, adds `--portwatch-4k`, `--custom-settings`, `--fresh-boot`, `--profile`, `--compile-timeout <secs>`, and `--no-warmup`.
+  - Added **cold shader/pipeline cache detection** with an automatic **one-time warmup pass** (excluded from `history.jsonl` and PortWatch packs) and a **two-phase watchdog** (`compile=3600s` pre-`r0s` + `active=240s` post-`r0s`), plus bumped `bench-golden-save.script` fallback to `r360.0s`.
+  - `benchmark.exe`, `runner\bench\` templates, preloaded `downtown` golden save, and bundled PresentMon 2.6.0 are now included in both `TEQUILA-v3.0.0-Setup.exe` and `TEQUILA-v3.0.0-portable-windows-x64.zip`.
   - Added `README.md` multi-vendor matrix, 100% self-contained layout guarantee, `benchmark.exe` + sharing-reports guide, and v3.0.0 settings table.
 
 ### Changed
@@ -35,10 +38,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Top Progress Bar Placement (`overlay.rs`):** Fixed `Place::Top` vertical Y centering bug so progress banners render at top center.
 - **Packager Path & Naming (`tools/package-release.ps1`):** Resolved `$RepoDir` dynamically from `$PSScriptRoot` and renamed portable archive to `TEQUILA-<Version>-portable-windows-x64.zip`.
 
-### Benchmarked (Strix Halo, Radeon 8060S, 16 GB BIOS UMA `L1`, Lossless Series X, `--golden downtown`)
-- **1080p Quality (Run #123):** `50.62 fps` PresentMon (`1% low 34.33`, `p99 23.04 ms`, `GPU busy 18.15 ms`, `8.01 GB L1`, `9.27 GB RAM`, `100% HW Indep Flip`).
-- **1440p Quality (Run #124):** `43.31 fps` PresentMon (`1% low 19.72`, `p99 26.40 ms`, `GPU busy 22.00 ms`, `8.45 GB L1`, `9.36 GB RAM`, `100% HW Indep Flip`).
-- **4K Quality (Run #125):** `28.48 fps` PresentMon (`1% low 16.08`, `p99 39.08 ms`, `GPU busy 33.66 ms`, `10.46 GB L1`, `9.59 GB RAM`, `100% HW Indep Flip`).
+### Benchmarked (Strix Halo, Radeon 8060S, 16 GB BIOS UMA `L1`, Lossless Series X, PortWatch-Compliant, Unprofiled)
+- **1080p Quality (Run #127):** `51.75 fps` PresentMon (`1% low 26.59`, `p99 24.29 ms`, `GPU busy 17.69 ms`, `8.21 GB L1`, `8.51 GB RAM`, `100% HW Indep Flip`, `PortWatch: PASS`).
+- **1440p Quality (Run #126, default zero-flag):** `43.59 fps` PresentMon (`1% low 15.13`, `p99 26.46 ms`, `GPU busy 21.69 ms`, `8.58 GB L1`, `8.64 GB RAM`, `100% HW Indep Flip`, `PortWatch: PASS`).
+- **4K Quality (Run #128, `--portwatch-4k`):** `28.84 fps` PresentMon (`1% low 16.73`, `p99 39.23 ms`, `GPU busy 33.17 ms`, `10.26 GB L1`, `9.21 GB RAM`, `100% HW Indep Flip`, `PortWatch: PASS`).
+- *(Earlier profiled Runs #123–#125: `50.62` / `43.31` / `28.48 fps`.)*
 
 ## [v2.13.1 - TEQUILA] - 2026-12-17
 

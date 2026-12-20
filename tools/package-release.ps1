@@ -111,6 +111,10 @@ New-Item -ItemType Directory -Path $StageBench -Force | Out-Null
 Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot.script") (Join-Path $StageBench "fresh-boot.script") -Force
 Copy-Item (Join-Path $RepoDir "presets\bench-golden-save.script") (Join-Path $StageBench "golden-save.script") -Force
 Copy-Item (Join-Path $RepoDir "presets\bench-suite-example.ini") (Join-Path $StageBench "suite-example.ini") -Force
+$GoldenSrc = Join-Path $RepoDir "presets\golden"
+if (Test-Path $GoldenSrc) {
+    Copy-Item $GoldenSrc (Join-Path $StageBench "golden") -Recurse -Force
+}
 
 # Strip any stray .pdb debug files and enforce zero-PDB policy
 Get-ChildItem -Path $StageDir -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force

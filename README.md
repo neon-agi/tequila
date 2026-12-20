@@ -74,8 +74,8 @@ Everything TEQUILA writes, caches, logs, or captures stays **strictly inside you
     ├── cache\            # Warm shader cache, compiled pipeline blobs, dstorage, images, and ngx\ (DLSS data)
     ├── data\             # Saves & in-game settings.ini (protected on upgrades and optional uninstall keep)
     ├── logs\             # Per-run logs (runNNN-*.log), latest play.log mirror, runs.tsv, raw PresentMon CSVs
-    ├── bench\            # Automated bench scripts, suites, golden snapshots, history.jsonl & reports\
-    │   ├── golden\       # Isolated golden save snapshots (never modifies runner\data\ saves)
+    ├── bench\            # Preloaded `downtown` golden save, scripts, suites, history.jsonl & reports\
+    │   ├── golden\       # Isolated golden save snapshots (`downtown` preloaded; saves-only, no settings.xml)
     │   ├── reports\      # Shareable bench-runNNN.md, portwatch-runNNN.md, *-pm.csv & proof PNGs
     │   └── suites\       # Custom A/B suite INI files
     ├── options.ini       # Runtime & overlay configuration
@@ -115,43 +115,51 @@ All presets at **`>= 8 GB` discrete VRAM** and **`>= 24 GB` UMA** use **100% los
 
 ---
 
-## Benchmarks (`v3.0.0` — Lossless Xbox Series X)
+## Benchmarks (`v3.0.0` — Lossless Xbox Series X, PortWatch-Compliant, Unprofiled)
 
-Measured via **`benchmark.exe --golden downtown`** (isolated copy, real saves untouched) on **Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA (`16,206 MB` `L1`) · Driver `32.0.32029.2010` · FSR `3.1.6` Quality · FG `off` · `rt_dynamic_shadows = on` · `global_illumination_quality = medium` · `texture_detail = full` · `upscaler_sharpening = off` · all `[untested]` keys `default` · `97` `.dxil` overrides (`refused = 0`)**.
+Measured via **`benchmark.exe`** (auto-selected preloaded **`downtown`** golden save, saves-only copy with zero stale `settings.xml`, **PortWatch compliance enforced**, **unprofiled**, warm cache) on **Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA (`16,206 MB` `L1`) · Driver `32.0.32029.2010` · FSR `3.1.6` Quality · FG `off` · `rt_dynamic_shadows = on` · `global_illumination_quality = medium` · `texture_detail = full` · `upscaler_sharpening = off` · all `[untested]` keys `default` · `97` `.dxil` overrides (`refused = 0`)**.
 
 | Preset (Internal → Output) | PresentMon Avg FPS | 1% / 0.1% Low | Med / p95 / p99 ms | Jitter med / p95 | GPU Busy (% bound) | Peak L1 / Proc RAM | Flip Mode |
 | :-- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1080p Quality** (`1280×720 → 1920×1080`, Run #123) | **`50.62 fps`** (`2,531 f`) | `34.33 / 15.60 fps` | `19.75 / 21.64 / 23.04 ms` | `0.55 / 2.00 ms` | `18.15 ms` (`87.7%`) | `8.01 / 9.27 GB` | `100%` HW Indep Flip |
-| **1440p Quality** (`1712×960 → 2560×1440`, Run #124) | **`43.31 fps`** (`2,165 f`) | `19.72 / 5.20 fps` | `23.15 / 25.24 / 26.40 ms` | `0.36 / 1.81 ms` | `22.00 ms` (`94.1%`) | `8.45 / 9.36 GB` | `100%` HW Indep Flip |
-| **4K Quality** (`2560×1440 → 3840×2160`, Run #125) | **`28.48 fps`** (`1,424 f`) | `16.08 / 5.51 fps` | `36.74 / 37.93 / 39.08 ms` | `0.42 / 1.48 ms` | `33.66 ms` (`92.0%`) | `10.46 / 9.59 GB` | `100%` HW Indep Flip |
+| **1080p Quality** (`1280×720 → 1920×1080`, Run #127) | **`51.75 fps`** (`2,588 f`) | `26.59 / 12.04 fps` | `19.32 / 21.65 / 24.29 ms` | `0.68 / 3.77 ms` | `17.69 ms` (`84.8%`) | `8.21 / 8.51 GB` | `100%` HW Indep Flip |
+| **1440p Quality** (`1712×960 → 2560×1440`, Run #126) | **`43.59 fps`** (`2,179 f`) | `15.13 / 6.92 fps` | `23.02 / 25.00 / 26.46 ms` | `0.37 / 11.81 ms` | `21.69 ms` (`93.3%`) | `8.58 / 8.64 GB` | `100%` HW Indep Flip |
+| **4K Quality** (`2560×1440 → 3840×2160`, Run #128, `--portwatch-4k`) | **`28.84 fps`** (`1,442 f`) | `16.73 / 5.80 fps` | `36.32 / 37.90 / 39.23 ms` | `0.44 / 2.82 ms` | `33.17 ms` (`91.7%`) | `10.26 / 9.21 GB` | `100%` HW Indep Flip |
 
-- All 3 runs completed with **`0` dropped presents**, **`0` errors**, **`0 MB` spill into shared `L0`**, and **`100% Hardware: Independent Flip`**.
-- Full raw logs, PresentMon CSVs, and proof screenshots are stored under `runner\bench\reports\` (see `docs\SESSION_02_V130_STRIX_HALO.md` §24).
+- All 3 runs completed with **`PortWatch Compliance: PASS`**, **`0` dropped presents**, **`0` errors**, **`0 MB` spill into shared `L0`**, and **`100% Hardware: Independent Flip`**.
+- Full raw logs, PresentMon CSVs, and proof screenshots are stored under `runner\bench\reports\` (see `docs\SESSION_02_V130_STRIX_HALO.md` §24–§25).
 
 ---
 
 ## Automated benchmarking & sharing reports
 
-`benchmark.exe` ships with every install (and can also be triggered directly from the in-game **`F9`** menu or **`launch.exe --benchmark`**). It bundles **PresentMon 2.6.0**, captures a mid-run proof PNG with the Full Perf HUD visible, and **never touches your real saves** (every run uses an isolated `runner\bench\active_data\` folder).
+`benchmark.exe` ships with every install (and can also be triggered directly from the in-game **`F9`** menu or **`launch.exe --benchmark`**). Out of the box, right after installation, it is:
+
+- **Preloaded with the clean `downtown` golden save** (`runner\bench\golden\downtown\7952987A\saves\`, saves-only with zero stale `settings.xml`), auto-selected unless you pass `--golden <name>` or `--fresh-boot`.
+- **PortWatch-compliant by default** (`RT = on`, `FG = off`, lossless Series X, `upscaler_sharpening = off`, `unprofiled` raw FPS, never mutates your real `runner\data\7952987A\settings.ini`). Pass `--custom-settings` to allow FG 2x or custom overrides.
+- **Cold-cache / first-run aware:** if `runner\cache\pipelines\` is cold after a fresh install, `benchmark.exe` automatically runs a **one-time warmup pass** (up to `--compile-timeout 3600s` pre-`r0s`) to compile shaders & pipelines — excluded from `history.jsonl` and PortWatch packs — then automatically runs the clean warm measured benchmark with a separate `240s` post-`r0s` watchdog.
+- **Isolated & self-contained:** bundles **PresentMon 2.6.0**, captures a mid-run proof PNG with the translucent Full Perf HUD visible, and **never touches your real saves**.
 
 ### Common commands (run from `<InstallDir>`)
 
 ```powershell
-# 1. Snapshot your current save once as a repeatable golden benchmark scene
-.\benchmark.exe --save-golden downtown
+# 1. Zero-config PortWatch-compliant benchmark (auto-uses preloaded `downtown` golden save)
+.\benchmark.exe
 
-# 2. Run a single automated benchmark against that snapshot
-.\benchmark.exe --golden downtown --settings .\presets\settings-1440p-quality.ini --label my-1440p-run
+# 2. Exact PortWatch Lab 4K reference target (3840x2160 Quality, RT=on, FG=off, Lossless Series X)
+.\benchmark.exe --portwatch-4k
 
-# 3. View your autonomous history ledger or compare two runs side by side
+# 3. Custom preset or non-PortWatch run (e.g. FG 2x or pass profiling)
+.\benchmark.exe --settings .\presets\settings-1080p-quality.ini --label my-1080p-run
+.\benchmark.exe --custom-settings --profile --label custom-fg-prof
+
+# 4. Force a no-save fresh boot, or snapshot your own save
+.\benchmark.exe --fresh-boot
+.\benchmark.exe --save-golden my-scene
+
+# 5. View your autonomous history ledger or compare two runs side by side
 .\benchmark.exe --history
-.\benchmark.exe --compare 123 124
+.\benchmark.exe --compare 126 128
 .\benchmark.exe --compare-latest
-
-# 4. Run built-in A/B comparisons or a custom INI suite
-.\benchmark.exe --ab-ace
-.\benchmark.exe --ab-fence
-.\benchmark.exe --suite .\runner\bench\suite-example.ini
 ```
 
 ### Sharing a benchmark report

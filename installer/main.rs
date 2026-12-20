@@ -995,6 +995,22 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
         }
     }
 
+    // Seed preloaded clean `downtown` golden save snapshot if not already present (never overwrite user saves).
+    let dst_golden_saves = dst_bench.join("golden").join("downtown").join("7952987A").join("saves");
+    if !dst_golden_saves.is_dir() {
+        let src_golden = [
+            effective_source.join("runner").join("bench").join("golden").join("downtown"),
+            effective_source.join("presets").join("golden").join("downtown"),
+        ]
+        .into_iter()
+        .find(|p| p.join("7952987A").join("saves").is_dir());
+        if let Some(sg) = src_golden {
+            let mut g_count = 0usize;
+            copy_dir_recursive(&sg, &dst_bench.join("golden").join("downtown"), cfg.dry_run, &mut g_count)?;
+            log.push(format!("Seeded preloaded golden save `downtown` ({g_count} files) -> {}", dst_bench.join("golden").join("downtown").display()));
+        }
+    }
+
     // Install presets\ folder so GameSetup.exe can switch between 6GB..16GB+ and UMA Auto presets anytime.
     let src_presets_dir = if effective_source.join("presets").is_dir() {
         Some(effective_source.join("presets"))

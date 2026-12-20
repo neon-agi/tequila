@@ -6,6 +6,9 @@
 //! against a freshly wiped `runner\bench\active_data\7952987A\` directory
 //! containing only `settings.ini` (and `menu_style.ini` if present).
 
+#[path = "../tools/hw_detect.rs"]
+mod hw_detect;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -30,12 +33,18 @@ struct Config {
     label: String,
     label_explicit: bool,
     golden: Option<String>,
+    fresh_boot: bool,
+    custom_settings: bool,
+    portwatch_4k: bool,
     repeat: usize,
     script: Option<PathBuf>,
     settings: Option<PathBuf>,
     timeout_secs: u64,
+    compile_timeout_secs: u64,
     cooldown_secs: u64,
-    no_profile: bool,
+    profile: bool,
+    profile_explicit: bool,
+    no_warmup: bool,
     no_presentmon: bool,
     no_screenshot: bool,
     cli_console: Option<bool>,
@@ -124,18 +133,20 @@ struct RunSummary {
     cmp_ms: Option<f64>,
     pm: Option<PmStats>,
     top_kinds: Vec<(String, f64)>,
+    compliance: String,
 }
 
 fn print_usage() {
     println!(
         "\
-TEQUILA Automated Fresh-Game Benchmark & PresentMon Runner
+TEQUILA Automated PortWatch-Compliant Benchmark & PresentMon Runner
 
 USAGE:
   benchmark.exe [OPTIONS]
 
 MODES:
-  (default) / --single       Run 1 fresh-game benchmark using runner\\options.ini
+  (default) / --single       Run 1 PortWatch-compliant benchmark (auto-uses golden `downtown` if present)
+  --portwatch-4k             Force exact PortWatch Lab target (3840x2160 Quality, RT=on, FG=off, Lossless)
   --ab-ace                   Compare 8T-SQ (default) vs 5T-ACE (recording_threads=5)
   --ab-fence                 Compare fence_wait=on vs fence_wait=off
   --suite <path>             Run custom [run:<label>] suite INI layered over options.ini
@@ -147,13 +158,18 @@ MODES:
 
 OPTIONS:
   --golden <name>            Run against a fresh copy of golden snapshot <name>
+  --fresh-boot               Force no-save fresh boot (skip auto-selected golden `downtown`)
+  --custom-settings          Disable PortWatch sanitization (allow FG 2x, custom presets, etc.)
   --label <name>             Custom label for --single (default: current or golden name)
   --repeat <N>               Repeat each config N times (default: 1)
-  --script <path>            Input script (default: runner\\bench\\fresh-boot.script)
+  --script <path>            Input script (default: golden-save.script or fresh-boot.script)
   --settings <path>          Override settings.ini preset for isolated bench runs
-  --timeout <secs>           Hard watchdog timeout per run (default: 240)
+  --timeout <secs>           Post-ready (r0s) benchmark watchdog timeout (default: 240)
+  --compile-timeout <secs>   First-run shader & pipeline compile timeout before r0s (default: 3600)
   --cooldown <secs>          Sleep between suite runs in seconds (default: 10)
-  --no-profile               Disable TEQUILA_CARD_TIMES=1 (raw unprofiled FPS)
+  --no-warmup                Skip automatic one-time cold-cache warmup pass on fresh installs
+  --profile                  Enable TEQUILA_CARD_TIMES=1 GPU/CPU pass profiling (off by default)
+  --no-profile               Force TEQUILA_CARD_TIMES=0 (default for --single / --portwatch-4k)
   --no-presentmon            Skip PresentMon CSV capture (still writes native frames.csv)
   --no-screenshot            Skip mid-benchmark proof PNG screenshot capture
   --series-s | --series-x    Force console profile
@@ -169,12 +185,18 @@ fn parse_args() -> Result<Option<Config>, String> {
         label: "current".to_owned(),
         label_explicit: false,
         golden: None,
+        fresh_boot: false,
+        custom_settings: false,
+        portwatch_4k: false,
         repeat: 1,
         script: None,
         settings: None,
         timeout_secs: 240,
+        compile_timeout_secs: 3600,
         cooldown_secs: 10,
-        no_profile: false,
+        profile: false,
+        profile_explicit: false,
+        no_warmup: false,
         no_presentmon: false,
         no_screenshot: false,
         cli_console: None,
@@ -224,6 +246,14 @@ fn parse_args() -> Result<Option<Config>, String> {
                 let name = sanitize_label(&next_val(&mut i, "--golden")?);
                 cfg.golden = Some(name);
             }
+            "--fresh-boot" => cfg.fresh_boot = true,
+            "--custom-settings" => cfg.custom_settings = true,
+            "--portwatch-4k" => {
+                cfg.portwatch_4k = true;
+                if !cfg.label_explicit {
+                    cfg.label = "portwatch-4k".to_owned();
+                }
+            }
             "--label" => {
                 cfg.label = sanitize_label(&next_val(&mut i, "--label")?);
                 cfg.label_explicit = true;
@@ -246,6 +276,14 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .filter(|&n| n >= 10)
                     .ok_or_else(|| format!("Invalid --timeout value: {raw}"))?;
             }
+            "--compile-timeout" => {
+                let raw = next_val(&mut i, "--compile-timeout")?;
+                cfg.compile_timeout_secs = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n >= 60)
+                    .ok_or_else(|| format!("Invalid --compile-timeout value: {raw}"))?;
+            }
             "--cooldown" => {
                 let raw = next_val(&mut i, "--cooldown")?;
                 cfg.cooldown_secs = raw
@@ -253,7 +291,15 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .ok()
                     .ok_or_else(|| format!("Invalid --cooldown value: {raw}"))?;
             }
-            "--no-profile" => cfg.no_profile = true,
+            "--profile" => {
+                cfg.profile = true;
+                cfg.profile_explicit = true;
+            }
+            "--no-profile" => {
+                cfg.profile = false;
+                cfg.profile_explicit = true;
+            }
+            "--no-warmup" => cfg.no_warmup = true,
             "--no-presentmon" => cfg.no_presentmon = true,
             "--no-screenshot" => cfg.no_screenshot = true,
             "--series-s" | "-seriess" | "-s" => cfg.cli_console = Some(true),
@@ -557,15 +603,10 @@ fn save_golden(runner_dir: &Path, bench_dir: &Path, name: &str) -> Result<(), St
     fs::create_dir_all(&dst_title)
         .map_err(|e| format!("Failed creating {}: {e}", dst_title.display()))?;
 
-    let (mut files, mut bytes) = copy_dir_all(&src_saves, &dst_title.join("saves"))?;
-    let src_storage = src_title.join("storage");
-    if src_storage.is_dir() {
-        let (f, b) = copy_dir_all(&src_storage, &dst_title.join("storage"))?;
-        files += f;
-        bytes += b;
-    }
+    // Only snapshot `saves\` — omit `storage\settings\settings.xml` so engine XML defaults stay clean & lossless.
+    let (files, bytes) = copy_dir_all(&src_saves, &dst_title.join("saves"))?;
     println!("Saved golden snapshot `{name}` -> {}", dst_title.display());
-    println!("  Copied {files} files ({:.2} MB) — settings.ini & temp\\ excluded.", bytes as f64 / (1024.0 * 1024.0));
+    println!("  Copied {files} files ({:.2} MB) — storage\\settings.xml, settings.ini & temp\\ excluded.", bytes as f64 / (1024.0 * 1024.0));
     println!("\nBenchmark it anytime with:");
     println!("  benchmark.exe --golden {name}");
     println!("  benchmark.exe --golden {name} --ab-ace");
@@ -595,10 +636,62 @@ fn list_golden(bench_dir: &Path) {
     }
 }
 
+fn upsert_ini_keys(path: &Path, updates: &[(&str, &str)]) -> Result<(), String> {
+    let base = fs::read_to_string(path).unwrap_or_else(|_| "[picture]\r\n".to_owned());
+    let mut remaining: Vec<(&str, &str)> = updates.to_vec();
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in base.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with(';')
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('[')
+            && let Some((raw_k, _)) = trimmed.split_once('=')
+        {
+            let key_clean = raw_k.trim();
+            if let Some(pos) = remaining.iter().position(|(uk, _)| uk.eq_ignore_ascii_case(key_clean)) {
+                let (_, new_val) = remaining.remove(pos);
+                out_lines.push(format!("{key_clean} = {new_val}"));
+                continue;
+            } else if updates.iter().any(|(uk, _)| uk.eq_ignore_ascii_case(key_clean)) {
+                continue;
+            }
+        }
+        out_lines.push(line.to_owned());
+    }
+    for (k, v) in remaining {
+        out_lines.push(format!("{k} = {v}"));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    fs::write(path, format!("{}\r\n", out_lines.join("\r\n")))
+        .map_err(|e| format!("Failed writing {}: {e}", path.display()))
+}
+
+fn cache_warm_status(runner_dir: &Path) -> (bool, String) {
+    let p_dir = runner_dir.join("cache").join("pipelines");
+    let cs_sz = fs::metadata(p_dir.join("created-shaders.bin")).map_or(0, |m| m.len());
+    let cp_sz = fs::metadata(p_dir.join("created-pipelines.bin")).map_or(0, |m| m.len());
+    let dr_sz = fs::metadata(p_dir.join("drawn-pipelines.txt")).map_or(0, |m| m.len());
+    let warm = cs_sz >= 10 * 1024 * 1024 && cp_sz >= 1024 * 1024 && dr_sz >= 1024;
+    let desc = format!(
+        "created-shaders={}MB, created-pipelines={}MB, drawn={}KB",
+        cs_sz / (1024 * 1024),
+        cp_sz / (1024 * 1024),
+        dr_sz / 1024
+    );
+    (warm, desc)
+}
+
 fn prepare_run_data(
+    root: &Path,
     runner_dir: &Path,
     golden: Option<&str>,
     settings_override: Option<&Path>,
+    hw: &hw_detect::HardwareReport,
+    series_s: bool,
+    custom_settings: bool,
+    portwatch_4k: bool,
 ) -> Result<PathBuf, String> {
     let bench_dir = runner_dir.join("bench");
     let active_data = bench_dir.join("active_data");
@@ -610,6 +703,7 @@ fn prepare_run_data(
     fs::create_dir_all(&active_title)
         .map_err(|e| format!("Failed to create {}: {e}", active_title.display()))?;
 
+    // Only copy `saves\` — intentionally omit `storage\settings\settings.xml` so native Series X XML defaults apply.
     if let Some(name) = golden {
         let g_title = bench_dir.join("golden").join(name).join(TITLE_ID_DIR);
         if !g_title.is_dir() {
@@ -622,28 +716,97 @@ fn prepare_run_data(
         if g_saves.is_dir() {
             let _ = copy_dir_all(&g_saves, &active_title.join("saves"))?;
         }
-        let g_storage = g_title.join("storage");
-        if g_storage.is_dir() {
-            let _ = copy_dir_all(&g_storage, &active_title.join("storage"))?;
-        }
     }
 
     let src_title = runner_dir.join("data").join(TITLE_ID_DIR);
+    let dst_settings = active_title.join("settings.ini");
     if let Some(preset) = settings_override {
         if !preset.is_file() {
             return Err(format!("Settings preset not found: {}", preset.display()));
         }
-        let dst = active_title.join("settings.ini");
-        fs::copy(preset, &dst)
-            .map_err(|e| format!("Failed to copy {} -> {}: {e}", preset.display(), dst.display()))?;
+        fs::copy(preset, &dst_settings)
+            .map_err(|e| format!("Failed to copy {} -> {}: {e}", preset.display(), dst_settings.display()))?;
     } else {
         let src = src_title.join("settings.ini");
         if src.is_file() {
-            let dst = active_title.join("settings.ini");
-            fs::copy(&src, &dst)
-                .map_err(|e| format!("Failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
+            fs::copy(&src, &dst_settings)
+                .map_err(|e| format!("Failed to copy {} -> {}: {e}", src.display(), dst_settings.display()))?;
+        } else {
+            // Fresh portable ZIP before GameSetup.exe: seed from presets\ + vendor/CPU tuning.
+            let presets_dir = root.join("presets");
+            let cand = presets_dir.join(hw.tier.settings_filename());
+            let fallback = presets_dir.join("settings-1440p-quality.ini");
+            let seed = if cand.is_file() { cand } else { fallback };
+            if seed.is_file() {
+                fs::copy(&seed, &dst_settings)
+                    .map_err(|e| format!("Failed to seed {} -> {}: {e}", seed.display(), dst_settings.display()))?;
+                let (_, v_settings) = hw_detect::vendor_and_cpu_overrides(&hw.gpu, hw.cpu_tuning);
+                if !v_settings.is_empty() {
+                    upsert_ini_keys(&dst_settings, &v_settings)?;
+                }
+            }
         }
     }
+
+    // Enforce PortWatch compliance strictly on isolated active_data\settings.ini (never mutates runner\data\).
+    if !custom_settings {
+        let cur = parse_options(&dst_settings);
+        let gi = if matches!(cur.get("global_illumination_quality").map(String::as_str), Some("high")) {
+            "high"
+        } else {
+            "medium"
+        };
+        let upscaler = match cur.get("upscaler").map(String::as_str) {
+            Some("dlss") if hw.gpu.vendor.is_nvidia() => "dlss",
+            Some("fsr") => "fsr",
+            _ if hw.gpu.vendor.is_nvidia() => "dlss",
+            _ => "fsr",
+        };
+        let tex_detail = if series_s { "1 level down" } else { "full" };
+        let mut updates = vec![
+            ("frame_generation", "off"),
+            ("rt_dynamic_shadows", "on"),
+            ("global_illumination_quality", gi),
+            ("upscaler_sharpening", "off"),
+            ("texture_detail", tex_detail),
+            ("upscaler", upscaler),
+            ("directional_shadow_quality", "default"),
+            ("local_shadow_quality", "default"),
+            ("mirror_quality", "default"),
+            ("volumetrics_quality", "default"),
+            ("bvh_quality", "default"),
+            ("grass_lod", "default"),
+            ("small_cull_threshold", "default"),
+            ("rt_local_shadows", "default"),
+            ("rt_lod_light_shadows", "default"),
+            ("shadow_grass_shadows", "default"),
+            ("shadow_long_shadows", "default"),
+            ("shadow_particle_shadows", "default"),
+            ("ssro_sample_count", "default"),
+            ("volumetrics_lighting_quality", "default"),
+            ("water_reflection_res_x", "default"),
+            ("water_reflection_res_y", "default"),
+            ("vrs_enabled", "default"),
+            ("taa", "default"),
+            ("gamma", "default"),
+            ("motion_blur", "default"),
+            ("motion_blur_limit", "default"),
+            ("motion_blur_scale", "default"),
+        ];
+        if portwatch_4k {
+            updates.push(("resolution", "3840x2160"));
+            updates.push(("upscaler_mode", "quality"));
+        } else if settings_override.is_none()
+            && matches!(
+                cur.get("upscaler_mode").map(String::as_str),
+                None | Some("default") | Some("performance") | Some("ultra performance")
+            )
+        {
+            updates.push(("upscaler_mode", "quality"));
+        }
+        upsert_ini_keys(&dst_settings, &updates)?;
+    }
+
     let menu_src = src_title.join("menu_style.ini");
     if menu_src.is_file() {
         let dst = active_title.join("menu_style.ini");
@@ -661,6 +824,8 @@ fn configure_command(
     pm_csv_path: Option<&Path>,
     frame_csv_path: &Path,
     opts: &HashMap<String, String>,
+    hw: &hw_detect::HardwareReport,
+    custom_settings: bool,
     series_s: bool,
     profile: bool,
     run_id: u32,
@@ -750,9 +915,11 @@ fn configure_command(
     };
     set_if_not_default(cmd, "frame_rate", "TEQUILA_FRAME_RATE", "default");
     set_if_not_default(cmd, "wave_lanes", "TEQUILA_HOST_MAX_WAVE", "default");
-    set_if_not_default(cmd, "fsr_version", "TEQUILA_FSR_VERSION", "default");
-    set_if_not_default(cmd, "fsr_fg_version", "TEQUILA_FSR_FG_VERSION", "default");
-    set_if_not_default(cmd, "xess_fg", "TEQUILA_XESS_FG", "off");
+    set_if_not_default(cmd, "fsr_version", "TEQUILA_FSR_VERSION", hw.default_fsr_version());
+    set_if_not_default(cmd, "fsr_fg_version", "TEQUILA_FSR_FG_VERSION", hw.default_fsr_fg_version());
+    if custom_settings {
+        set_if_not_default(cmd, "xess_fg", "TEQUILA_XESS_FG", "off");
+    }
     set_if_not_default(cmd, "kept_mips_mb", "TEQUILA_KEPT_MIPS_MB", "default");
     set_if_not_default(cmd, "ram_budget", "TEQUILA_RAM_BUDGET_MB", "default");
     set_if_not_default(cmd, "drawn_cap", "TEQUILA_DRAWN_CAP", "default");
@@ -851,7 +1018,7 @@ fn configure_command(
     if opt(opts, "pipeline_hold", "all") == "drawn" {
         cmd.env("TEQUILA_PIPELINE_HOLD", "drawn");
     }
-    if opt(opts, "fg_proxy", "off") == "on" {
+    if custom_settings && opt(opts, "fg_proxy", "off") == "on" {
         cmd.env("TEQUILA_FSR_FG_PROXY", "1");
     }
     if opt(opts, "game_taa", "auto") == "keep" {
@@ -864,10 +1031,14 @@ fn configure_command(
     if prompts != "auto" {
         cmd.env("TEQUILA_PROMPTS", prompts);
     }
-    match opt(opts, "antilag2", "off") {
-        "on" => { cmd.env("TEQUILA_ANTILAG2", "1"); }
-        "off" => { cmd.env("TEQUILA_ANTILAG2", "0"); }
-        _ => {}
+    if custom_settings {
+        match opt(opts, "antilag2", "off") {
+            "on" => { cmd.env("TEQUILA_ANTILAG2", "1"); }
+            "off" => { cmd.env("TEQUILA_ANTILAG2", "0"); }
+            _ => {}
+        }
+    } else {
+        cmd.env("TEQUILA_ANTILAG2", "0");
     }
     match opt(opts, "heap_first_lane", "default") {
         "on" => { cmd.env("TEQUILA_HEAP_FIRST_LANE", "1"); }
@@ -1317,6 +1488,7 @@ fn parse_run_log(
     screenshot_name: String,
     status: String,
     elapsed_secs: f64,
+    compliance: String,
 ) -> RunSummary {
     let raw = fs::read_to_string(log_path).unwrap_or_default();
     let mut res = String::new();
@@ -1556,6 +1728,7 @@ fn parse_run_log(
         cmp_ms,
         pm,
         top_kinds,
+        compliance,
     }
 }
 
@@ -1701,6 +1874,7 @@ fn load_history(bench_dir: &Path) -> Vec<RunSummary> {
             cmp_ms: json_f64_field(line, "cmp_ms"),
             pm,
             top_kinds: Vec::new(),
+            compliance: String::new(),
         });
     }
     out
@@ -1743,6 +1917,9 @@ fn format_portwatch_pack(s: &RunSummary) -> String {
     md.push_str(&format!("| Upscaler Mode | `{}` |\n", s.upscaler_mode));
     md.push_str(&format!("| Frame Generation | `{}` |\n", s.fg_mode));
     md.push_str(&format!("| Ray Tracing | `{}` |\n", s.rt_summary));
+    if !s.compliance.is_empty() {
+        md.push_str(&format!("| PortWatch Compliance | `{}` |\n", s.compliance));
+    }
     md.push_str(&format!("| Exit Status | `{}` ({:.0}s, errors={}) |\n", s.status, s.elapsed_secs, s.error_count));
     md.push_str(&format!("| Peak VRAM (DXGI L1) | `{:.2} GB` |\n", s.peak_vram_l1_gb));
     md.push_str(&format!("| Peak Process RAM | `{:.2} GB` |\n", s.peak_ram_gb));
@@ -1850,6 +2027,7 @@ fn load_run_for_compare(root: &Path, logs_dir: &Path, bench_dir: &Path, run_id: 
         String::new(),
         "LOG".to_owned(),
         0.0,
+        String::new(),
     ))
 }
 
@@ -1936,12 +2114,25 @@ fn execute() -> Result<(), String> {
         _ => {}
     }
 
+    let hw = hw_detect::detect_hardware();
     let tequila_exe = runner_dir.join("bin").join("tequila.exe");
     let game_exe = resolve_game_exe(root, &runner_dir)?;
     if !tequila_exe.is_file() {
         return Err(format!("TEQUILA runtime binary not found: {}", tequila_exe.display()));
     }
-    let default_script_name = if cfg.golden.is_some() {
+
+    // Auto-select preloaded `downtown` golden save unless explicitly overridden or --fresh-boot is passed.
+    let active_golden: Option<String> = if cfg.fresh_boot {
+        None
+    } else if cfg.golden.is_some() {
+        cfg.golden.clone()
+    } else if bench_dir.join("golden").join("downtown").join(TITLE_ID_DIR).join("saves").is_dir() {
+        Some("downtown".to_owned())
+    } else {
+        None
+    };
+
+    let default_script_name = if active_golden.is_some() {
         "golden-save.script"
     } else {
         "fresh-boot.script"
@@ -1953,7 +2144,7 @@ fn execute() -> Result<(), String> {
         return Err(format!("Benchmark script not found: {}", script_path.display()));
     }
     let single_label = if !cfg.label_explicit
-        && let Some(ref g) = cfg.golden
+        && let Some(ref g) = active_golden
     {
         g.clone()
     } else {
@@ -1993,7 +2184,7 @@ fn execute() -> Result<(), String> {
                 overrides: vec![("fence_wait".to_owned(), "off".to_owned())],
             },
         ],
-        Mode::Suite(path) => parse_suite(&path)?,
+        Mode::Suite(ref path) => parse_suite(path)?,
         _ => unreachable!(),
     };
 
@@ -2013,10 +2204,22 @@ fn execute() -> Result<(), String> {
     }
 
     let pm_cli = (!cfg.no_presentmon).then(|| find_presentmon_cli(&runner_dir)).flatten();
+    let (mut is_warm, cache_desc) = cache_warm_status(&runner_dir);
 
     println!("================================================================");
-    println!("  TEQUILA Automated Fresh-Game Benchmark & PresentMon Runner");
+    println!("  TEQUILA Automated PortWatch-Compliant Benchmark Runner");
     println!("  Runs planned : {} | Version: {}", expanded.len(), version);
+    println!("  Hardware     : {} | {}", hw.gpu.vendor.arch_label(), hw.cpu.topology_label());
+    println!(
+        "  Compliance   : {}",
+        if cfg.custom_settings {
+            "CUSTOM (sanitization disabled via --custom-settings)"
+        } else if cfg.portwatch_4k {
+            "PortWatch Lab 4K STRICT (3840x2160 Quality, RT=on, FG=off, Lossless Series X)"
+        } else {
+            "PortWatch ENFORCED (RT=on, FG=off, Lossless Series X)"
+        }
+    );
     println!("  Script       : {}", script_path.display());
     if let Some(ref preset) = cfg.settings {
         println!("  Settings     : {}", preset.display());
@@ -2031,17 +2234,259 @@ fn execute() -> Result<(), String> {
             "SDK-only + native frames.csv".to_owned()
         }
     );
-    println!("  Timeout/run  : {}s | Cooldown: {}s", cfg.timeout_secs, cfg.cooldown_secs);
+    println!(
+        "  Watchdogs    : compile={}s (pre-r0s) | active={}s (post-r0s) | cooldown={}s",
+        cfg.compile_timeout_secs, cfg.timeout_secs, cfg.cooldown_secs
+    );
+    println!("  Shader cache : {} ({cache_desc})", if is_warm { "WARM" } else { "COLD" });
     println!(
         "  Start state  : {}",
-        match &cfg.golden {
-            Some(g) => format!("golden snapshot `{g}` (isolated copy)"),
+        match &active_golden {
+            Some(g) => format!("golden snapshot `{g}` (isolated saves-only copy)"),
             None => "fresh boot (no saves, isolated)".to_owned(),
         }
     );
     println!("  Real saves   : UNTOUCHED (isolated runner\\bench\\active_data\\)");
     println!("================================================================\n");
 
+    let run_child_loop = |child: &mut Child,
+                          pid: u32,
+                          run_id: u32,
+                          log_path: &Path,
+                          err_path: &Path,
+                          pm_csv_path: &Path,
+                          pm_csv_name: &str,
+                          shot_path: &Path,
+                          shot_name: &str,
+                          active_timeout: Duration,
+                          take_shot: bool,
+                          phase_tag: &str|
+     -> Result<(i32, f64, bool, String), String> {
+        let started = Instant::now();
+        let compile_timeout = Duration::from_secs(cfg.compile_timeout_secs);
+        let mut last_tick = Instant::now();
+        let mut last_ready_poll = Instant::now();
+        let mut last_shot_poll = Instant::now();
+        let mut ready_seen: Option<Instant> = None;
+        let mut bench_start_seen: Option<Instant> = None;
+        let mut initial_focused = false;
+        let mut bench_focused = false;
+        let mut shot_taken = !take_shot;
+        let mut saved_shot_name = String::new();
+        let mut pm_child: Option<Child> = None;
+        let mut pm_checked = cfg.no_presentmon || !take_shot;
+        let mut timed_out = false;
+        let exit_code = loop {
+            if !initial_focused && started.elapsed() >= Duration::from_secs(6) && focus_game_window(pid) {
+                initial_focused = true;
+            }
+            if ready_seen.is_none() && last_ready_poll.elapsed() >= Duration::from_secs(1) {
+                last_ready_poll = Instant::now();
+                let r_hit = file_contains_marker(log_path, "post-preload ready anchor locked (r0s)")
+                    || file_contains_marker(err_path, "post-preload ready anchor locked (r0s)")
+                    || file_contains_marker(log_path, "BENCHMARK MARKER #1 (BENCH_START)")
+                    || file_contains_marker(err_path, "BENCHMARK MARKER #1 (BENCH_START)");
+                if r_hit {
+                    ready_seen = Some(Instant::now());
+                    println!(
+                        "      {phase_tag}Post-preload ready (r0s) after {:.0}s — starting {}s benchmark watchdog...",
+                        started.elapsed().as_secs_f64(),
+                        active_timeout.as_secs()
+                    );
+                    let _ = io::stdout().flush();
+                }
+            }
+            if !pm_checked && started.elapsed() >= Duration::from_millis(2500) {
+                pm_checked = true;
+                if !pm_csv_path.is_file()
+                    && let Some(ref cli) = pm_cli
+                {
+                    pm_child = spawn_presentmon_cli(cli, pid, pm_csv_path);
+                    if pm_child.is_some() {
+                        println!("      PresentMon CLI attached to PID {pid} -> {pm_csv_name}");
+                    }
+                }
+            }
+            if !shot_taken && last_shot_poll.elapsed() >= Duration::from_secs(1) {
+                last_shot_poll = Instant::now();
+                let start_hit = bench_start_seen.is_some()
+                    || file_contains_marker(log_path, "BENCHMARK MARKER #1 (BENCH_START)")
+                    || file_contains_marker(err_path, "BENCHMARK MARKER #1 (BENCH_START)");
+                if start_hit && bench_start_seen.is_none() {
+                    bench_start_seen = Some(Instant::now());
+                    if !bench_focused {
+                        let _ = focus_game_window(pid);
+                        bench_focused = true;
+                    }
+                }
+                let end_hit = bench_start_seen.is_some()
+                    && (file_contains_marker(log_path, "BENCH_END")
+                        || file_contains_marker(err_path, "BENCH_END"));
+                if end_hit
+                    || bench_start_seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(20))
+                {
+                    shot_taken = true;
+                    let _ = focus_game_window(pid);
+                    thread::sleep(Duration::from_millis(150));
+                    if capture_proof_screenshot(pid, shot_path) {
+                        saved_shot_name = shot_name.to_owned();
+                        println!("      Proof screenshot saved -> {shot_name}");
+                    } else {
+                        println!("      WARNING: Proof screenshot capture failed (non-fatal)");
+                    }
+                    let _ = io::stdout().flush();
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(1),
+                Ok(None) => {
+                    if let Some(r_at) = ready_seen {
+                        if r_at.elapsed() >= active_timeout {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break -1;
+                        }
+                        if last_tick.elapsed() >= Duration::from_secs(15) {
+                            last_tick = Instant::now();
+                            let kb = fs::metadata(log_path).map_or(0, |m| m.len() / 1024);
+                            println!(
+                                "      ... {phase_tag}Run #{run_id} active ({:.0}s / {}s post-r0s, log {kb} KB)",
+                                r_at.elapsed().as_secs_f64(),
+                                active_timeout.as_secs()
+                            );
+                            let _ = io::stdout().flush();
+                        }
+                    } else {
+                        if started.elapsed() >= compile_timeout {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break -1;
+                        }
+                        if last_tick.elapsed() >= Duration::from_secs(30) {
+                            last_tick = Instant::now();
+                            let kb = fs::metadata(log_path).map_or(0, |m| m.len() / 1024);
+                            println!(
+                                "      ... {phase_tag}Run #{run_id} compiling/preloading shaders & pipelines ({:.0}s / {}s, log {kb} KB)",
+                                started.elapsed().as_secs_f64(),
+                                compile_timeout.as_secs()
+                            );
+                            let _ = io::stdout().flush();
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => {
+                    finish_presentmon_child(pm_child);
+                    return Err(format!("Failed waiting on tequila.exe: {e}"));
+                }
+            }
+        };
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        finish_presentmon_child(pm_child);
+        Ok((exit_code, elapsed_secs, timed_out, saved_shot_name))
+    };
+
+    // Automatic one-time cold-cache warmup pass on fresh installs (excluded from history.jsonl & PortWatch packs).
+    if !is_warm && !cfg.no_warmup {
+        println!(">>> COLD SHADER/PIPELINE CACHE DETECTED (fresh install)!");
+        println!(">>> First-time shader & pipeline compilation typically takes 10-30 minutes.");
+        println!(">>> Running an automated ONE-TIME WARMUP pass first (up to {}s compile watchdog),", cfg.compile_timeout_secs);
+        println!(">>> then automatically running the clean warm PortWatch-compliant benchmark.\n");
+        let _ = io::stdout().flush();
+
+        let series_s = cfg.cli_console.unwrap_or_else(|| match opt(&base_opts, "console", "default") {
+            "series-s" | "seriess" | "s" => true,
+            "series-x" | "seriesx" | "x" => false,
+            _ => hw.prefer_series_s(),
+        });
+        let active_data = prepare_run_data(
+            root,
+            &runner_dir,
+            active_golden.as_deref(),
+            cfg.settings.as_deref(),
+            &hw,
+            series_s,
+            cfg.custom_settings,
+            cfg.portwatch_4k,
+        )?;
+        let w_run_id = allocate_run_id(root, &logs_dir);
+        let w_tag = build_run_tag("warmup", series_s, &base_opts, false);
+        let w_log_name = format!("run{w_run_id:03}-{w_tag}.log");
+        let w_log_path = logs_dir.join(&w_log_name);
+        let w_err_path = logs_dir.join(format!("{w_log_name}.err"));
+        let w_pm_path = logs_dir.join(format!("run{w_run_id:03}-warmup-pm.csv"));
+        let w_frame_path = logs_dir.join(format!("run{w_run_id:03}-warmup-frames.csv"));
+        let w_shot_path = reports_dir.join(format!("warmup-run{w_run_id:03}.png"));
+        let stdout_file = File::create(&w_log_path)
+            .map_err(|e| format!("Failed to open {}: {e}", w_log_path.display()))?;
+        let stderr_file = File::create(&w_err_path)
+            .map_err(|e| format!("Failed to open {}: {e}", w_err_path.display()))?;
+        let mut cmd = Command::new(&tequila_exe);
+        cmd.current_dir(&runner_dir);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.stdout(Stdio::from(stdout_file));
+        cmd.stderr(Stdio::from(stderr_file));
+        configure_command(
+            &mut cmd,
+            &runner_dir,
+            &active_data,
+            &script_path,
+            None,
+            &w_frame_path,
+            &base_opts,
+            &hw,
+            cfg.custom_settings,
+            series_s,
+            false,
+            w_run_id,
+            &w_tag,
+            &w_log_name,
+            &game_exe,
+            cfg.intro,
+        );
+        println!("[WARMUP] Starting Run #{w_run_id} -> {w_log_name}");
+        let _ = io::stdout().flush();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start warmup {}: {e}", tequila_exe.display()))?;
+        let pid = child.id();
+        let (w_code, w_secs, w_to, _) = run_child_loop(
+            &mut child,
+            pid,
+            w_run_id,
+            &w_log_path,
+            &w_err_path,
+            &w_pm_path,
+            "",
+            &w_shot_path,
+            "",
+            Duration::from_secs(cfg.timeout_secs.max(420)),
+            false,
+            "[WARMUP] ",
+        )?;
+        if let Ok(mut err_file) = File::open(&w_err_path)
+            && let Ok(mut out_file) = OpenOptions::new().append(true).open(&w_log_path)
+        {
+            let _ = io::copy(&mut err_file, &mut out_file);
+            let _ = out_file.flush();
+        }
+        let _ = fs::remove_file(&w_err_path);
+        append_runs_tsv(&logs_dir, w_run_id, &w_tag, &w_log_name, w_code);
+        let (now_warm, new_desc) = cache_warm_status(&runner_dir);
+        is_warm = now_warm;
+        println!(
+            "[WARMUP] Finished Run #{w_run_id}: {} ({:.0}s) | cache={} ({new_desc})\n",
+            if w_to { "TIMEOUT".to_owned() } else if w_code == 0 { "OK".to_owned() } else { format!("EXIT({w_code})") },
+            w_secs,
+            if is_warm { "WARM" } else { "STILL-COLD" }
+        );
+        println!("      Cooling down 10s before measured PortWatch benchmark...\n");
+        thread::sleep(Duration::from_secs(10));
+    }
+
+    let default_profile_for_mode = matches!(cfg.mode, Mode::AbAce | Mode::AbFence);
     let mut summaries = Vec::new();
     let total = expanded.len();
     for (idx, spec) in expanded.into_iter().enumerate() {
@@ -2049,19 +2494,30 @@ fn execute() -> Result<(), String> {
         for (k, v) in &spec.overrides {
             opts.insert(k.clone(), v.clone());
         }
-        let profile = if cfg.no_profile {
-            false
+        let profile = if cfg.profile_explicit {
+            cfg.profile
         } else {
             spec.overrides
                 .iter()
                 .find(|(k, _)| k == "profile")
-                .map_or(true, |(_, v)| matches!(v.as_str(), "on" | "1" | "true"))
+                .map_or(default_profile_for_mode, |(_, v)| matches!(v.as_str(), "on" | "1" | "true"))
         };
-        let series_s = cfg.cli_console.unwrap_or_else(|| {
-            matches!(opt(&opts, "console", "default"), "series-s" | "seriess" | "s")
+        let series_s = cfg.cli_console.unwrap_or_else(|| match opt(&opts, "console", "default") {
+            "series-s" | "seriess" | "s" => true,
+            "series-x" | "seriesx" | "x" => false,
+            _ => hw.prefer_series_s(),
         });
 
-        let active_data = prepare_run_data(&runner_dir, cfg.golden.as_deref(), cfg.settings.as_deref())?;
+        let active_data = prepare_run_data(
+            root,
+            &runner_dir,
+            active_golden.as_deref(),
+            cfg.settings.as_deref(),
+            &hw,
+            series_s,
+            cfg.custom_settings,
+            cfg.portwatch_4k,
+        )?;
         let run_id = allocate_run_id(root, &logs_dir);
         let run_tag = build_run_tag(&spec.label, series_s, &opts, profile);
         let log_name = format!("run{run_id:03}-{run_tag}.log");
@@ -2091,6 +2547,8 @@ fn execute() -> Result<(), String> {
             (!cfg.no_presentmon).then_some(pm_csv_path.as_path()),
             &frame_csv_path,
             &opts,
+            &hw,
+            cfg.custom_settings,
             series_s,
             profile,
             run_id,
@@ -2103,99 +2561,26 @@ fn execute() -> Result<(), String> {
         println!("[{}/{}] Starting Run #{run_id} ({}) -> {log_name}", idx + 1, total, spec.label);
         let _ = io::stdout().flush();
 
-        let started = Instant::now();
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start {}: {e}", tequila_exe.display()))?;
         let pid = child.id();
-
-        let timeout = Duration::from_secs(cfg.timeout_secs);
-        let mut last_tick = Instant::now();
-        let mut last_shot_poll = Instant::now();
-        let mut bench_start_seen: Option<Instant> = None;
-        let mut initial_focused = false;
-        let mut bench_focused = false;
-        let mut shot_taken = cfg.no_screenshot;
         let shot_name = format!("portwatch-run{run_id:03}.png");
         let shot_path = reports_dir.join(&shot_name);
-        let mut saved_shot_name = String::new();
-        let mut pm_child: Option<Child> = None;
-        let mut pm_checked = cfg.no_presentmon;
-        let mut timed_out = false;
-        let exit_code = loop {
-            if !initial_focused && started.elapsed() >= Duration::from_secs(6) && focus_game_window(pid) {
-                initial_focused = true;
-            }
-            if !pm_checked && started.elapsed() >= Duration::from_millis(2500) {
-                pm_checked = true;
-                if !pm_csv_path.is_file()
-                    && let Some(ref cli) = pm_cli
-                {
-                    pm_child = spawn_presentmon_cli(cli, pid, &pm_csv_path);
-                    if pm_child.is_some() {
-                        println!("      PresentMon CLI attached to PID {pid} -> {pm_csv_name}");
-                    }
-                }
-            }
-            if !shot_taken && last_shot_poll.elapsed() >= Duration::from_secs(1) {
-                last_shot_poll = Instant::now();
-                let start_hit = bench_start_seen.is_some()
-                    || file_contains_marker(&log_path, "BENCHMARK MARKER #1 (BENCH_START)")
-                    || file_contains_marker(&err_path, "BENCHMARK MARKER #1 (BENCH_START)");
-                if start_hit && bench_start_seen.is_none() {
-                    bench_start_seen = Some(Instant::now());
-                    if !bench_focused {
-                        let _ = focus_game_window(pid);
-                        bench_focused = true;
-                    }
-                }
-                let end_hit = bench_start_seen.is_some()
-                    && (file_contains_marker(&log_path, "BENCH_END")
-                        || file_contains_marker(&err_path, "BENCH_END"));
-                if end_hit
-                    || bench_start_seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(20))
-                {
-                    shot_taken = true;
-                    let _ = focus_game_window(pid);
-                    thread::sleep(Duration::from_millis(150));
-                    if capture_proof_screenshot(pid, &shot_path) {
-                        saved_shot_name = shot_name.clone();
-                        println!("      Proof screenshot saved -> {shot_name}");
-                    } else {
-                        println!("      WARNING: Proof screenshot capture failed (non-fatal)");
-                    }
-                    let _ = io::stdout().flush();
-                }
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code().unwrap_or(1),
-                Ok(None) => {
-                    if started.elapsed() >= timeout {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break -1;
-                    }
-                    if last_tick.elapsed() >= Duration::from_secs(15) {
-                        last_tick = Instant::now();
-                        let kb = fs::metadata(&log_path).map_or(0, |m| m.len() / 1024);
-                        println!(
-                            "      ... Run #{run_id} running ({:.0}s / {}s, log {kb} KB)",
-                            started.elapsed().as_secs_f64(),
-                            cfg.timeout_secs
-                        );
-                        let _ = io::stdout().flush();
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Err(e) => {
-                    finish_presentmon_child(pm_child);
-                    return Err(format!("Failed waiting on tequila.exe: {e}"));
-                }
-            }
-        };
-        let elapsed_secs = started.elapsed().as_secs_f64();
-        finish_presentmon_child(pm_child);
+        let (exit_code, elapsed_secs, timed_out, saved_shot_name) = run_child_loop(
+            &mut child,
+            pid,
+            run_id,
+            &log_path,
+            &err_path,
+            &pm_csv_path,
+            &pm_csv_name,
+            &shot_path,
+            &shot_name,
+            Duration::from_secs(cfg.timeout_secs),
+            !cfg.no_screenshot,
+            "",
+        )?;
 
         if let Ok(mut err_file) = File::open(&err_path)
             && let Ok(mut out_file) = OpenOptions::new().append(true).open(&log_path)
@@ -2214,6 +2599,24 @@ fn execute() -> Result<(), String> {
         } else {
             format!("EXIT({exit_code})")
         };
+        let mut issues = Vec::new();
+        if cfg.custom_settings {
+            issues.push("custom-settings");
+        }
+        if profile {
+            issues.push("profiled");
+        }
+        if series_s {
+            issues.push("series-s");
+        }
+        if !is_warm {
+            issues.push("cold-cache");
+        }
+        let compliance = if issues.is_empty() {
+            "PASS (RT=on, FG=off, Lossless Series X, Unprofiled, Warm Cache)".to_owned()
+        } else {
+            format!("CUSTOM ({})", issues.join(", "))
+        };
         let pw_pm_csv_path = reports_dir.join(format!("portwatch-run{run_id:03}-pm.csv"));
         let summary = parse_run_log(
             &log_path,
@@ -2230,6 +2633,7 @@ fn execute() -> Result<(), String> {
             saved_shot_name,
             status,
             elapsed_secs,
+            compliance,
         );
 
         let pw_path = reports_dir.join(format!("portwatch-run{:03}.md", summary.run_id));
