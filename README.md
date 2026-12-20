@@ -141,7 +141,7 @@ Launch via **`benchmark.exe`**, **`launch.exe --benchmark`**, or the in-game **`
 
 **Create your own golden save (Portable ZIP or custom scene):**
 1. Run **`launch.exe`**, complete first-time setup, and load into your target scene.
-2. Create a manual save via the in-game phone and exit cleanly.
+2. Create a manual save via **Pause Menu → Game** and exit cleanly.
 3. Run **`.\benchmark.exe --save-golden default`** (saves-only copy; excludes `settings.xml` and `settings.ini`).
 
 **Generated report files:**

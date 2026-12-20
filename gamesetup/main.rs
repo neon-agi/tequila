@@ -267,7 +267,7 @@ impl PresetId {
             PresetId::Quality8Gb => "settings-1080p-quality.ini",
             PresetId::Performance12Gb => "settings-1440p-performance.ini",
             PresetId::Quality16Gb => "settings-1440p-quality.ini",
-            PresetId::Quality4K => "settings-4k-quality-portwatch.ini",
+            PresetId::Quality4K => "settings-4k-quality.ini",
             PresetId::UmaAuto => {
                 if total_uma_mb > 0 && total_uma_mb < 20_000 {
                     "settings-6gb-entry.ini"
@@ -371,7 +371,7 @@ impl PresetId {
             "8gb-quality" | "1080p" | "1080p-quality" => Some(PresetId::Quality8Gb),
             "12gb" | "1440p-perf" | "1440p-performance" => Some(PresetId::Performance12Gb),
             "16gb" | "1440p" | "1440p-quality" | "2k" => Some(PresetId::Quality16Gb),
-            "4k" | "4k-quality" | "portwatch" => Some(PresetId::Quality4K),
+            "4k" | "4k-quality" => Some(PresetId::Quality4K),
             _ => None,
         }
     }

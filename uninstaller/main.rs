@@ -97,7 +97,7 @@ const KNOWN_PRESET_FILES: &[&str] = &[
     "settings-1080p-quality.ini",
     "settings-1440p-performance.ini",
     "settings-1440p-quality.ini",
-    "settings-4k-quality-portwatch.ini",
+    "settings-4k-quality.ini",
     "settings-uma-auto.ini",
     "settings-series-x-true.ini",
     "bench-fresh-boot.script",

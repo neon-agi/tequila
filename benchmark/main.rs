@@ -1,4 +1,4 @@
-//! Standalone automated fresh-game benchmark, PresentMon capture, PortWatch
+//! Standalone automated fresh-game benchmark, PresentMon capture, benchmark report
 //! submission-pack generator, and autonomous history/comparison runner for TEQUILA.
 //!
 //! Compiles with pure `std` and `-D warnings` into `installed\benchmark.exe`.
@@ -35,7 +35,7 @@ struct Config {
     golden: Option<String>,
     fresh_boot: bool,
     custom_settings: bool,
-    portwatch_4k: bool,
+    strict_4k: bool,
     repeat: usize,
     script: Option<PathBuf>,
     settings: Option<PathBuf>,
@@ -104,7 +104,7 @@ struct RunSummary {
     version: String,
     log_name: String,
     pm_csv_name: String,
-    pw_pm_csv_name: String,
+    report_pm_csv_name: String,
     frame_csv_name: String,
     screenshot_name: String,
     status: String,
@@ -169,7 +169,7 @@ OPTIONS:
   --cooldown <secs>          Sleep between suite runs in seconds (default: 10)
   --no-warmup                Skip automatic one-time cold-cache warmup pass on fresh installs
   --profile                  Enable TEQUILA_CARD_TIMES=1 GPU/CPU pass profiling (off by default)
-  --no-profile               Force TEQUILA_CARD_TIMES=0 (default for --single / --portwatch-4k)
+  --no-profile               Force TEQUILA_CARD_TIMES=0 (default for --single / --4k)
   --no-presentmon            Skip PresentMon CSV capture (still writes native frames.csv)
   --no-screenshot            Skip mid-benchmark proof PNG screenshot capture
   --series-s | --series-x    Force console profile
@@ -187,7 +187,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         golden: None,
         fresh_boot: false,
         custom_settings: false,
-        portwatch_4k: false,
+        strict_4k: false,
         repeat: 1,
         script: None,
         settings: None,
@@ -248,8 +248,8 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--fresh-boot" => cfg.fresh_boot = true,
             "--custom-settings" => cfg.custom_settings = true,
-            "--4k" | "--portwatch-4k" => {
-                cfg.portwatch_4k = true;
+            "--4k" => {
+                cfg.strict_4k = true;
                 if !cfg.label_explicit {
                     cfg.label = "4k".to_owned();
                 }
@@ -670,7 +670,7 @@ fn print_missing_golden_guide(has_live_saves: bool) {
     println!("|                                                                        |");
     println!("| HOW TO CREATE YOUR OWN GOLDEN SAVE (3 steps):                          |");
     println!("|   1. Run launch.exe, finish initial setup & load into your scene.      |");
-    println!("|   2. Manual-save in-game via the phone, then close the game cleanly.   |");
+    println!("|   2. Manual-save via Pause Menu -> Game, then close the game cleanly.  |");
     println!("|   3. Run:  .\\benchmark.exe --save-golden default                       |");
     println!("|      (Snapshots ONLY saves\\ -- settings.xml & settings.ini stay clean.)|");
     println!("|                                                                        |");
@@ -752,7 +752,7 @@ fn prepare_run_data(
     hw: &hw_detect::HardwareReport,
     series_s: bool,
     custom_settings: bool,
-    portwatch_4k: bool,
+    strict_4k: bool,
 ) -> Result<PathBuf, String> {
     let bench_dir = runner_dir.join("bench");
     let active_data = bench_dir.join("active_data");
@@ -809,7 +809,7 @@ fn prepare_run_data(
         }
     }
 
-    // Enforce PortWatch compliance strictly on isolated active_data\settings.ini (never mutates runner\data\).
+    // Enforce lossless Series X defaults strictly on isolated active_data\settings.ini (never mutates runner\data\).
     if !custom_settings {
         let cur = parse_options(&dst_settings);
         let gi = if matches!(cur.get("global_illumination_quality").map(String::as_str), Some("high")) {
@@ -854,7 +854,7 @@ fn prepare_run_data(
             ("motion_blur_limit", "default"),
             ("motion_blur_scale", "default"),
         ];
-        if portwatch_4k {
+        if strict_4k {
             updates.push(("resolution", "3840x2160"));
             updates.push(("upscaler_mode", "quality"));
         } else if settings_override.is_none()
@@ -1538,7 +1538,7 @@ fn parse_run_log(
     log_path: &Path,
     pm_csv_path: Option<&Path>,
     frame_csv_path: Option<&Path>,
-    pw_pm_csv_out: Option<&Path>,
+    report_pm_csv_out: Option<&Path>,
     run_id: u32,
     label: String,
     tag: String,
@@ -1736,15 +1736,15 @@ fn parse_run_log(
         }
         _ => None,
     };
-    let mut pw_pm_csv_name = String::new();
+    let mut report_pm_csv_name = String::new();
     let pm = if let Some((stats, trimmed)) = pm_csv_path
-        .and_then(|p| parse_presentmon_csv(p, "PresentMon", window_rel_end_ms, pw_pm_csv_out))
+        .and_then(|p| parse_presentmon_csv(p, "PresentMon", window_rel_end_ms, report_pm_csv_out))
     {
         if trimmed
-            && let Some(out_path) = pw_pm_csv_out
+            && let Some(out_path) = report_pm_csv_out
             && let Some(fname) = out_path.file_name()
         {
-            pw_pm_csv_name = fname.to_string_lossy().into_owned();
+            report_pm_csv_name = fname.to_string_lossy().into_owned();
         }
         Some(stats)
     } else {
@@ -1760,7 +1760,7 @@ fn parse_run_log(
         version,
         log_name,
         pm_csv_name,
-        pw_pm_csv_name,
+        report_pm_csv_name,
         frame_csv_name,
         screenshot_name,
         status,
@@ -1823,9 +1823,9 @@ fn summary_to_jsonl(s: &RunSummary) -> String {
     let gfx = s.gfx_ms.map_or("null".to_owned(), |v| format!("{v:.2}"));
     let cmp = s.cmp_ms.map_or("null".to_owned(), |v| format!("{v:.2}"));
     format!(
-        "{{\"run_id\":{},\"label\":\"{}\",\"tag\":\"{}\",\"version\":\"{}\",\"log\":\"{}\",\"pm_csv\":\"{}\",\"pw_pm_csv\":\"{}\",\"frame_csv\":\"{}\",\"screenshot\":\"{}\",\"status\":\"{}\",\"elapsed_s\":{:.1},\"res\":\"{}\",\"mode\":\"{}\",\"rt\":\"{}\",\"fg\":\"{}\",\"scope\":\"{}\",\"windows\":{},\"fps_avg\":{:.2},\"fps_peak\":{:.2},\"med_ms\":{:.2},\"p99_ms\":{:.2},\"jmed_ms\":{:.2},\"jp95_ms\":{:.2},\"prep_ms\":{:.2},\"prep_per_1k\":{:.2},\"gfx_ms\":{},\"cmp_ms\":{},\"vram_l1_gb\":{:.2},\"ram_gb\":{:.2},\"errors\":{},\"pm\":{}}}",
+        "{{\"run_id\":{},\"label\":\"{}\",\"tag\":\"{}\",\"version\":\"{}\",\"log\":\"{}\",\"pm_csv\":\"{}\",\"report_pm_csv\":\"{}\",\"frame_csv\":\"{}\",\"screenshot\":\"{}\",\"status\":\"{}\",\"elapsed_s\":{:.1},\"res\":\"{}\",\"mode\":\"{}\",\"rt\":\"{}\",\"fg\":\"{}\",\"scope\":\"{}\",\"windows\":{},\"fps_avg\":{:.2},\"fps_peak\":{:.2},\"med_ms\":{:.2},\"p99_ms\":{:.2},\"jmed_ms\":{:.2},\"jp95_ms\":{:.2},\"prep_ms\":{:.2},\"prep_per_1k\":{:.2},\"gfx_ms\":{},\"cmp_ms\":{},\"vram_l1_gb\":{:.2},\"ram_gb\":{:.2},\"errors\":{},\"pm\":{}}}",
         s.run_id, json_esc(&s.label), json_esc(&s.tag), json_esc(&s.version),
-        json_esc(&s.log_name), json_esc(&s.pm_csv_name), json_esc(&s.pw_pm_csv_name),
+        json_esc(&s.log_name), json_esc(&s.pm_csv_name), json_esc(&s.report_pm_csv_name),
         json_esc(&s.frame_csv_name), json_esc(&s.screenshot_name),
         json_esc(&s.status), s.elapsed_secs, json_esc(&s.res), json_esc(&s.upscaler_mode),
         json_esc(&s.rt_summary), json_esc(&s.fg_mode), json_esc(&s.scope), s.windows,
@@ -1906,7 +1906,7 @@ fn load_history(bench_dir: &Path) -> Vec<RunSummary> {
             version: json_str_field(line, "version").unwrap_or_default(),
             log_name: json_str_field(line, "log").unwrap_or_default(),
             pm_csv_name: json_str_field(line, "pm_csv").unwrap_or_default(),
-            pw_pm_csv_name: json_str_field(line, "pw_pm_csv").unwrap_or_default(),
+            report_pm_csv_name: json_str_field(line, "report_pm_csv").unwrap_or_default(),
             frame_csv_name: json_str_field(line, "frame_csv").unwrap_or_default(),
             screenshot_name: json_str_field(line, "screenshot").unwrap_or_default(),
             status: json_str_field(line, "status").unwrap_or_default(),
@@ -1966,9 +1966,9 @@ fn append_history(bench_dir: &Path, summary: &RunSummary) {
     let _ = fs::write(bench_dir.join("HISTORY.md"), md);
 }
 
-fn format_portwatch_pack(s: &RunSummary) -> String {
+fn format_report_pack(s: &RunSummary) -> String {
     let mut md = String::new();
-    md.push_str(&format!("# PortWatch VI Submission Pack — TEQUILA Run #{}\n\n", s.run_id));
+    md.push_str(&format!("# TEQUILA Benchmark Report Pack — Run #{}\n\n", s.run_id));
     md.push_str("| Field | Value |\n|---|---|\n");
     md.push_str(&format!("| Build / Version | `TEQUILA {}` (`{}`) |\n", s.version, s.tag));
     md.push_str(&format!("| OS | Windows x64 |\n"));
@@ -1979,7 +1979,7 @@ fn format_portwatch_pack(s: &RunSummary) -> String {
     md.push_str(&format!("| Frame Generation | `{}` |\n", s.fg_mode));
     md.push_str(&format!("| Ray Tracing | `{}` |\n", s.rt_summary));
     if !s.compliance.is_empty() {
-        md.push_str(&format!("| PortWatch Compliance | `{}` |\n", s.compliance));
+        md.push_str(&format!("| Profile Compliance | `{}` |\n", s.compliance));
     }
     md.push_str(&format!("| Exit Status | `{}` ({:.0}s, errors={}) |\n", s.status, s.elapsed_secs, s.error_count));
     md.push_str(&format!("| Peak VRAM (DXGI L1) | `{:.2} GB` |\n", s.peak_vram_l1_gb));
@@ -2006,8 +2006,8 @@ fn format_portwatch_pack(s: &RunSummary) -> String {
     if !s.screenshot_name.is_empty() {
         md.push_str(&format!("- Proof Screenshot (Full Perf HUD): `runner\\bench\\reports\\{}`\n", s.screenshot_name));
     }
-    if !s.pw_pm_csv_name.is_empty() {
-        md.push_str(&format!("- PortWatch PresentMon CSV (BENCH_START..END): `runner\\bench\\reports\\{}`\n", s.pw_pm_csv_name));
+    if !s.report_pm_csv_name.is_empty() {
+        md.push_str(&format!("- Trimmed PresentMon CSV (BENCH_START..END): `runner\\bench\\reports\\{}`\n", s.report_pm_csv_name));
     }
     md.push_str(&format!("- Raw Full-Run PresentMon CSV: `runner\\logs\\{}`\n", s.pm_csv_name));
     md.push_str(&format!("- Native Frame CSV: `runner\\logs\\{}`\n", s.frame_csv_name));
@@ -2303,10 +2303,10 @@ fn execute() -> Result<(), String> {
         "  Compliance   : {}",
         if cfg.custom_settings {
             "CUSTOM (sanitization disabled via --custom-settings)"
-        } else if cfg.portwatch_4k {
-            "PortWatch Lab 4K STRICT (3840x2160 Quality, RT=on, FG=off, Lossless Series X)"
+        } else if cfg.strict_4k {
+            "4K STRICT (3840x2160 Quality, RT=on, FG=off, Lossless Series X)"
         } else {
-            "PortWatch ENFORCED (RT=on, FG=off, Lossless Series X)"
+            "STANDARD (RT=on, FG=off, Lossless Series X)"
         }
     );
     println!("  Script       : {}", script_path.display());
@@ -2477,7 +2477,7 @@ fn execute() -> Result<(), String> {
         Ok((exit_code, elapsed_secs, timed_out, saved_shot_name))
     };
 
-    // Automatic one-time cold-cache warmup pass on fresh installs (excluded from history.jsonl & PortWatch packs).
+    // Automatic one-time cold-cache warmup pass on fresh installs (excluded from history.jsonl & report packs).
     if !is_warm && !cfg.no_warmup {
         println!(">>> COLD SHADER/PIPELINE CACHE DETECTED (fresh install)!");
         println!(">>> First-time shader & pipeline compilation typically takes 10-30 minutes.");
@@ -2498,7 +2498,7 @@ fn execute() -> Result<(), String> {
             &hw,
             series_s,
             cfg.custom_settings,
-            cfg.portwatch_4k,
+            cfg.strict_4k,
         )?;
         let w_run_id = allocate_run_id(root, &logs_dir);
         let w_tag = build_run_tag("warmup", series_s, &base_opts, false);
@@ -2571,7 +2571,7 @@ fn execute() -> Result<(), String> {
             w_secs,
             if is_warm { "WARM" } else { "STILL-COLD" }
         );
-        println!("      Cooling down 10s before measured PortWatch benchmark...\n");
+        println!("      Cooling down 10s before measured benchmark...\n");
         thread::sleep(Duration::from_secs(10));
     }
 
@@ -2605,7 +2605,7 @@ fn execute() -> Result<(), String> {
             &hw,
             series_s,
             cfg.custom_settings,
-            cfg.portwatch_4k,
+            cfg.strict_4k,
         )?;
         let run_id = allocate_run_id(root, &logs_dir);
         let run_tag = build_run_tag(&spec.label, series_s, &opts, profile);
@@ -2654,7 +2654,7 @@ fn execute() -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("Failed to start {}: {e}", tequila_exe.display()))?;
         let pid = child.id();
-        let shot_name = format!("portwatch-run{run_id:03}.png");
+        let shot_name = format!("report-run{run_id:03}.png");
         let shot_path = reports_dir.join(&shot_name);
         let (exit_code, elapsed_secs, timed_out, saved_shot_name) = run_child_loop(
             &mut child,
@@ -2706,12 +2706,12 @@ fn execute() -> Result<(), String> {
         } else {
             format!("CUSTOM ({})", issues.join(", "))
         };
-        let pw_pm_csv_path = reports_dir.join(format!("portwatch-run{run_id:03}-pm.csv"));
+        let report_pm_csv_path = reports_dir.join(format!("report-run{run_id:03}-pm.csv"));
         let summary = parse_run_log(
             &log_path,
             pm_csv_path.is_file().then_some(pm_csv_path.as_path()),
             frame_csv_path.is_file().then_some(frame_csv_path.as_path()),
-            Some(pw_pm_csv_path.as_path()),
+            Some(report_pm_csv_path.as_path()),
             run_id,
             spec.label,
             run_tag,
@@ -2725,18 +2725,18 @@ fn execute() -> Result<(), String> {
             compliance,
         );
 
-        let pw_path = reports_dir.join(format!("portwatch-run{:03}.md", summary.run_id));
-        let _ = fs::write(&pw_path, format_portwatch_pack(&summary));
+        let report_pack_path = reports_dir.join(format!("report-run{:03}.md", summary.run_id));
+        let _ = fs::write(&report_pack_path, format_report_pack(&summary));
         append_history(&bench_dir, &summary);
 
         println!(
-            "      Finished Run #{}: {} | {:.1} fps avg ({}) | {:.0}s | PortWatch: {}\n",
+            "      Finished Run #{}: {} | {:.1} fps avg ({}) | {:.0}s | Report: {}\n",
             summary.run_id,
             summary.status,
             summary.fps_avg,
             summary.scope,
             summary.elapsed_secs,
-            pw_path.file_name().unwrap_or_default().to_string_lossy()
+            report_pack_path.file_name().unwrap_or_default().to_string_lossy()
         );
         summaries.push(summary);
 
