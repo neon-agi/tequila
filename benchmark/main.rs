@@ -147,8 +147,8 @@ USAGE:
   benchmark.exe [OPTIONS]
 
 MODES:
-  (default) / --single       Run 1 benchmark (auto-uses your golden save if present)
-  --4k                       4K Quality benchmark (3840x2160 Quality, RT=on, FG=off, Lossless)
+  (default) / --single       Run 1 benchmark (4K Quality default on >=8 GB GPUs; auto-uses golden save)
+  --4k                       Explicitly force 4K Quality (3840x2160, RT=on, FG=off, Lossless Series X)
   --ab-ace                   Compare 8T-SQ (default) vs 5T-ACE (recording_threads=5)
   --ab-fence                 Compare fence_wait=on vs fence_wait=off
   --suite <path>             Run custom [run:<label>] suite INI layered over options.ini
@@ -161,7 +161,6 @@ MODES:
 OPTIONS:
   --golden <name>            Run against a fresh copy of golden snapshot <name>
   --fresh-boot               Force no-save fresh boot (skip auto-selected golden save)
-  --4k                       Run 4K Quality benchmark (3840x2160, RT=on, FG=off, Lossless Series X — default on >=8 GB GPUs)
   --current-res              Benchmark your currently saved GameSetup resolution instead of defaulting to 4K
   --custom-settings          Disable default benchmark sanitization (allow FG 2x, custom presets, etc.)
   --label <name>             Custom label for --single (default: current or golden name)
