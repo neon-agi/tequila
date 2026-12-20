@@ -143,13 +143,13 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 )
 
 # 5. Build Standalone self-contained TEQUILA-<Version>-Setup.exe:
-#    If presets\golden\downtown\7952987A\saves exists locally, embed it ONLY inside Setup.exe
+#    If presets\golden\default\7952987A\saves exists locally, embed it ONLY inside Setup.exe
 #    (kept strictly out of Git source and out of the portable ZIP).
 $GoldenSrc = Join-Path $RepoDir "presets\golden"
 $SetupPayloadZip = $PortableZip
 $TempPayloadZip = $null
 try {
-    if (Test-Path (Join-Path $GoldenSrc "downtown\7952987A\saves")) {
+    if (Test-Path (Join-Path $GoldenSrc "default\7952987A\saves")) {
         $StageBenchGolden = Join-Path $StageBench "golden"
         Copy-Item $GoldenSrc $StageBenchGolden -Recurse -Force
         Get-ChildItem -Path $StageBenchGolden -Recurse -Filter "settings.xml" -ErrorAction SilentlyContinue | Remove-Item -Force

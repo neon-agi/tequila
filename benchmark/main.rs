@@ -139,14 +139,14 @@ struct RunSummary {
 fn print_usage() {
     println!(
         "\
-TEQUILA Automated PortWatch-Compliant Benchmark & PresentMon Runner
+TEQUILA Automated Benchmark & PresentMon Runner
 
 USAGE:
   benchmark.exe [OPTIONS]
 
 MODES:
-  (default) / --single       Run 1 PortWatch-compliant benchmark (auto-uses golden `downtown` if present)
-  --portwatch-4k             Force exact PortWatch Lab target (3840x2160 Quality, RT=on, FG=off, Lossless)
+  (default) / --single       Run 1 benchmark (auto-uses your golden save if present)
+  --4k                       4K Quality benchmark (3840x2160 Quality, RT=on, FG=off, Lossless)
   --ab-ace                   Compare 8T-SQ (default) vs 5T-ACE (recording_threads=5)
   --ab-fence                 Compare fence_wait=on vs fence_wait=off
   --suite <path>             Run custom [run:<label>] suite INI layered over options.ini
@@ -158,8 +158,8 @@ MODES:
 
 OPTIONS:
   --golden <name>            Run against a fresh copy of golden snapshot <name>
-  --fresh-boot               Force no-save fresh boot (skip auto-selected golden `downtown`)
-  --custom-settings          Disable PortWatch sanitization (allow FG 2x, custom presets, etc.)
+  --fresh-boot               Force no-save fresh boot (skip auto-selected golden save)
+  --custom-settings          Disable default benchmark sanitization (allow FG 2x, custom presets, etc.)
   --label <name>             Custom label for --single (default: current or golden name)
   --repeat <N>               Repeat each config N times (default: 1)
   --script <path>            Input script (default: golden-save.script or fresh-boot.script)
@@ -248,10 +248,10 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--fresh-boot" => cfg.fresh_boot = true,
             "--custom-settings" => cfg.custom_settings = true,
-            "--portwatch-4k" => {
+            "--4k" | "--portwatch-4k" => {
                 cfg.portwatch_4k = true;
                 if !cfg.label_explicit {
-                    cfg.label = "portwatch-4k".to_owned();
+                    cfg.label = "4k".to_owned();
                 }
             }
             "--label" => {
@@ -638,8 +638,8 @@ fn list_golden(bench_dir: &Path) {
 
 fn find_any_golden(bench_dir: &Path) -> Option<String> {
     let golden_root = bench_dir.join("golden");
-    if golden_root.join("downtown").join(TITLE_ID_DIR).join("saves").is_dir() {
-        return Some("downtown".to_owned());
+    if golden_root.join("default").join(TITLE_ID_DIR).join("saves").is_dir() {
+        return Some("default".to_owned());
     }
     let Ok(entries) = fs::read_dir(&golden_root) else {
         return None;
@@ -666,18 +666,17 @@ fn print_missing_golden_guide(has_live_saves: bool) {
     println!("|                  NO GOLDEN SAVE SNAPSHOT FOUND                         |");
     println!("+------------------------------------------------------------------------+");
     println!("| A golden save lets benchmark.exe skip the intro/setup and run clean,   |");
-    println!("| repeatable PortWatch-compliant benchmarks in ~90 seconds.              |");
+    println!("| repeatable scene-targeted benchmarks in ~90 seconds.                   |");
     println!("|                                                                        |");
     println!("| HOW TO CREATE YOUR OWN GOLDEN SAVE (3 steps):                          |");
-    println!("|   1. Run launch.exe, finish initial setup & load into a dense area     |");
-    println!("|      (e.g. Downtown).                                                  |");
+    println!("|   1. Run launch.exe, finish initial setup & load into your scene.      |");
     println!("|   2. Manual-save in-game via the phone, then close the game cleanly.   |");
-    println!("|   3. Run:  .\\benchmark.exe --save-golden downtown                      |");
-    println!("|      (Snapshots ONLY saves\\ — settings.xml & settings.ini stay clean.) |");
+    println!("|   3. Run:  .\\benchmark.exe --save-golden default                       |");
+    println!("|      (Snapshots ONLY saves\\ -- settings.xml & settings.ini stay clean.)|");
     println!("|                                                                        |");
     println!("| HOW TO USE IT:                                                         |");
     println!("|   .\\benchmark.exe                 Auto-uses your golden save           |");
-    println!("|   .\\benchmark.exe --portwatch-4k  Exact PortWatch Lab 4K target        |");
+    println!("|   .\\benchmark.exe --4k            4K Quality benchmark (Lossless)      |");
     println!("|   .\\benchmark.exe --golden <name> Pick a specific named snapshot       |");
     println!("|   .\\benchmark.exe --fresh-boot    Skip golden save (full intro boot)   |");
     println!("|                                                                        |");
@@ -685,7 +684,7 @@ fn print_missing_golden_guide(has_live_saves: bool) {
         println!("| NOTE: Existing saves were detected in runner\\data\\7952987A\\saves\\!     |");
         println!("|       You can snapshot them right now below without relaunching.       |");
     } else {
-        println!("| NOTE: TEQUILA-Setup.exe includes a preloaded 'downtown' golden save;   |");
+        println!("| NOTE: Isolated golden saves are stored under runner\\bench\\golden\\.     |");
         println!("|       Portable ZIP builds keep zero save files for clean distribution. |");
     }
     println!("+------------------------------------------------------------------------+\n");
@@ -2184,7 +2183,7 @@ fn execute() -> Result<(), String> {
         return Err(format!("TEQUILA runtime binary not found: {}", tequila_exe.display()));
     }
 
-    // Auto-select preloaded `downtown` (or any saved golden snapshot) unless overridden or --fresh-boot is passed.
+    // Auto-select default golden snapshot (or any saved golden snapshot) unless overridden or --fresh-boot is passed.
     let active_golden: Option<String> = if cfg.fresh_boot {
         None
     } else if cfg.golden.is_some() {
@@ -2198,7 +2197,7 @@ fn execute() -> Result<(), String> {
         print_missing_golden_guide(live_saves);
         if interactive_launch {
             if live_saves {
-                print!("[S] Snapshot your current save as 'downtown' and benchmark now | [F] Run fresh-boot benchmark (no save) | [Enter] Exit: ");
+                print!("[S] Snapshot your current save as 'default' and benchmark now | [F] Run fresh-boot benchmark (no save) | [Enter] Exit: ");
             } else {
                 print!("[F] Run fresh-boot benchmark (no save) | [Enter] Exit: ");
             }
@@ -2207,12 +2206,12 @@ fn execute() -> Result<(), String> {
             let _ = io::stdin().read_line(&mut choice);
             match choice.trim().to_ascii_lowercase().as_str() {
                 "s" if live_saves => {
-                    save_golden(&runner_dir, &bench_dir, "downtown")?;
-                    Some("downtown".to_owned())
+                    save_golden(&runner_dir, &bench_dir, "default")?;
+                    Some("default".to_owned())
                 }
                 "f" => None,
                 _ => {
-                    println!("Exited without launching benchmark. Create a golden save anytime with: .\\benchmark.exe --save-golden downtown");
+                    println!("Exited without launching benchmark. Create a golden save anytime with: .\\benchmark.exe --save-golden default");
                     return Ok(());
                 }
             }
@@ -2297,7 +2296,7 @@ fn execute() -> Result<(), String> {
     let (mut is_warm, cache_desc) = cache_warm_status(&runner_dir);
 
     println!("================================================================");
-    println!("  TEQUILA Automated PortWatch-Compliant Benchmark Runner");
+    println!("  TEQUILA Automated Benchmark Runner");
     println!("  Runs planned : {} | Version: {}", expanded.len(), version);
     println!("  Hardware     : {} | {}", hw.gpu.vendor.arch_label(), hw.cpu.topology_label());
     println!(
@@ -2483,7 +2482,7 @@ fn execute() -> Result<(), String> {
         println!(">>> COLD SHADER/PIPELINE CACHE DETECTED (fresh install)!");
         println!(">>> First-time shader & pipeline compilation typically takes 10-30 minutes.");
         println!(">>> Running an automated ONE-TIME WARMUP pass first (up to {}s compile watchdog),", cfg.compile_timeout_secs);
-        println!(">>> then automatically running the clean warm PortWatch-compliant benchmark.\n");
+        println!(">>> then automatically running the clean warm benchmark.\n");
         let _ = io::stdout().flush();
 
         let series_s = cfg.cli_console.unwrap_or_else(|| match opt(&base_opts, "console", "default") {
@@ -2703,7 +2702,7 @@ fn execute() -> Result<(), String> {
             issues.push("cold-cache");
         }
         let compliance = if issues.is_empty() {
-            "PASS (RT=on, FG=off, Lossless Series X, Unprofiled, Warm Cache)".to_owned()
+            "PASS (RT=on, FG=off, Lossless Series X, Warm Cache)".to_owned()
         } else {
             format!("CUSTOM ({})", issues.join(", "))
         };

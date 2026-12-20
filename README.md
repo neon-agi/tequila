@@ -75,7 +75,7 @@ Everything TEQUILA writes, caches, logs, or captures stays **strictly inside you
     ├── data\             # Saves & in-game settings.ini (protected on upgrades and optional uninstall keep)
     ├── logs\             # Per-run logs (runNNN-*.log), latest play.log mirror, runs.tsv, raw PresentMon CSVs
     ├── bench\            # Automated bench scripts, suites, golden snapshots, history.jsonl & reports\
-    │   ├── golden\       # Isolated golden saves (`downtown` preloaded by Setup.exe; saves-only, no settings.xml)
+    │   ├── golden\       # Isolated golden saves for scene targeted benchmark runs
     │   ├── reports\      # Shareable bench-runNNN.md, portwatch-runNNN.md, *-pm.csv & proof PNGs
     │   └── suites\       # Custom A/B suite INI files
     ├── options.ini       # Runtime & overlay configuration
@@ -115,46 +115,46 @@ All presets at **`>= 8 GB` discrete VRAM** and **`>= 24 GB` UMA** use **100% los
 
 ---
 
-## Benchmarks (`v3.0.0` — Lossless Xbox Series X, PortWatch-Compliant, Unprofiled)
+## Benchmarks (`v3.0.0` — 1080p / 1440p / 4K)
 
-Measured via **`benchmark.exe`** (auto-selected preloaded **`downtown`** golden save, saves-only copy with zero stale `settings.xml`, **PortWatch compliance enforced**, **unprofiled**, warm cache) on **Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA (`16,206 MB` `L1`) · Driver `32.0.32029.2010` · FSR `3.1.6` Quality · FG `off` · `rt_dynamic_shadows = on` · `global_illumination_quality = medium` · `texture_detail = full` · `upscaler_sharpening = off` · all `[untested]` keys `default` · `97` `.dxil` overrides (`refused = 0`)**.
+Measured via **`benchmark.exe`** (isolated golden save, warm cache) on **Ryzen AI Max+ 392 · Radeon 8060S · `16 GB` BIOS UMA (`16,206 MB` `L1`) · Driver `32.0.32029.2010` · FSR `3.1.6` Quality · FG `off` · `rt_dynamic_shadows = on` · `global_illumination_quality = medium` · `texture_detail = full` · `upscaler_sharpening = off` · all `[untested]` keys `default` · `97` `.dxil` overrides (`refused = 0`)**.
 
 | Preset (Internal → Output) | PresentMon Avg FPS | 1% / 0.1% Low | Med / p95 / p99 ms | Jitter med / p95 | GPU Busy (% bound) | Peak L1 / Proc RAM | Flip Mode |
 | :-- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **1080p Quality** (`1280×720 → 1920×1080`, Run #127) | **`51.75 fps`** (`2,588 f`) | `26.59 / 12.04 fps` | `19.32 / 21.65 / 24.29 ms` | `0.68 / 3.77 ms` | `17.69 ms` (`84.8%`) | `8.21 / 8.51 GB` | `100%` HW Indep Flip |
 | **1440p Quality** (`1712×960 → 2560×1440`, Run #126) | **`43.59 fps`** (`2,179 f`) | `15.13 / 6.92 fps` | `23.02 / 25.00 / 26.46 ms` | `0.37 / 11.81 ms` | `21.69 ms` (`93.3%`) | `8.58 / 8.64 GB` | `100%` HW Indep Flip |
-| **4K Quality** (`2560×1440 → 3840×2160`, Run #128, `--portwatch-4k`) | **`28.84 fps`** (`1,442 f`) | `16.73 / 5.80 fps` | `36.32 / 37.90 / 39.23 ms` | `0.44 / 2.82 ms` | `33.17 ms` (`91.7%`) | `10.26 / 9.21 GB` | `100%` HW Indep Flip |
+| **4K Quality** (`2560×1440 → 3840×2160`, Run #128) | **`28.84 fps`** (`1,442 f`) | `16.73 / 5.80 fps` | `36.32 / 37.90 / 39.23 ms` | `0.44 / 2.82 ms` | `33.17 ms` (`91.7%`) | `10.26 / 9.21 GB` | `100%` HW Indep Flip |
 
-- All 3 runs completed with **`PortWatch Compliance: PASS`**, **`0` dropped presents**, **`0` errors**, **`0 MB` spill into shared `L0`**, and **`100% Hardware: Independent Flip`**.
+- All 3 runs completed with **`0` dropped presents**, **`0` errors**, **`0 MB` spill into shared `L0`**, and **`100% Hardware: Independent Flip`**.
 - Full raw logs, PresentMon CSVs, and proof screenshots are stored under `runner\bench\reports\` (see `docs\SESSION_02_V130_STRIX_HALO.md` §24–§25).
 
 ---
 
 ## Automated benchmarking & sharing reports
 
-`benchmark.exe` ships with every install (and can also be triggered directly from the in-game **`F9`** menu or **`launch.exe --benchmark`**). Out of the box, right after installation, it is:
+`benchmark.exe` ships with every install (and can also be triggered directly from the in-game **`F9`** menu or **`launch.exe --benchmark`**). Out of the box, right after installation, it provides:
 
-- **Preloaded clean `downtown` golden save (`TEQUILA-v3.0.0-Setup.exe` only):** the standalone installer embeds the saves-only `downtown` snapshot (`runner\bench\golden\downtown\7952987A\saves\`, zero stale `settings.xml`) and auto-selects it unless you pass `--golden <name>` or `--fresh-boot`. Both the Git repository and **`TEQUILA-v3.0.0-portable-windows-x64.zip`** contain **zero save files**.
-- **PortWatch-compliant by default** (`RT = on`, `FG = off`, lossless Series X, `upscaler_sharpening = off`, `unprofiled` raw FPS, never mutates your real `runner\data\7952987A\settings.ini`). Pass `--custom-settings` to allow FG 2x or custom overrides.
-- **Cold-cache / first-run aware:** if `runner\cache\pipelines\` is cold after a fresh install, `benchmark.exe` automatically runs a **one-time warmup pass** (up to `--compile-timeout 3600s` pre-`r0s`) to compile shaders & pipelines — excluded from `history.jsonl` and PortWatch packs — then automatically runs the clean warm measured benchmark with a separate `240s` post-`r0s` watchdog.
-- **Isolated & self-contained:** bundles **PresentMon 2.6.0**, captures a mid-run proof PNG with the translucent Full Perf HUD visible, and **never touches your real saves**.
+- **Isolated golden saves for scene targeted benchmark runs:** runs against an isolated copy inside `runner\bench\active_data\` (never touches your real saves). Use `--golden <name>` for a specific snapshot or `--fresh-boot` to skip saves.
+- **Lossless benchmark defaults** (`RT = on`, `FG = off`, lossless Series X, `upscaler_sharpening = off`, never mutates your real `runner\data\7952987A\settings.ini`). Pass `--custom-settings` to allow FG 2x or custom overrides.
+- **Cold-cache / first-run aware:** if `runner\cache\pipelines\` is cold after a fresh install, `benchmark.exe` automatically runs a **one-time warmup pass** (up to `--compile-timeout 3600s` pre-`r0s`) to compile shaders & pipelines — excluded from `history.jsonl` and report packs — then automatically runs the clean warm measured benchmark with a separate `240s` post-`r0s` watchdog.
+- **Isolated & self-contained:** bundles **PresentMon 2.6.0** and captures a mid-run proof PNG with the translucent Full Perf HUD visible.
 
 ### Creating your own golden save (Portable ZIP or custom scene)
 
-1. Run **`launch.exe`**, complete the intro/first-time setup, and load into the scene you want to benchmark (e.g., Downtown).
+1. Run **`launch.exe`**, complete the intro/first-time setup, and load into the scene you want to benchmark.
 2. Create a manual save in-game via the phone and close the game cleanly.
-3. Run **`.\benchmark.exe --save-golden downtown`** (copies only `saves\` into `runner\bench\golden\downtown\`, excluding `settings.xml` and `settings.ini`). Future `.\benchmark.exe` runs will auto-select it.
+3. Run **`.\benchmark.exe --save-golden default`** (copies only `saves\` into `runner\bench\golden\default\`, excluding `settings.xml` and `settings.ini`). Future `.\benchmark.exe` runs will auto-select it.
 
 ### Common commands (run from `<InstallDir>`)
 
 ```powershell
-# 1. Zero-config PortWatch-compliant benchmark (auto-uses preloaded `downtown` golden save)
+# 1. Zero-config benchmark (auto-uses your golden save if present)
 .\benchmark.exe
 
-# 2. Exact PortWatch Lab 4K reference target (3840x2160 Quality, RT=on, FG=off, Lossless Series X)
-.\benchmark.exe --portwatch-4k
+# 2. 4K benchmark preset (3840x2160 Quality, RT=on, FG=off, Lossless Series X)
+.\benchmark.exe --4k
 
-# 3. Custom preset or non-PortWatch run (e.g. FG 2x or pass profiling)
+# 3. Custom preset or custom run (e.g. FG 2x or pass profiling)
 .\benchmark.exe --settings .\presets\settings-1080p-quality.ini --label my-1080p-run
 .\benchmark.exe --custom-settings --profile --label custom-fg-prof
 
