@@ -337,11 +337,32 @@ fn pick_quality(api: &Api, handle: Handle, render: [u32; 2], upscale: [u32; 2]) 
 struct Runtime {
     handle: usize,
     output: [u32; 2],
+    requested_render: [u32; 2],
     min_render: [u32; 2],
     max_render: [u32; 2],
     use_exposure_tex: bool,
     /// Synchronizes `xessSetVelocityScale` + `xessD3D12Execute` and caches last scale.
     lock: Mutex<Option<[f32; 2]>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn runtime_fits(
+    output: [u32; 2],
+    min_render: [u32; 2],
+    max_render: [u32; 2],
+    requested_render: [u32; 2],
+    use_exposure_tex: bool,
+    ask_render: [u32; 2],
+    ask_output: [u32; 2],
+    ask_exposure_tex: bool,
+) -> bool {
+    output == ask_output
+        && use_exposure_tex == ask_exposure_tex
+        && (requested_render == ask_render
+            || (ask_render[0] >= min_render[0]
+                && ask_render[0] <= max_render[0]
+                && ask_render[1] >= min_render[1]
+                && ask_render[1] <= max_render[1]))
 }
 
 // SAFETY: XeSS context handle is used strictly under `lock` and destroyed in `Drop`.
@@ -494,6 +515,7 @@ fn make_runtime(api: &Api, ctx_flags: u32, render: [u32; 2], upscale: [u32; 2], 
     Some(Runtime {
         handle: handle as usize,
         output: upscale,
+        requested_render: render,
         min_render,
         max_render,
         use_exposure_tex,
@@ -567,12 +589,16 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
             let (runtime, old) = {
                 let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 let fits = slot.as_ref().is_some_and(|r| {
-                    r.output == title.upscale
-                        && title.render[0] >= r.min_render[0]
-                        && title.render[0] <= r.max_render[0]
-                        && title.render[1] >= r.min_render[1]
-                        && title.render[1] <= r.max_render[1]
-                        && r.use_exposure_tex == use_exposure_tex
+                    runtime_fits(
+                        r.output,
+                        r.min_render,
+                        r.max_render,
+                        r.requested_render,
+                        r.use_exposure_tex,
+                        title.render,
+                        title.upscale,
+                        use_exposure_tex,
+                    )
                 });
                 let asked = (title.render, title.upscale, use_exposure_tex);
                 let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -699,4 +725,63 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_fits;
+
+    #[test]
+    fn runtime_fits_accepts_requested_render_just_below_sdk_min() {
+        assert!(runtime_fits(
+            [2560, 1440],
+            [854, 480],
+            [2560, 1440],
+            [848, 480],
+            false,
+            [848, 480],
+            [2560, 1440],
+            false,
+        ));
+        assert!(runtime_fits(
+            [2560, 1440],
+            [854, 480],
+            [2560, 1440],
+            [848, 480],
+            false,
+            [1280, 720],
+            [2560, 1440],
+            false,
+        ));
+        assert!(!runtime_fits(
+            [2560, 1440],
+            [854, 480],
+            [2560, 1440],
+            [848, 480],
+            false,
+            [848, 480],
+            [3840, 2160],
+            false,
+        ));
+        assert!(!runtime_fits(
+            [2560, 1440],
+            [854, 480],
+            [2560, 1440],
+            [848, 480],
+            false,
+            [848, 480],
+            [2560, 1440],
+            true,
+        ));
+        assert!(!runtime_fits(
+            [2560, 1440],
+            [854, 480],
+            [2560, 1440],
+            [848, 480],
+            false,
+            [800, 450],
+            [2560, 1440],
+            false,
+        ));
+    }
 }

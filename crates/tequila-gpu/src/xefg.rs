@@ -259,6 +259,8 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// Consecutive tagged frames since the last pause/untagged frame, for resume hysteresis.
+    tagged_streak: u32,
     meter: Meter,
 }
 
@@ -336,6 +338,25 @@ fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Opt-in flag for calling `xellSleep` (`TEQUILA_XELL_SLEEP=1|on|true`).
+/// Defaults to `false` because on AMD Strix Halo `libxell.dll`'s sleep enters a
+/// 120–132 ms feedback-loop collapse after transient hitches, cutscenes, or cap=40
+/// pacing, while `xellSetSleepMode(bLowLatencyMode=1)` plus all 6 markers keep XeSS-FG active.
+fn xell_sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TEQUILA_XELL_SLEEP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+/// Resume hysteresis after video/menu pauses: stay enabled immediately once running,
+/// and require 2 consecutive tagged frames before re-enabling after a pause.
+fn should_enable_after_tag(currently_enabled: bool, tagged_streak: u32) -> bool {
+    currently_enabled || tagged_streak >= 2
+}
+
 /// Intel's proxy swap chain for `hwnd` in place of a plain one, when XeSS FG is asked for; `None` (asked for or
 /// not) leaves the plain one to the caller. Depth inverted, motion vectors at render size without jitter: the
 /// title's (1.0.2.1); a frame of another kind is presented without generation.
@@ -407,7 +428,17 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        slept: None,
+        tagged_streak: 0,
+        meter: Meter::new(),
+    });
     PRESENTS.store(true, Relaxed);
     SHOWN_EACH.store(0, Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
@@ -454,6 +485,7 @@ pub(crate) fn tag(
     r.tagged = false;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
+        r.tagged_streak = 0;
         set_enabled(api, r, false);
         return None;
     };
@@ -465,9 +497,19 @@ pub(crate) fn tag(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(made = r.flags, frame = want, "XeSS frame generation: the frame's motion vectors or depth are of another kind; presented as they are (said once)");
         }
+        r.tagged_streak = 0;
         set_enabled(api, r, false);
         return None;
     }
+    r.tagged_streak = r.tagged_streak.saturating_add(1);
+    if !should_enable_after_tag(r.enabled, r.tagged_streak) {
+        // Wait for 2 consecutive valid frames before enabling after a pause, without
+        // tagging resources while XeSS-FG is disabled (Intel expects SetEnabled(true)
+        // before TagFrameResource).
+        return None;
+    }
+    let was_enabled = r.enabled;
+    set_enabled(api, r, true);
     let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
         validity: RV_ONLY_NOW,
@@ -483,7 +525,7 @@ pub(crate) fn tag(
         projection,
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
+        reset_history: u32::from(input.reset || !was_enabled),
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();
@@ -507,24 +549,26 @@ pub(crate) fn tag(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
         }
+        r.tagged_streak = 0;
         set_enabled(api, r, false);
         // Some may have been tagged (recorded into the list) before the failure.
         return Some([input.depth, input.vectors]);
     }
     r.tagged = true;
-    set_enabled(api, r, true);
     Some([input.depth, input.vectors])
 }
 
-/// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
+/// XeLL's wait before the frame of `r.id`, once per id (when `TEQUILA_XELL_SLEEP=1|on|true`).
 fn sleep(api: &Api, r: &mut Running) {
     if r.slept != Some(r.id) {
-        let started = std::time::Instant::now();
-        // SAFETY: a live XeLL context.
-        unsafe { (api.xell_sleep)(r.xell, r.id) };
-        let ms = started.elapsed().as_secs_f32() * 1000.0;
-        r.meter.sleep_ms += f64::from(ms);
-        r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+        if xell_sleep_enabled() {
+            let started = std::time::Instant::now();
+            // SAFETY: a live XeLL context.
+            unsafe { (api.xell_sleep)(r.xell, r.id) };
+            let ms = started.elapsed().as_secs_f32() * 1000.0;
+            r.meter.sleep_ms += f64::from(ms);
+            r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+        }
         r.slept = Some(r.id);
     }
 }
@@ -568,7 +612,7 @@ pub(crate) fn after_present() {
     }
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
-    // The next frame starts here on the presenting thread: XeLL's wait for it.
+    // The next frame starts here on the presenting thread (skipped unless TEQUILA_XELL_SLEEP=1).
     sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
@@ -577,6 +621,7 @@ pub(crate) fn after_present() {
         if SAID.fetch_add(1, Relaxed) < 20 {
             tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         }
+        r.tagged_streak = 0;
         set_enabled(api, r, false);
         return;
     }
@@ -585,5 +630,19 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_enable_after_tag;
+
+    #[test]
+    fn enable_after_tag_uses_two_frame_hysteresis() {
+        assert!(!should_enable_after_tag(false, 0));
+        assert!(!should_enable_after_tag(false, 1));
+        assert!(should_enable_after_tag(false, 2));
+        assert!(should_enable_after_tag(false, 5));
+        assert!(should_enable_after_tag(true, 1));
     }
 }

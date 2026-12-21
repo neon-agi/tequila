@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.1.1 — TEQUILA] - 2026-12-21
+
+### Fixed
+- **XeSS Frame Generation Stutter Collapse (`crates/tequila-gpu/src/xefg.rs`):**
+  - Disabled `xellSleep` by default (keeping `xellSetSleepMode(bLowLatencyMode = 1)` and all 6 XeLL markers active; opt back in with `TEQUILA_XELL_SLEEP=1`) to eliminate 120–132 ms `XeLL` feedback-loop stutter spikes during camera movement, shader compiles, and cutscenes/videos while preserving smooth 50/50 display pacing (`~13.1–14.0 ms` at 1440p Quality, `~22.8–23.0 ms` at 4K Quality).
+- **XeSS FG Pause/Resume Ordering & Hysteresis (`crates/tequila-gpu/src/xefg.rs`):**
+  - Added 2-frame resume hysteresis after menus/videos and ensured `xefgSwapChainSetEnabled(true)` runs before `TagFrameResource` (skipping resource tags while disabled) to prevent `ERROR_MISMATCH_INPUT_RESOURCES (-12)` transitions.
+- **XeSS Ultra Performance Per-Frame Context Re-Init (`crates/tequila-gpu/src/xess.rs`):**
+  - Tracked `requested_render` in `Runtime` and updated `runtime_fits()` so render resolutions slightly below `xessGetOptimalInputResolution`'s `min_render` (such as `848x480` vs `854x480` at 1440p Ultra Performance) reuse their initialized context instead of recreating it every frame (`484 -> 1` init, `25.62 -> 83.79 fps avg` PresentMon).
+
 ## [v3.1.0 — TEQUILA] - 2026-12-21
 
 ### Added
