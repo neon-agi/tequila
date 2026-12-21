@@ -4,7 +4,7 @@
 
 > **Disclaimer:** this repository, its installer and its releases contain **no third-party application files, code or copyrighted assets**. You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`).
 
-**[⬇ Download v3.0.1](https://github.com/neon-agi/tequila/releases)**: standalone installer (**`TEQUILA-v3.0.1-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.0.1-portable-windows-x64.zip`**).
+**[⬇ Download v3.1.0](https://github.com/neon-agi/tequila/releases)**: standalone installer (**`TEQUILA-v3.1.0-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.1.0-portable-windows-x64.zip`**).
 
 **Contents:** [Quick start](#quick-start) · [Supported hardware](#supported-hardware) · [Benchmarks](#benchmarks) · [Automated benchmarking](#automated-benchmarking) · [Hotkeys & configuration](#hotkeys--configuration)
 
@@ -26,12 +26,12 @@
 | **Drivers** | AMD Adrenalin **26.11+**, current NVIDIA Game Ready, or current Intel Arc driver |
 
 **Installer (recommended):**
-1. Download and run **`TEQUILA-v3.0.1-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases).
+1. Download and run **`TEQUILA-v3.1.0-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases).
 2. It detects your GPU/CPU, links your game folder without copying (`runner\game_dir.txt`), preserves existing saves and warm shader caches on upgrades, and offers the optional NVIDIA 2 GB Shader Heap Profile.
 3. Launch via **`launch.exe`** (or **Save & Launch** in `GameSetup.exe`).
 
 **Portable ZIP:**
-1. Extract **`TEQUILA-v3.0.1-portable-windows-x64.zip`** (e.g. `D:\Games\TEQUILA\`).
+1. Extract **`TEQUILA-v3.1.0-portable-windows-x64.zip`** (e.g. `D:\Games\TEQUILA\`).
 2. Run **`GameSetup.exe`**, select your game folder and preset, then start **`launch.exe`**.
 
 > **First launch:** shaders compile once (~10–25 min, progress on screen). Subsequent launches boot in ~8 seconds.
@@ -41,10 +41,10 @@
 
 ```powershell
 # Print detected GPU, CPU topology, DXR/EB status, and recommended preset
-.\TEQUILA-v3.0.1-Setup.exe --probe
+.\TEQUILA-v3.1.0-Setup.exe --probe
 
 # Unattended install with auto preset and optional NVIDIA 2 GB shader heap profile
-.\TEQUILA-v3.0.1-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
+.\TEQUILA-v3.1.0-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
 ```
 
 Valid `--preset` values: `auto`, `uma-auto`, `6gb`, `8gb`, `8gb-quality`, `12gb`, `16gb`, `4k`, `keep`.
@@ -177,10 +177,10 @@ Launch via **`benchmark.exe`**, **`launch.exe --benchmark`**, or the in-game **`
 | :--- | :--- | :---: | :--- |
 | **`panel_corner`** | `options.ini` / `F10` / `F9` / `GameSetup` | `top-left` | 8 placements: `top-left/center/right`, `left-center`, `right-center`, `bottom-left/center/right` |
 | **`panel_opacity`** | `options.ini` / `F10` / `GameSetup` | `75` | Translucent glass card opacity (`0`, `25`, `50`, `75`, `85`, `100`) |
-| **`upscaler`** | `settings.ini` / `F10` / `GameSetup` | Vendor auto | `dlss` (NVIDIA), `fsr`, or `off` |
+| **`upscaler`** | `settings.ini` / `F10` / `GameSetup` | Vendor auto | `dlss` (NVIDIA), `fsr` (`3.1.6` / `4-int8` / `4`), `xess` (Intel XeSS `2.0.2`), or `off` |
 | **`frame_generator`** | `settings.ini` / `F10` / `GameSetup` | Vendor auto | `dlss` (RTX 40/50), `fsr`, or `xess` (`runner\bin\xess\`) |
 | **`xess_fg`** | `options.ini` / `GameSetup` | `off` | Intel XeSS Frame Generation multiplier (`off`, `2`, `3`, `4`) |
-| **`fsr_version` / `fsr_fg_version`** | `options.ini` / `GameSetup` | `default` | FSR 4 on RDNA 4; auto-pins `3.1.6` / `3.1` on RDNA 1–3.5 & APUs |
+| **`fsr_version` / `fsr_fg_version`** | `options.ini` / `GameSetup` | `default` | `default` (FSR 4 on RDNA 4, `3.1.6` on RDNA 1–3.5 & APUs), `3.1.6`, `4-int8` (`runner\bin\fsr4-int8\`), or `4` |
 | **`amd_fast_fp`** | `options.ini` | `default` | AMD RDNA fast FP (`default`/`0` = safe `0x19`, `1` = opt-in `0x1f`) |
 | **`tlas_fast_build`** | `options.ini` | `off` | Optional fast TLAS ray-tracing build mode |
 | **`gpu_pacer`** | `options.ini` | `off` | Optional title-frame GPU pacer when Anti-Lag 2 & FG are off |
@@ -217,7 +217,7 @@ rustc @flags uninstaller\main.rs -o ..\installed\uninstall.exe
 rustc @flags installer\main.rs   -o target\installer\TEQUILA-Setup.exe
 
 # 3. Package installer, portable ZIP & SHA-256 checksums
-powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.0.1
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.1.0
 ```
 
 </details>

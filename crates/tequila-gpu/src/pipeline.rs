@@ -259,6 +259,14 @@ impl Shader {
         Some(bytes)
     }
 
+    /// Raw translated DXIL bytecode without any `shader_replace` override, used
+    /// only as a fallback when a replaced compute PSO fails with `E_INVALIDARG`.
+    pub(crate) fn translated_only_dxil(&self) -> Option<Arc<[u8]>> {
+        let container = self.load_container()?;
+        let host = crate::shader_cache::host_shader(&container).ok()?;
+        Some(Arc::from(host.dxil))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {

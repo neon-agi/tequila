@@ -13,6 +13,7 @@
 //! have it, else FSR 3.1); [`prepare`] says which versions it offers.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 use windows::core::Interface;
@@ -254,6 +255,19 @@ pub struct Api {
 }
 
 static API: OnceLock<Api> = OnceLock::new();
+static IS_INT8: AtomicBool = AtomicBool::new(false);
+
+/// Whether the loaded FidelityFX upscaler folder is the opt-in `fsr4-int8\` provider.
+pub fn is_int8() -> bool {
+    IS_INT8.load(Relaxed)
+}
+
+fn want_fsr4_int8() -> bool {
+    std::env::var("TEQUILA_FSR_VERSION").ok().is_some_and(|v| {
+        let low = v.trim().to_ascii_lowercase();
+        low == "4-int8" || low == "int8" || low.starts_with("4-int8")
+    })
+}
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api() -> Option<&'static Api> {
@@ -350,15 +364,48 @@ fn default_fsr_folder() -> Option<String> {
         .map(|d| d.to_string_lossy().into_owned())
 }
 
+fn find_fsr4_int8_folder(base_fsr: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = std::path::Path::new(base_fsr).parent() {
+        candidates.push(parent.join("fsr4-int8"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(at) = exe.parent()
+    {
+        candidates.push(at.join("fsr4-int8"));
+        if let Some(grand) = at.parent().and_then(std::path::Path::parent) {
+            candidates.push(grand.join("fsr4-int8"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file() && d.join("amd_fidelityfx_upscaler_dx12.dll").is_file())
+        .map(|d| d.to_string_lossy().into_owned())
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("TEQUILA_FSR_PATH")
+    let base_folder = std::env::var("TEQUILA_FSR_PATH")
         .ok()
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty())
         .or_else(default_fsr_folder)
         .ok_or("TEQUILA_FSR_PATH unset and no fsr\\amd_fidelityfx_loader_dx12.dll found beside the executable")?;
+    let (folder, int8) = if want_fsr4_int8() {
+        if let Some(int8_dir) = find_fsr4_int8_folder(&base_folder) {
+            (int8_dir, true)
+        } else {
+            tracing::warn!(
+                "FSR 4 INT8 requested (TEQUILA_FSR_VERSION=4-int8) but runner\\bin\\fsr4-int8\\amd_fidelityfx_upscaler_dx12.dll \
+                 was not found; falling back to default FSR folder {base_folder}"
+            );
+            (base_folder, false)
+        }
+    } else {
+        (base_folder, false)
+    };
+    IS_INT8.store(int8, Relaxed);
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
@@ -392,5 +439,6 @@ fn load() -> Result<String, String> {
     };
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
-    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+    let tag = if int8 { " [FSR 4 INT8]" } else { "" };
+    Ok(format!("FidelityFX loader {path}{tag}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
 }

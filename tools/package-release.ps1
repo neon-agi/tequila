@@ -114,6 +114,24 @@ Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot.script") (Join-Path $Sta
 Copy-Item (Join-Path $RepoDir "presets\bench-golden-save.script") (Join-Path $StageBench "golden-save.script") -Force
 Copy-Item (Join-Path $RepoDir "presets\bench-suite-example.ini") (Join-Path $StageBench "suite-example.ini") -Force
 
+# Safety check: guarantee every [WaveSize(64)] shader override declares min-wave-lanes 64
+# in both the repo and staged runner\bin\shader-replace\ (prevents Wave32 GPU overexposure).
+$RepoSrDir = Join-Path $RepoDir "shaders\replace"
+$StageSrDir = Join-Path $StageRunner "bin\shader-replace"
+foreach ($hlsl in Get-ChildItem -Path $RepoSrDir -Filter "*.hlsl") {
+    $hasWave64 = Select-String -Path $hlsl.FullName -Pattern "^\s*\[WaveSize\(64\)\]" -Quiet
+    if (-not $hasWave64) { continue }
+    $viewsName = [System.IO.Path]::ChangeExtension($hlsl.Name, ".views")
+    foreach ($vPath in @((Join-Path $RepoSrDir $viewsName), (Join-Path $StageSrDir $viewsName))) {
+        if (-not (Test-Path $vPath)) {
+            throw "Safety violation: $($hlsl.Name) uses [WaveSize(64)] but missing $vPath"
+        }
+        if (-not (Select-String -Path $vPath -Pattern "^\s*min-wave-lanes\s+64\s*$" -Quiet)) {
+            throw "Safety violation: $($hlsl.Name) uses [WaveSize(64)] but $vPath is missing 'min-wave-lanes 64'"
+        }
+    }
+}
+
 # Strip any stray .pdb debug files and enforce zero-PDB policy
 Get-ChildItem -Path $StageDir -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force
 $leftoverPdbs = @(Get-ChildItem -Path $StageDir -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue)

@@ -1,1 +1,3 @@
 keep-translation-views
+# Requires native Wave64 (AMD RDNA); skipped cleanly on Wave32 GPUs (NVIDIA / Intel Arc).
+min-wave-lanes 64

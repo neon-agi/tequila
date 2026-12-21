@@ -935,4 +935,35 @@ mod tests {
         assert!(views(&empty).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wave64_replacements_declare_min_wave_lanes_64() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("shaders/replace readable") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("hlsl") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("hlsl readable");
+            let has_wave64 = src.lines().any(|line| {
+                let code = line.split("//").next().unwrap_or("").trim();
+                code.contains("[WaveSize(64)]")
+            });
+            if !has_wave64 {
+                continue;
+            }
+            checked += 1;
+            let views_path = path.with_extension("views");
+            let (_, _, _, min_wave) = views(&views_path)
+                .unwrap_or_else(|e| panic!("{} has [WaveSize(64)] but {} failed to parse: {e}", path.display(), views_path.display()));
+            assert!(
+                min_wave >= 64,
+                "{} has [WaveSize(64)] but {} declares min-wave-lanes {min_wave} (expected >= 64)",
+                path.display(),
+                views_path.display()
+            );
+        }
+        assert!(checked >= 3, "expected at least 3 [WaveSize(64)] shader overrides, found {checked}");
+    }
 }

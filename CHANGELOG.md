@@ -2,6 +2,26 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.1.0 — TEQUILA] - 2026-12-21
+
+### Added
+- **Native Intel XeSS Upscaling (`crates/tequila-gpu/src/xess.rs`):**
+  - Dynamic `libxess.dll` integration (ABI-matched to Intel XeSS SDK 3.0.2; bundled `libxess.dll` 2.0.2, `libxess_fg.dll` 1.3.1, and `libxell.dll` self-contained under `runner\bin\xess\`).
+  - Boot-time eager initialization in `xess::create()`, dynamic quality range selection, resource barrier handling, NIS sharpening compatibility, and automatic frame-generation input sharing (works seamlessly with `XeSS FG`, `FSR FG`, and `DLSS-G`).
+  - Wired into `settings.ini` (`upscaler = xess`), `F10` menu, `F8` Performance HUD (`XeSS <ver>` and active `XeSS FG <ver> <N>x`), all 11 locale files, `GameSetup.exe`, `benchmark.exe`, and `hw_detect.rs` (Intel Arc defaults to `xess`).
+- **AMD FSR 4.1.2 INT8 Option (`ffx.rs`, `fsr.rs`, `GameSetup.exe`):**
+  - Added `fsr_version = 4-int8` loading from self-contained `runner\bin\fsr4-int8\` (bundled with RDNA 3 / 3.5 `exact` INT8 weights), falling back safely to `FSR 3.1.6` if the folder is absent.
+  - Added `FSR 4 INT8` HUD badge formatting (trimming redundant vendor suffixes so `F8` stays crisp) and benchmark report provider detection.
+
+### Fixed
+- **Wave32 GPU Daytime Overexposure (`93cbd0fbe56c13e3.compute.views`, closes [#2](https://github.com/neon-agi/tequila/issues/2)):**
+  - Added `min-wave-lanes 64` to `shaders/replace/93cbd0fbe56c13e3.compute.views` so Wave32 GPUs (NVIDIA RTX / Intel Arc) skip the `[WaveSize(64)]` override cleanly instead of hitting `0x80070057` and dropping the bloom/exposure downsample pass.
+  - Added automated `[WaveSize(64)]` `.views` regression guards in both `shader_replace` unit tests and `tools/package-release.ps1`.
+  - Added runtime `E_INVALIDARG` fallback in compute PSO creation (`pipeline/host.rs`) that retries with the translated DXIL shader if a replaced compute shader is ever refused.
+- **`WaitForSingleObject` Failure Handling (`crates/tequila-gpu/src/host.rs`, closes [#1](https://github.com/neon-agi/tequila/issues/1)):**
+  - Added `poll_event()` distinguishing `WAIT_OBJECT_0` (signaled), `WAIT_TIMEOUT`, and `WAIT_FAILED`/unexpected statuses (capturing `GetLastError()` immediately before logging).
+  - Updated `wait_card` and `wait_long` (release and diagnostics builds) and all 4 callers (`card_back`, `relay_fetch`, `level_read_back`, `relay`) to return/handle wait errors, restore `working` state, and verify fence completion values before reading back GPU memory. Added unit tests covering invalid handles and real Win32 events.
+
 ## [v3.0.1 — TEQUILA] - 2026-12-20
 
 ### Fixed & Improved

@@ -827,7 +827,9 @@ fn prepare_run_data(
         let upscaler = match cur.get("upscaler").map(String::as_str) {
             Some("dlss") if hw.gpu.vendor.is_nvidia() => "dlss",
             Some("fsr") => "fsr",
+            Some("xess") => "xess",
             _ if hw.gpu.vendor.is_nvidia() => "dlss",
+            _ if hw.gpu.vendor.is_intel() => "xess",
             _ => "fsr",
         };
         let tex_detail = if series_s { "1 level down" } else { "full" };
@@ -1561,7 +1563,9 @@ fn parse_run_log(
 ) -> RunSummary {
     let raw = fs::read_to_string(log_path).unwrap_or_default();
     let mut res = String::new();
+    let mut upscaler_name = String::new();
     let mut upscaler_mode = "unknown".to_owned();
+    let mut fsr_int8 = false;
     let mut fg_mode = "off".to_owned();
     let mut rt_parts = Vec::new();
     let mut gpu_name = String::new();
@@ -1623,12 +1627,43 @@ fn parse_run_log(
             markers.push(m);
             continue;
         }
+        if line.contains("[FSR 4 INT8]") {
+            fsr_int8 = true;
+        }
+        if line.contains("XeSS: upscaler context initialized")
+            && let Some(pos) = line.find("version=")
+        {
+            let v = line[pos + 8..].split_whitespace().next().unwrap_or("").trim_matches('"');
+            upscaler_name = if v.is_empty() { "XeSS".to_owned() } else { format!("XeSS {v}") };
+        }
+        if line.contains("FSR: the title's upscaler context made")
+            && let Some(pos) = line.find("runs=")
+        {
+            let v = line[pos + 5..].split_whitespace().next().unwrap_or("").trim_matches('"');
+            upscaler_name = match (v, fsr_int8) {
+                ("", true) => "FSR 4 INT8".to_owned(),
+                ("", false) => "FSR".to_owned(),
+                (ver, true) if ver.starts_with('4') => format!("FSR {ver} [INT8]"),
+                (ver, _) => format!("FSR {ver}"),
+            };
+        }
+        if line.contains("DLSS: feature made") && upscaler_name.is_empty() {
+            upscaler_name = "DLSS".to_owned();
+        }
         if line.starts_with("settings")
             && let Some(pos) = line.find("options set: ")
         {
             let opts_str = &line[pos + 13..];
             if let Some(rp) = opts_str.find("resolution=") {
                 res = opts_str[rp + 11..].split([',', ' ']).next().unwrap_or("").to_owned();
+            }
+            if let Some(up) = opts_str.find("upscaler=")
+                && upscaler_name.is_empty()
+            {
+                let u = opts_str[up + 9..].split(',').next().unwrap_or("").trim();
+                if !u.is_empty() {
+                    upscaler_name = u.to_owned();
+                }
             }
             if let Some(up) = opts_str.find("upscaler_mode=") {
                 upscaler_mode = opts_str[up + 14..].split(',').next().unwrap_or("default").trim().to_owned();
@@ -1774,7 +1809,11 @@ fn parse_run_log(
         status,
         elapsed_secs,
         res,
-        upscaler_mode,
+        upscaler_mode: if upscaler_name.is_empty() {
+            upscaler_mode
+        } else {
+            format!("{upscaler_name} / {upscaler_mode}")
+        },
         rt_summary: if rt_parts.is_empty() { "default".to_owned() } else { rt_parts.join(", ") },
         fg_mode,
         gpu_name,

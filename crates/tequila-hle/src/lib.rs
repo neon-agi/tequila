@@ -50,6 +50,7 @@ pub use tequila_gpu::dlss;
 pub use tequila_gpu::dlssfg;
 pub use tequila_gpu::ffx;
 pub use tequila_gpu::fsr;
+pub use tequila_gpu::xess;
 pub use tequila_gpu::sharpen;
 pub use tequila_gpu::console;
 pub use tequila_gpu::copyback;

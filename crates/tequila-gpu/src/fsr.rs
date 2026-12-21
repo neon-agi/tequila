@@ -244,6 +244,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         std::env::var("TEQUILA_FSR_VERSION").ok().as_deref(),
         amd_gen,
         is_amd_uma,
+        ffx::is_int8(),
     )
     .and_then(|want| {
         ffx::versions(ffx::CREATE_UPSCALE)
@@ -480,12 +481,22 @@ fn wanted_fsr_version(
     env_var: Option<&str>,
     amd_gen: Option<crate::amdgen::AmdGen>,
     is_amd_uma: bool,
+    int8_loaded: bool,
 ) -> Option<String> {
     if let Some(raw) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
+        let low = raw.to_ascii_lowercase();
+        if low == "auto" || low == "default" {
             return None;
         }
-        return Some(raw.to_owned());
+        if low == "4-int8" || low == "int8" || low.starts_with("4-int8") {
+            if int8_loaded {
+                return Some("4".to_owned());
+            }
+            // Fall through to safe default when the INT8 DLL is missing so we
+            // never accidentally trigger FSR 4 FP8 software fallback.
+        } else {
+            return Some(raw.to_owned());
+        }
     }
     let pre_rdna4 = matches!(
         amd_gen,
@@ -522,13 +533,16 @@ mod fsr_version_tests {
 
     #[test]
     fn pre_rdna4_defaults_to_fsr_31_and_rdna4_uses_newest() {
-        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna35), true).as_deref(), Some("3.1"));
-        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna3), false).as_deref(), Some("3.1"));
-        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna2), false).as_deref(), Some("3.1"));
-        assert_eq!(wanted_fsr_version(None, None, true).as_deref(), Some("3.1"));
-        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna4), false), None);
-        assert_eq!(wanted_fsr_version(None, None, false), None);
-        assert_eq!(wanted_fsr_version(Some("3.1.6"), Some(AmdGen::Rdna4), false).as_deref(), Some("3.1.6"));
-        assert_eq!(wanted_fsr_version(Some("auto"), Some(AmdGen::Rdna35), true), None);
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna35), true, false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna3), false, false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna2), false, false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, None, true, false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna4), false, false), None);
+        assert_eq!(wanted_fsr_version(None, None, false, false), None);
+        assert_eq!(wanted_fsr_version(Some("3.1.6"), Some(AmdGen::Rdna4), false, false).as_deref(), Some("3.1.6"));
+        assert_eq!(wanted_fsr_version(Some("auto"), Some(AmdGen::Rdna35), true, false), None);
+        assert_eq!(wanted_fsr_version(Some("4-int8"), Some(AmdGen::Rdna35), true, true).as_deref(), Some("4"));
+        assert_eq!(wanted_fsr_version(Some("4-int8"), Some(AmdGen::Rdna35), true, false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(Some("int8"), Some(AmdGen::Rdna3), false, true).as_deref(), Some("4"));
     }
 }

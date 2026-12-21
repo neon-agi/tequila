@@ -575,14 +575,35 @@ mod sampler {
     }
 
     fn fsr(version: Option<String>) -> String {
-        let Some(v) = version else { return "FSR".to_owned() };
+        let Some(mut v) = version else { return "FSR".to_owned() };
+        let int8 = crate::ffx::is_int8() && v.starts_with('4');
+        for suffix in ["-igpu-r3-cyboman", "-r3-cyboman", "-igpu-r2-cyboman", "-r2-cyboman", "-cyboman"] {
+            if let Some(trimmed) = v.strip_suffix(suffix) {
+                v = trimmed.to_owned();
+                break;
+            }
+        }
         match v
             .split('.')
             .next()
             .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
         {
+            Some(major) if int8 => format!("FSR {major} INT8 ({v})"),
             Some(major) => format!("FSR {major} ({v})"),
+            None if int8 => format!("FSR INT8 ({v})"),
             None => format!("FSR ({v})"),
+        }
+    }
+
+    fn xess(version: Option<String>) -> String {
+        let Some(v) = version else { return "XeSS".to_owned() };
+        match v
+            .split('.')
+            .next()
+            .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+        {
+            Some(major) => format!("XeSS {major} ({v})"),
+            None => format!("XeSS ({v})"),
         }
     }
 
@@ -865,6 +886,7 @@ mod sampler {
             let named = |k: u32| match k {
                 crate::dlss::FSR => fsr(crate::fsr::version()),
                 crate::dlss::DLSS => "DLSS".to_owned(),
+                crate::dlss::XESS => xess(crate::xess::version()),
                 _ => tequila_core::i18n::text("perf.title_own").to_owned(),
             };
             let told = crate::dlss::told();
@@ -897,15 +919,19 @@ mod sampler {
                 }
             }
 
-            let (fg, fg_tone) = match crate::dlssfg::running() {
-                Some(crate::dlssfg::Generator::Fsr) if each > 0 => (
-                    format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1),
-                    Tone::Rgb(GENERATED),
-                ),
-                Some(crate::dlssfg::Generator::Dlss) if each > 0 => {
-                    (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED))
-                }
-                _ => (tequila_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
+            let (fg, fg_tone) = match crate::xefg::status() {
+                Some((ver, mult)) if !ver.is_empty() => (format!("XeSS FG {ver} {mult}x"), Tone::Rgb(GENERATED)),
+                Some((_, mult)) => (format!("XeSS FG {mult}x"), Tone::Rgb(GENERATED)),
+                None => match crate::dlssfg::running() {
+                    Some(crate::dlssfg::Generator::Fsr) if each > 0 => (
+                        format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1),
+                        Tone::Rgb(GENERATED),
+                    ),
+                    Some(crate::dlssfg::Generator::Dlss) if each > 0 => {
+                        (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED))
+                    }
+                    _ => (tequila_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
+                },
             };
             rows.push(line(tequila_core::i18n::text("perf.frame_gen"), fg, fg_tone));
 
@@ -940,7 +966,7 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{bare, fsr, mode_key};
+        use super::{bare, fsr, mode_key, xess};
 
         #[test]
         fn names_lose_marks_clock_cores_and_graphics() {
@@ -952,7 +978,15 @@ mod sampler {
         #[test]
         fn fsr_names_its_major_version() {
             assert_eq!(fsr(Some("3.1.6".into())), "FSR 3 (3.1.6)");
+            assert_eq!(fsr(Some("4.1.2-exact-igpu-r3-cyboman".into())), "FSR 4 (4.1.2-exact)");
+            assert_eq!(fsr(Some("4.1.2l-exact-r3-cyboman".into())), "FSR 4 (4.1.2l-exact)");
             assert_eq!(fsr(None), "FSR");
+        }
+
+        #[test]
+        fn xess_names_its_major_version() {
+            assert_eq!(xess(Some("3.0.2".into())), "XeSS 3 (3.0.2)");
+            assert_eq!(xess(None), "XeSS");
         }
 
         #[test]

@@ -577,7 +577,18 @@ pub fn vendor_and_cpu_overrides(
                 ("antilag2", "off"),
             ]
         }
-        GpuVendor::Intel(_) | GpuVendor::Other => {
+        GpuVendor::Intel(_) => {
+            opts.push(("fsr_version", "3.1.6"));
+            opts.push(("fsr_fg_version", "3.1"));
+            opts.push(("xess_fg", "off"));
+            vec![
+                ("upscaler", "xess"),
+                ("frame_generator", "fsr"),
+                ("reflex", "off"),
+                ("antilag2", "off"),
+            ]
+        }
+        GpuVendor::Other => {
             opts.push(("fsr_version", "3.1.6"));
             opts.push(("fsr_fg_version", "3.1"));
             opts.push(("xess_fg", "off"));
@@ -1066,8 +1077,8 @@ mod tests {
             (0x1002, 0x7550, "RX 9070 XT", 16_384, false, GpuVendor::Amd(AmdGen::Rdna4), "fsr", "fsr", "off", "default"),
             (0x1002, 0x1586, "Radeon 8060S", 16_206, true, GpuVendor::Amd(AmdGen::Rdna35), "fsr", "fsr", "off", "3.1.6"),
             (0x1002, 0x15BF, "Radeon 780M", 512, true, GpuVendor::Amd(AmdGen::Rdna3), "fsr", "fsr", "off", "3.1.6"),
-            (0x8086, 0xE20B, "Arc B580", 12_288, false, GpuVendor::Intel(IntelGen::Battlemage), "fsr", "fsr", "off", "3.1.6"),
-            (0x8086, 0x64A0, "Arc 140V", 128, true, GpuVendor::Intel(IntelGen::LunarLake), "fsr", "fsr", "off", "3.1.6"),
+            (0x8086, 0xE20B, "Arc B580", 12_288, false, GpuVendor::Intel(IntelGen::Battlemage), "xess", "fsr", "off", "3.1.6"),
+            (0x8086, 0x64A0, "Arc 140V", 128, true, GpuVendor::Intel(IntelGen::LunarLake), "xess", "fsr", "off", "3.1.6"),
         ];
         let cpu = recommend_cpu_tuning(&mk_cpu(12, 24, 12, false, 2, false));
         for (vid, did, name, vram, uma, exp_vendor, exp_up, exp_fg, exp_ref, exp_fsr) in cases {

@@ -813,6 +813,39 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(e)
+                    if e.code() == windows::Win32::Foundation::E_INVALIDARG
+                        && compute.is_some_and(|cs| cs.translated().is_some_and(|t| t.replaced)) =>
+                {
+                    let Some(fb) = compute.and_then(|cs| cs.translated_only_dxil()) else {
+                        tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                        host.log_messages();
+                        return None;
+                    };
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "host pipeline: replaced compute shader refused with E_INVALIDARG; retrying with translated shader"
+                    );
+                    let fb_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        // SAFETY: a borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: fb.as_ptr().cast(),
+                            BytecodeLength: fb.len(),
+                        },
+                        ..Default::default()
+                    };
+                    // SAFETY: `fb_desc` references live root signature and `fb` bytes.
+                    match unsafe { host.device.CreateComputePipelineState(&fb_desc) } {
+                        Ok(pso) => pso,
+                        Err(e2) => {
+                            tracing::warn!(error = %e2, ?shaders, "host pipeline: translated fallback also refused");
+                            host.log_messages();
+                            return None;
+                        }
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();

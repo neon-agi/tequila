@@ -172,7 +172,12 @@ pub(crate) fn status() -> Option<(String, u32)> {
 
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let dir = std::env::var("TEQUILA_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).ok_or("TEQUILA_XESS_PATH unset")?;
+    let dir = std::env::var("TEQUILA_XESS_PATH")
+        .ok()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .or_else(crate::xess::default_xess_folder)
+        .ok_or("TEQUILA_XESS_PATH unset and no xess\\libxess_fg.dll found beside the executable")?;
     let open = |name: &str| -> Result<_, String> {
         let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();

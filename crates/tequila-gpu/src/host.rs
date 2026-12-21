@@ -6648,10 +6648,19 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
-                };
+                    host.fences[queue].SetEventOnCompletion(target, event)
+                }
+                .map_err(|e| e.to_string())
+                .and_then(|()| wait_card(event, "the relay"))
+                .and_then(|()| {
+                    // SAFETY: plain fence query after event signal.
+                    let done = unsafe { host.fences[queue].GetCompletedValue() };
+                    if done >= target {
+                        Ok(())
+                    } else {
+                        Err(format!("relay fence completed at {done} below target {target}"))
+                    }
+                });
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -9091,7 +9100,15 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = tequila_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a level read back");
+                wait_card(event, "a level read back")
+                    .map_err(|msg| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, msg))?;
+                let done = fence.GetCompletedValue();
+                if done < sent {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        format!("level readback fence completed at {done} below target {sent}"),
+                    ));
+                }
                 Ok(())
             })()
         };
@@ -9247,8 +9264,16 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = tequila_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch of card copies");
+                wait_card(event, "the relay's fetch of card copies")
+                    .map_err(|msg| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, msg))?;
                 drop(waiting);
+                let done = fence.GetCompletedValue();
+                if done < sent {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        format!("relay fetch fence completed at {done} below target {sent}"),
+                    ));
+                }
                 Ok(after)
             })()
         };
@@ -9678,9 +9703,17 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    let wait_res = wait_card(self.event, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
+                    wait_res.map_err(|msg| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, msg))?;
+                    let done = self.fences[crate::queues::GRAPHICS].GetCompletedValue();
+                    if done < value {
+                        return Err(windows::core::Error::new(
+                            windows::Win32::Foundation::E_FAIL,
+                            format!("card readback fence completed at {done} below target {value}"),
+                        ));
+                    }
                     Ok(())
                 })()
             };
@@ -11070,7 +11103,9 @@ impl Host {
                                     tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
                                 }
                             }
-                            wait_long(self.event, "a host submission");
+                            if let Err(e) = wait_long(self.event, "a host submission") {
+                                fail(format_args!("a synchronous submission could not be waited for ({e})"));
+                            }
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }
                         #[cfg(not(feature = "diagnostics"))]
@@ -13953,17 +13988,40 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// Polls `event` for up to `timeout_ms`: `Ok(true)` if signaled
+/// (`WAIT_OBJECT_0`), `Ok(false)` on `WAIT_TIMEOUT`, or `Err((wait_code,
+/// win32_error))` with `GetLastError()` captured immediately before any
+/// logging or D3D12 calls.
+fn poll_event(event: HANDLE, timeout_ms: u32) -> Result<bool, (u32, u32)> {
+    // SAFETY: `WaitForSingleObject` accepts any handle and reports invalid
+    // handles cleanly via `WAIT_FAILED` + `GetLastError()`.
+    let res = unsafe { WaitForSingleObject(event, timeout_ms) };
+    if res == windows::Win32::Foundation::WAIT_OBJECT_0 {
+        Ok(true)
+    } else if res == windows::Win32::Foundation::WAIT_TIMEOUT {
+        Ok(false)
+    } else {
+        // SAFETY: captures the calling thread's last Win32 error immediately.
+        let err = unsafe { windows::Win32::Foundation::GetLastError().0 };
+        Err((res.0, err))
+    }
+}
+
 /// Diagnostics: the rest of a wait for the card that already took long, in
 /// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
 /// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
 #[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
+fn wait_long(event: HANDLE, what: &str) -> Result<(), String> {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        match poll_event(event, 1000) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err((code, err)) => {
+                tracing::error!(what, wait_result = format_args!("{code:#x}"), win32_error = err, "card wait: WaitForSingleObject failed");
+                return Err(format!("WaitForSingleObject failed for {what} (result={code:#x}, win32={err})"));
+            }
         }
         // SAFETY: a plain query.
         if let Some(host) = host()
@@ -13974,25 +14032,27 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+/// Waits for `event`, which the card sets at a fence value. Returns `Ok(())`
+/// only when `WaitForSingleObject` reports `WAIT_OBJECT_0`, never on
+/// `WAIT_FAILED` or unexpected status codes.
+fn wait_card(event: HANDLE, what: &'static str) -> Result<(), String> {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        match poll_event(event, 10_000) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err((code, err)) => {
+                tracing::error!(what, wait_result = format_args!("{code:#x}"), win32_error = err, "card wait: WaitForSingleObject failed");
+                return Err(format!("WaitForSingleObject failed for {what} (result={code:#x}, win32={err})"));
+            }
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
         unfinished_flights();
-        wait_long(event, what);
+        wait_long(event, what)?;
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+        Ok(())
     }
     #[cfg(not(feature = "diagnostics"))]
     {
@@ -14001,12 +14061,18 @@ fn wait_card(event: HANDLE, what: &'static str) {
         let started = std::time::Instant::now();
         let mut said = false;
         loop {
-            // SAFETY: an event of ours.
-            if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-                if said {
-                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+            match poll_event(event, 1000) {
+                Ok(true) => {
+                    if said {
+                        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                    }
+                    return Ok(());
                 }
-                return;
+                Ok(false) => {}
+                Err((code, err)) => {
+                    tracing::error!(what, wait_result = format_args!("{code:#x}"), win32_error = err, "card wait: WaitForSingleObject failed");
+                    return Err(format!("WaitForSingleObject failed for {what} (result={code:#x}, win32={err})"));
+                }
             }
             let Some(host) = host() else {
                 continue;
@@ -17494,5 +17560,27 @@ mod present_pacing_tests {
         // Unknown Touch (`None`) -> wait conservatively with known=false.
         let unknown = [(10, Some(&t_other)), (12, None)];
         assert_eq!(Host::select_disjoint_compute_flight(&unknown, 5, &pred), Some((12, false)));
+    }
+
+    #[test]
+    fn poll_event_and_wait_card_distinguish_signaled_timeout_and_failed() {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_HANDLE, HANDLE, WAIT_FAILED};
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+        // Invalid/null handle must return Err((WAIT_FAILED, ERROR_INVALID_HANDLE)) rather than Ok.
+        let null_handle = HANDLE(std::ptr::null_mut());
+        assert_eq!(
+            super::poll_event(null_handle, 0),
+            Err((WAIT_FAILED.0, ERROR_INVALID_HANDLE.0))
+        );
+        assert!(super::wait_card(null_handle, "test invalid handle").is_err());
+
+        // Real manual-reset event: unsignaled times out, signaled completes cleanly.
+        let event = unsafe { CreateEventW(None, true, false, None) }.expect("CreateEventW");
+        assert_eq!(super::poll_event(event, 0), Ok(false));
+        unsafe { SetEvent(event) }.expect("SetEvent");
+        assert_eq!(super::poll_event(event, 0), Ok(true));
+        assert!(super::wait_card(event, "test signaled event").is_ok());
+        unsafe { CloseHandle(event) }.expect("CloseHandle");
     }
 }
