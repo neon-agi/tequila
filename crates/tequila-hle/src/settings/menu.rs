@@ -341,6 +341,31 @@ fn choice_allowed_on_host(key: &str, choice_label: &str) -> bool {
     }
 }
 
+fn choice_blocked_by_safeguards(key: &str, choice_label: &str) -> bool {
+    if key == "upscaler"
+        && choice_label.eq_ignore_ascii_case("dlss")
+        && !tequila_gpu::is_nvidia()
+    {
+        return true;
+    }
+    if key == "resolution"
+        && tequila_gpu::run_info::safeguards_enabled()
+        && !tequila_gpu::run_info::is_4k_output_test()
+    {
+        if let Some(res) = tequila_gpu::safeguards::ResolutionTier::parse_resolution(choice_label) {
+            if let Ok(raw) = std::env::var("TEQUILA_SAFEGUARD_MAX_RES")
+                && let Some(max_res) = tequila_gpu::safeguards::ResolutionTier::parse_resolution(&raw)
+            {
+                return res > max_res;
+            }
+            if let Some(max_res) = tequila_gpu::max_safe_resolution() {
+                return res > max_res;
+            }
+        }
+    }
+    false
+}
+
 fn step_allowed_edit(opt: &super::Opt, current: usize, back: bool) -> usize {
     let n = opt.def.choices.len() + 1;
     let mut e = current;
@@ -351,6 +376,7 @@ fn step_allowed_edit(opt: &super::Opt, current: usize, back: bool) -> usize {
         }
         if let Some(c) = opt.def.choices.get(e - 1)
             && choice_allowed_on_host(opt.def.key, c.text)
+            && !choice_blocked_by_safeguards(opt.def.key, c.text)
         {
             return e;
         }

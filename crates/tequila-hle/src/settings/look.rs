@@ -831,6 +831,16 @@ fn view(s: &mut State) -> View {
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
             options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
+            if opt.def.key == "resolution"
+                && tequila_gpu::run_info::safeguards_enabled()
+                && !tequila_gpu::run_info::is_4k_output_test()
+            {
+                if let Ok(raw) = std::env::var("TEQUILA_SAFEGUARD_MAX_RES") {
+                    notes.push(format!(
+                        "Capped at {raw} by safeguards (set safeguards = off in options.ini to unlock)."
+                    ));
+                }
+            }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(tequila_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));

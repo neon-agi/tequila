@@ -215,6 +215,17 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// Maximum safe output resolution derived from the active host adapter's
+/// memory tier (returns `None` before the host device is initialized).
+pub fn max_safe_resolution() -> Option<safeguards::ResolutionTier> {
+    let h = host::host_if_ready()?;
+    let ded_mb = h.adapter_memory() >> 20;
+    let os_mb = host::os_memory_bytes().map_or(0, |(t, _)| t >> 20);
+    let total_uma = if h.is_uma() { ded_mb.saturating_add(os_mb) } else { 0 };
+    let vram = safeguards::VramTier::detect(h.is_uma(), ded_mb, total_uma);
+    Some(safeguards::max_resolution_for(vram, total_uma))
+}
+
 /// Compile-time build tag (`vX.Y.Z` from `TEQUILA_VERSION`), falling back to
 /// the crate's `CARGO_PKG_VERSION`.
 pub const fn build_version() -> &'static str {

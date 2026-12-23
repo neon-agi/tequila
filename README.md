@@ -216,9 +216,14 @@ rustc @flags gamesetup\main.rs   -o ..\installed\GameSetup.exe
 rustc @flags uninstaller\main.rs -o ..\installed\uninstall.exe
 rustc @flags installer\main.rs   -o target\installer\TEQUILA-Setup.exe
 
-# 3. Package installer, portable ZIP & SHA-256 checksums
+# 3. Assemble a source portable folder (same experience as the ZIP; auto-configures on first launch)
+powershell -ExecutionPolicy Bypass -File .\tools\make-portable.ps1
+
+# 4. Package installer, portable ZIP & SHA-256 checksums
 powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.1.2
 ```
+
+**Parity:** The installer, portable ZIP, and source builds share the same hardware detection, VRAM/RAM safeguard engine, and first-run auto-configuration (only the optional golden save is embedded in `Setup.exe`).
 
 </details>
 

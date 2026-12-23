@@ -2,6 +2,119 @@
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
+#[path = "../tools/safeguards.rs"]
+mod safeguards;
+
+fn caps_from_hw(hw: &hw_detect::HardwareReport) -> safeguards::HardwareCaps {
+    safeguards::HardwareCaps {
+        is_uma: hw.gpu.is_uma,
+        dedicated_mb: hw.gpu.dedicated_mb,
+        wddm_budget_mb: hw.gpu.wddm_budget_mb,
+        os_ram_mb: hw.os_ram_mb,
+        total_uma_mb: hw.total_uma_mb,
+        is_nvidia_rtx: hw.gpu.vendor.is_nvidia(),
+        is_amd: hw.gpu.vendor.is_amd(),
+        is_rdna4: hw.gpu.vendor.is_rdna4(),
+        is_intel: hw.gpu.vendor.is_intel(),
+    }
+}
+
+fn upsert_ini_key(path: &Path, key: &str, value: &str) {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut found = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with(';')
+            && !trimmed.starts_with('#')
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            out.push(format!("{key} = {value}"));
+            found = true;
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    if !found {
+        out.push(format!("{key} = {value}"));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, out.join("\r\n") + "\r\n");
+}
+
+/// Portable ZIP and source-build parity: on first launch with no `configured = 1`
+/// stamp in `runner\options.ini`, detect hardware and write the exact same
+/// safe RAM/VRAM/Resolution combo that the installer would apply.
+fn ensure_first_run_configured(runner_dir: &Path, data_dir: &Path, hw: &hw_detect::HardwareReport) {
+    let opts_path = runner_dir.join("options.ini");
+    let opts = parse_options(&opts_path);
+    if opt(&opts, "configured", "0") == "1" {
+        return;
+    }
+    let caps = caps_from_hw(hw);
+    let ram = safeguards::RamTier::detect(caps.os_ram_mb);
+    let vram = safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb);
+    let total_uma = if caps.total_uma_mb > 0 { caps.total_uma_mb } else { caps.os_ram_mb };
+    let res = safeguards::max_resolution_for(vram, total_uma);
+    let plan = safeguards::derive_plan(&caps, ram, vram, res, false);
+    let (vendor_opts, vendor_settings) = hw_detect::vendor_and_cpu_overrides(&hw.gpu, hw.cpu_tuning);
+
+    upsert_ini_key(&opts_path, "configured", "1");
+    upsert_ini_key(&opts_path, "safeguards", "on");
+    upsert_ini_key(&opts_path, "four_k_output_test", "off");
+    upsert_ini_key(&opts_path, "ram_tier", ram.key());
+    upsert_ini_key(&opts_path, "vram_tier", vram.key());
+    upsert_ini_key(&opts_path, "console", plan.console);
+    upsert_ini_key(&opts_path, "uma_mode", plan.uma_mode);
+    upsert_ini_key(
+        &opts_path,
+        "card_budget",
+        &if plan.card_budget_mb > 0 { plan.card_budget_mb.to_string() } else { "default".to_owned() },
+    );
+    upsert_ini_key(
+        &opts_path,
+        "stream_budget",
+        &if plan.stream_budget_mb > 0 { plan.stream_budget_mb.to_string() } else { "default".to_owned() },
+    );
+    upsert_ini_key(
+        &opts_path,
+        "ram_budget",
+        &if plan.ram_budget_mb > 0 { plan.ram_budget_mb.to_string() } else { "default".to_owned() },
+    );
+    upsert_ini_key(
+        &opts_path,
+        "kept_mips_mb",
+        &if plan.kept_mips_mb > 0 { plan.kept_mips_mb.to_string() } else { "default".to_owned() },
+    );
+    upsert_ini_key(&opts_path, "alias_share", plan.alias_share);
+    upsert_ini_key(&opts_path, "drawn_cap", &plan.drawn_cap.to_string());
+    upsert_ini_key(&opts_path, "purge_dxil", plan.purge_dxil);
+    for (k, v) in vendor_opts {
+        upsert_ini_key(&opts_path, k, v);
+    }
+
+    let settings_path = data_dir.join("7952987A").join("settings.ini");
+    if !settings_path.is_file() {
+        let mut lines = vec![
+            "[picture]".to_owned(),
+            format!("resolution = {}", plan.resolution.resolution_str()),
+            format!("upscaler_mode = {}", plan.upscaler_mode),
+            "frame_generation = off".to_owned(),
+            format!("texture_detail = {}", match plan.texture_drop { 0 => "full", 1 => "-1", _ => "-2" }),
+            "global_illumination_quality = medium".to_owned(),
+        ];
+        for (k, v) in vendor_settings {
+            lines.push(format!("{k} = {v}"));
+        }
+        if let Some(parent) = settings_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&settings_path, lines.join("\r\n") + "\r\n");
+    }
+}
 
 use std::collections::HashMap;
 use std::env;
@@ -236,14 +349,22 @@ fn run() -> Result<(i32, String), String> {
     fs::create_dir_all(&logs_dir).map_err(|e| format!("Failed to create logs dir: {e}"))?;
 
     let hw = hw_detect::detect_hardware();
+    ensure_first_run_configured(&runner_dir, &data_dir, &hw);
 
     loop {
         let opts = parse_options(&options_path);
+        let safeguards_on = !matches!(opt(&opts, "safeguards", "on"), "0" | "off" | "false" | "disabled");
+        let four_k_test = matches!(opt(&opts, "four_k_output_test", "off"), "1" | "on" | "true");
+        let caps = caps_from_hw(&hw);
         let card_budget_mb = opt(&opts, "card_budget", "default")
             .parse::<u64>()
             .ok()
             .filter(|&mb| mb > 0);
-        let series_s = match cli_console {
+        let stream_budget_mb = opt(&opts, "stream_budget", "default")
+            .parse::<u64>()
+            .ok()
+            .filter(|&mb| mb > 0);
+        let mut series_s = match cli_console {
             Some(v) => v,
             None => match opt(&opts, "console", "default") {
                 "series-s" | "seriess" | "s" => true,
@@ -251,6 +372,19 @@ fn run() -> Result<(i32, String), String> {
                 _ => card_budget_mb.is_some_and(|mb| mb <= 6_500) || hw.prefer_series_s(),
             },
         };
+        let clamp = safeguards::clamp_runtime_request(
+            &caps,
+            safeguards_on,
+            four_k_test,
+            safeguards::RuntimeRequest {
+                console_series_s: series_s,
+                resolution: None,
+                card_budget_mb,
+                stream_budget_mb,
+                kept_mips_mb: None,
+            },
+        );
+        series_s = clamp.console_series_s;
         if series_s {
             ensure_series_s_gi_safeguard(&data_dir);
         }
@@ -288,6 +422,10 @@ fn run() -> Result<(i32, String), String> {
         cmd.env("TEQUILA_RUN_LOG", &log_name);
         cmd.env("TEQUILA_OPTIONS_INI", &options_path);
         cmd.env("TEQUILA_LAUNCHER_MANAGED", "1");
+        cmd.env("TEQUILA_SAFEGUARDS", if safeguards_on { "on" } else { "off" });
+        if four_k_test {
+            cmd.env("TEQUILA_4K_OUTPUT_TEST", "1");
+        }
 
         // Core containment & Strix Halo v3.1 runtime flags.
     cmd.env("TEQUILA_CACHE_DIR", &cache_dir);
@@ -549,13 +687,11 @@ fn run() -> Result<(i32, String), String> {
     if series_s {
         cmd.arg("--console").arg("series-s");
     }
-    let stream_budget = opt(&opts, "stream_budget", "default");
-    if stream_budget != "default" {
-        cmd.arg("--stream-budget").arg(stream_budget);
+    if let Some(sb) = clamp.stream_budget_mb {
+        cmd.arg("--stream-budget").arg(sb.to_string());
     }
-    let card_budget = opt(&opts, "card_budget", "default");
-    if card_budget != "default" {
-        cmd.arg("--card-budget").arg(card_budget);
+    if let Some(cb) = clamp.card_budget_mb {
+        cmd.arg("--card-budget").arg(cb.to_string());
     }
     cmd.arg("--");
     if !intro {

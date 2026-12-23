@@ -17,6 +17,10 @@
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
+#[path = "../tools/safeguards.rs"]
+mod safeguards;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::env;
 use std::ffi::{OsStr, OsString, c_void};
@@ -75,8 +79,10 @@ const EMBEDDED_FOOTER_LEN: u64 = 24;
 
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
+const CB_RESETCONTENT: u32 = 0x014B;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
+const CBN_SELCHANGE: u32 = 1;
 
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -410,6 +416,7 @@ enum PresetId {
     KeepExisting,
 }
 
+#[allow(dead_code)]
 impl PresetId {
     const ALL: [PresetId; 8] = [
         PresetId::Entry6Gb,
@@ -1230,13 +1237,169 @@ const ID_EDIT_INSTALL: i32 = 101;
 const ID_BTN_BROWSE_INSTALL: i32 = 102;
 const ID_EDIT_GAME: i32 = 103;
 const ID_BTN_BROWSE_GAME: i32 = 104;
-const ID_COMBO_PRESET: i32 = 105;
 const ID_CHK_DESKTOP: i32 = 106;
 const ID_CHK_STARTMENU: i32 = 107;
 const ID_BTN_INSTALL: i32 = 108;
 const ID_BTN_CLOSE: i32 = 109;
 const ID_EDIT_LOG: i32 = 110;
 const ID_CHK_NVPROFILE: i32 = 111;
+const ID_CB_RAM_TIER: i32 = 112;
+const ID_CB_VRAM_TIER: i32 = 113;
+const ID_CB_RES: i32 = 114;
+const ID_CHK_4K_TEST: i32 = 115;
+const ID_CHK_UNSAFE: i32 = 116;
+const ID_CHK_KEEP_SETTINGS: i32 = 117;
+
+static INST_SYNCING: AtomicBool = AtomicBool::new(false);
+
+fn caps_from_hw(hw: &hw_detect::HardwareReport) -> safeguards::HardwareCaps {
+    safeguards::HardwareCaps {
+        is_uma: hw.gpu.is_uma,
+        dedicated_mb: hw.gpu.dedicated_mb,
+        wddm_budget_mb: hw.gpu.wddm_budget_mb,
+        os_ram_mb: hw.os_ram_mb,
+        total_uma_mb: hw.total_uma_mb,
+        is_nvidia_rtx: hw.gpu.vendor.is_nvidia(),
+        is_amd: hw.gpu.vendor.is_amd(),
+        is_rdna4: hw.gpu.vendor.is_rdna4(),
+        is_intel: hw.gpu.vendor.is_intel(),
+    }
+}
+
+fn inst_is_checked(hwnd: Hwnd, id: i32) -> bool {
+    unsafe {
+        let h = GetDlgItem(hwnd, id);
+        !h.is_null() && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+    }
+}
+
+fn inst_repopulate(hwnd: Hwnd, id: i32, items: &[(String, String)], preferred: &str) -> String {
+    unsafe {
+        let cb = GetDlgItem(hwnd, id);
+        if cb.is_null() {
+            return preferred.to_owned();
+        }
+        SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+        let mut sel = 0usize;
+        for (i, (val, label)) in items.iter().enumerate() {
+            let w = to_wide(label);
+            SendMessageW(cb, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
+            if val.eq_ignore_ascii_case(preferred) {
+                sel = i;
+            }
+        }
+        if !items.is_empty() {
+            SendMessageW(cb, CB_SETCURSEL, sel, 0);
+            items[sel].0.clone()
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn inst_read_combo(hwnd: Hwnd, id: i32, items: &[(String, String)]) -> String {
+    let sel = unsafe {
+        let cb = GetDlgItem(hwnd, id);
+        if cb.is_null() { 0 } else { SendMessageW(cb, CB_GETCURSEL, 0, 0).max(0) as usize }
+    };
+    items.get(sel).or_else(|| items.first()).map(|(v, _)| v.clone()).unwrap_or_default()
+}
+
+fn inst_ram_items(caps: &safeguards::HardwareCaps, on: bool) -> Vec<(String, String)> {
+    let det = safeguards::RamTier::detect(caps.os_ram_mb);
+    safeguards::RamTier::ALL.iter().copied()
+        .filter(|t| safeguards::is_tier_allowed(det.rank(), t.rank(), on))
+        .map(|t| (t.key().to_owned(), t.label().to_owned()))
+        .collect()
+}
+
+fn inst_vram_items(caps: &safeguards::HardwareCaps, on: bool) -> Vec<(String, String)> {
+    let det = safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb);
+    safeguards::VramTier::ALL.iter().copied()
+        .filter(|t| if *t == safeguards::VramTier::UmaAuto { caps.is_uma } else { safeguards::is_tier_allowed(det.rank(), t.rank(), on) })
+        .map(|t| (t.key().to_owned(), t.label().to_owned()))
+        .collect()
+}
+
+fn inst_res_items(caps: &safeguards::HardwareCaps, vram: safeguards::VramTier, on: bool, four_k: bool) -> Vec<(String, String)> {
+    if four_k {
+        return vec![("3840x2160".to_owned(), "4K (3840x2160 Output Test)".to_owned())];
+    }
+    safeguards::ResolutionTier::ALL.iter().copied()
+        .filter(|r| safeguards::is_resolution_allowed(caps, vram, *r, on, false))
+        .map(|r| (r.resolution_str().to_owned(), r.label().to_owned()))
+        .collect()
+}
+
+fn inst_sync(hwnd: Hwnd, ui: &UiState, init: bool) {
+    if INST_SYNCING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let caps = caps_from_hw(&ui.hw);
+    let safeguards_on = !inst_is_checked(hwnd, ID_CHK_UNSAFE);
+    let four_k_test = inst_is_checked(hwnd, ID_CHK_4K_TEST);
+    let keep = inst_is_checked(hwnd, ID_CHK_KEEP_SETTINGS);
+
+    let ram_items = inst_ram_items(&caps, safeguards_on);
+    let pref_ram = if init {
+        safeguards::RamTier::detect(caps.os_ram_mb).key().to_owned()
+    } else {
+        inst_read_combo(hwnd, ID_CB_RAM_TIER, &inst_ram_items(&caps, false))
+    };
+    let ram_key = inst_repopulate(hwnd, ID_CB_RAM_TIER, &ram_items, &pref_ram);
+    let ram = safeguards::RamTier::from_key(&ram_key)
+        .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
+
+    let vram_items = inst_vram_items(&caps, safeguards_on);
+    let pref_vram = if init {
+        safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb).key().to_owned()
+    } else {
+        inst_read_combo(hwnd, ID_CB_VRAM_TIER, &inst_vram_items(&caps, false))
+    };
+    let vram_key = inst_repopulate(hwnd, ID_CB_VRAM_TIER, &vram_items, &pref_vram);
+    let vram = safeguards::VramTier::from_key(&vram_key)
+        .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
+
+    let total_uma = if caps.total_uma_mb > 0 { caps.total_uma_mb } else { caps.os_ram_mb };
+    let res_items = inst_res_items(&caps, vram, safeguards_on, four_k_test);
+    let pref_res = if init {
+        safeguards::max_resolution_for(vram, total_uma).resolution_str().to_owned()
+    } else {
+        inst_read_combo(hwnd, ID_CB_RES, &inst_res_items(&caps, vram, false, false))
+    };
+    let res_str = inst_repopulate(hwnd, ID_CB_RES, &res_items, &pref_res);
+    let res = safeguards::ResolutionTier::parse_resolution(&res_str)
+        .unwrap_or(safeguards::ResolutionTier::P1080);
+
+    unsafe {
+        for id in [ID_CB_RAM_TIER, ID_CB_VRAM_TIER] {
+            let h = GetDlgItem(hwnd, id);
+            if !h.is_null() { EnableWindow(h, if keep { 0 } else { 1 }); }
+        }
+        let hres = GetDlgItem(hwnd, ID_CB_RES);
+        if !hres.is_null() { EnableWindow(hres, if keep || four_k_test { 0 } else { 1 }); }
+        let h4k = GetDlgItem(hwnd, ID_CHK_4K_TEST);
+        if !h4k.is_null() { EnableWindow(h4k, if keep { 0 } else { 1 }); }
+    }
+
+    if !init {
+        let plan = safeguards::derive_plan(&caps, ram, vram, res, four_k_test);
+        let budget = if plan.card_budget_mb == 0 { "auto".to_owned() } else { format!("{} MB", plan.card_budget_mb) };
+        let stream = if plan.stream_budget_mb == 0 { "default".to_owned() } else { format!("{} MB", plan.stream_budget_mb) };
+        let mode = if keep {
+            "Runtime upgrade mode: existing settings.ini will be preserved.".to_owned()
+        } else if four_k_test {
+            format!("4K Output Test: 3840x2160 Quality (FG off, Series X) • WDDM VRAM {budget} • Stream {stream}")
+        } else if !safeguards_on {
+            format!("Safeguards DISABLED: {} • {} • {} • WDDM VRAM {budget}", ram.label(), vram.label(), res.resolution_str())
+        } else {
+            format!("Safe preset: {} • {} • {} • WDDM VRAM {budget} • Stream {stream}", plan.console, plan.resolution.resolution_str(), plan.upscaler_mode)
+        };
+        set_control_text(hwnd, ID_EDIT_LOG, &mode);
+    }
+
+    INST_SYNCING.store(false, Ordering::SeqCst);
+}
 
 struct UiState {
     hw: hw_detect::HardwareReport,
@@ -1475,18 +1638,41 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     646, 241, 98, 28, ID_BTN_BROWSE_GAME, ui.font_regular,
                 );
 
-                // Preset selector
-                make_child(hwnd, hinst, "STATIC", "Graphics Preset (can be changed live in-game with F10):", SS_NOPREFIX, 0, 18, 278, 724, 18, 0, ui.font_bold);
-                let combo = make_child(
+                // Shared RAM / VRAM / Resolution Preset Combo
+                make_child(hwnd, hinst, "STATIC", "RAM:", SS_NOPREFIX, 0, 18, 282, 38, 18, 0, ui.font_bold);
+                make_child(
                     hwnd, hinst, "COMBOBOX", "",
                     WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
-                    18, 298, 726, 220, ID_COMBO_PRESET, ui.font_regular,
+                    58, 278, 168, 220, ID_CB_RAM_TIER, ui.font_regular,
                 );
-                for preset in PresetId::ALL {
-                    let w = to_wide(preset.label());
-                    SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
-                }
-                SendMessageW(combo, CB_SETCURSEL, ui.recommended_preset.index(), 0);
+                make_child(hwnd, hinst, "STATIC", "VRAM:", SS_NOPREFIX, 0, 238, 282, 44, 18, 0, ui.font_bold);
+                make_child(
+                    hwnd, hinst, "COMBOBOX", "",
+                    WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
+                    284, 278, 186, 220, ID_CB_VRAM_TIER, ui.font_regular,
+                );
+                make_child(hwnd, hinst, "STATIC", "Res:", SS_NOPREFIX, 0, 482, 282, 34, 18, 0, ui.font_bold);
+                make_child(
+                    hwnd, hinst, "COMBOBOX", "",
+                    WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
+                    518, 278, 226, 220, ID_CB_RES, ui.font_regular,
+                );
+                make_child(
+                    hwnd, hinst, "BUTTON", "4K Output Test",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                    18, 306, 134, 22, ID_CHK_4K_TEST, ui.font_bold,
+                );
+                make_child(
+                    hwnd, hinst, "BUTTON", "Disable safeguards",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                    162, 306, 150, 22, ID_CHK_UNSAFE, ui.font_regular,
+                );
+                make_child(
+                    hwnd, hinst, "BUTTON", "Keep existing settings.ini (upgrade runtime only)",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                    322, 306, 420, 22, ID_CHK_KEEP_SETTINGS, ui.font_regular,
+                );
+                inst_sync(hwnd, ui, true);
 
                 // Shortcuts
                 let chk_d = make_child(
@@ -1550,7 +1736,21 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
         }
         WM_COMMAND => {
             let id = (w_param & 0xFFFF) as i32;
+            let notify = ((w_param >> 16) & 0xFFFF) as u32;
+            if notify == CBN_SELCHANGE {
+                if let Some(ui) = UI.get()
+                    && matches!(id, ID_CB_RAM_TIER | ID_CB_VRAM_TIER | ID_CB_RES)
+                {
+                    inst_sync(hwnd, ui, false);
+                }
+                return 0;
+            }
             match id {
+                ID_CHK_4K_TEST | ID_CHK_UNSAFE | ID_CHK_KEEP_SETTINGS => {
+                    if let Some(ui) = UI.get() {
+                        inst_sync(hwnd, ui, false);
+                    }
+                }
                 ID_BTN_BROWSE_INSTALL => {
                     if let Some(p) = browse_folder(hwnd, "Select TEQUILA installation folder") {
                         set_control_text(hwnd, ID_EDIT_INSTALL, &p.to_string_lossy());
@@ -1571,9 +1771,27 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         return 0;
                     }
                     let game_text = get_control_text(hwnd, ID_EDIT_GAME);
-                    let combo = unsafe { GetDlgItem(hwnd, ID_COMBO_PRESET) };
-                    let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) } as usize;
-                    let preset = PresetId::ALL.get(sel).copied().unwrap_or(ui.recommended_preset);
+                    let safeguards_on = !inst_is_checked(hwnd, ID_CHK_UNSAFE);
+                    let four_k_test = inst_is_checked(hwnd, ID_CHK_4K_TEST);
+                    let keep_existing = inst_is_checked(hwnd, ID_CHK_KEEP_SETTINGS);
+                    let caps = caps_from_hw(&ui.hw);
+                    let ram_key = inst_read_combo(hwnd, ID_CB_RAM_TIER, &inst_ram_items(&caps, safeguards_on));
+                    let vram_key = inst_read_combo(hwnd, ID_CB_VRAM_TIER, &inst_vram_items(&caps, safeguards_on));
+                    let ram_tier = safeguards::RamTier::from_key(&ram_key)
+                        .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
+                    let vram_tier = safeguards::VramTier::from_key(&vram_key)
+                        .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
+                    let res_str = inst_read_combo(hwnd, ID_CB_RES, &inst_res_items(&caps, vram_tier, safeguards_on, four_k_test));
+                    let res_tier = safeguards::ResolutionTier::parse_resolution(&res_str)
+                        .unwrap_or(safeguards::ResolutionTier::P1080);
+                    let plan = safeguards::derive_plan(&caps, ram_tier, vram_tier, res_tier, four_k_test);
+                    let preset = if keep_existing {
+                        PresetId::KeepExisting
+                    } else if four_k_test {
+                        PresetId::Quality4K
+                    } else {
+                        ui.recommended_preset
+                    };
                     let desktop = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_DESKTOP), BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
                     let start_menu = unsafe { SendMessageW(GetDlgItem(hwnd, ID_CHK_STARTMENU), BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
                     let apply_nv = if ui.hw.gpu.vendor.is_nvidia() {
@@ -1605,6 +1823,29 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
                     match perform_install(&cfg) {
                         Ok(summary) => {
+                            if !keep_existing {
+                                let opts_file = cfg.install_dir.join("runner").join("options.ini");
+                                let settings_file = cfg.install_dir.join("runner").join("data").join("7952987A").join("settings.ini");
+                                let _ = upsert_option_key(&opts_file, "configured", "1");
+                                let _ = upsert_option_key(&opts_file, "safeguards", if safeguards_on { "on" } else { "off" });
+                                let _ = upsert_option_key(&opts_file, "four_k_output_test", if four_k_test { "on" } else { "off" });
+                                let _ = upsert_option_key(&opts_file, "ram_tier", ram_tier.key());
+                                let _ = upsert_option_key(&opts_file, "vram_tier", vram_tier.key());
+                                let _ = upsert_option_key(&opts_file, "console", plan.console);
+                                let _ = upsert_option_key(&opts_file, "uma_mode", plan.uma_mode);
+                                let _ = upsert_option_key(&opts_file, "card_budget", &if plan.card_budget_mb == 0 { "default".to_owned() } else { plan.card_budget_mb.to_string() });
+                                let _ = upsert_option_key(&opts_file, "stream_budget", &if plan.stream_budget_mb == 0 { "default".to_owned() } else { plan.stream_budget_mb.to_string() });
+                                let _ = upsert_option_key(&opts_file, "ram_budget", &if plan.ram_budget_mb == 0 { "default".to_owned() } else { plan.ram_budget_mb.to_string() });
+                                let _ = upsert_option_key(&opts_file, "kept_mips_mb", &if plan.kept_mips_mb == 0 { "default".to_owned() } else { plan.kept_mips_mb.to_string() });
+                                let _ = upsert_option_key(&opts_file, "alias_share", plan.alias_share);
+                                let _ = upsert_option_key(&opts_file, "drawn_cap", &plan.drawn_cap.to_string());
+                                let _ = upsert_option_key(&opts_file, "purge_dxil", plan.purge_dxil);
+                                let _ = upsert_option_key(&settings_file, "resolution", plan.resolution.resolution_str());
+                                let _ = upsert_option_key(&settings_file, "upscaler_mode", plan.upscaler_mode);
+                                if four_k_test {
+                                    let _ = upsert_option_key(&settings_file, "frame_generation", "off");
+                                }
+                            }
                             let full = format!("Installation complete!\r\n\r\n{summary}");
                             set_control_text(hwnd, ID_EDIT_LOG, &full);
                             unsafe {
