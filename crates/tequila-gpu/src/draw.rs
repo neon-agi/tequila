@@ -3279,6 +3279,11 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
+            if list.is_mesh_bound() {
+                if let Some(rr) = list.leave_mesh() {
+                    self.sync_after_mesh_rest(rr);
+                }
+            }
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
             for &h in &self.heaps {
@@ -3298,6 +3303,14 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
+        if (compute || !p.mesh || self.host_pipeline != p.pso.as_raw() as usize)
+            && list.is_mesh_bound()
+        {
+            if let Some(rr) = list.leave_mesh() {
+                crate::mesh_rest::note_guarded();
+                self.sync_after_mesh_rest(rr);
+            }
+        }
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -3316,10 +3329,15 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            if p.mesh {
+                list.note_mesh_bound(root);
+            }
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
+        } else if p.mesh && list.is_mesh_bound() && crate::mesh_rest::run() {
+            crate::mesh_rest::note_kept();
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -5060,6 +5078,17 @@ impl State {
         out
     }
 
+    pub(crate) fn sync_after_mesh_rest(&mut self, root_replaced: bool) {
+        self.host_pipeline = 0;
+        if root_replaced {
+            self.host_roots[0] = 0;
+        }
+    }
+
+    pub(crate) fn would_keep_mesh(&self, list: &HostList) -> bool {
+        list.is_mesh_bound() && crate::mesh_rest::run()
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -5092,6 +5121,14 @@ impl State {
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    if crate::mesh_rest::rest_direct()
+                        || crate::mesh_rest::fenced()
+                        || !crate::mesh_rest::run()
+                    {
+                        if let Some(rr) = list.leave_mesh() {
+                            self.sync_after_mesh_rest(rr);
+                        }
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -6914,6 +6951,15 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
+            if kind == MESH
+                && (crate::mesh_rest::rest_direct()
+                    || crate::mesh_rest::fenced()
+                    || !crate::mesh_rest::run())
+            {
+                if let Some(rr) = list.leave_mesh() {
+                    self.sync_after_mesh_rest(rr);
+                }
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true

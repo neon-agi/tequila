@@ -2732,6 +2732,13 @@ pub(crate) struct HostList {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// Barrier entries carried over from earlier cut parts of the same title
+    /// list so `layout_of_now` sees them without double-applying them on submit.
+    prior_entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// Whether a mesh pipeline is currently bound on this host list (Intel `mesh_rest`).
+    mesh_bound: std::sync::atomic::AtomicBool,
+    /// Raw pointer to the graphics root signature bound alongside the mesh pipeline.
+    mesh_root: std::sync::atomic::AtomicUsize,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -7482,6 +7489,9 @@ impl Host {
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                prior_entries: Mutex::default(),
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_root: std::sync::atomic::AtomicUsize::new(0),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -11652,6 +11662,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.leave_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -11784,6 +11795,9 @@ impl HostList {
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.prior_entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mesh_bound.store(false, Ordering::Relaxed);
+        self.mesh_root.store(0, Ordering::Relaxed);
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -11956,6 +11970,42 @@ impl HostList {
         self.layout_of_now(copy, 0)
     }
 
+    /// Notes that a mesh pipeline is now bound on this list (`mesh_rest`).
+    pub(crate) fn note_mesh_bound(&self, root: usize) {
+        if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+            self.mesh_root.store(root, Ordering::Relaxed);
+            self.mesh_bound.store(true, Ordering::Relaxed);
+            crate::mesh_rest::note_mesh_bind();
+        }
+    }
+
+    /// Whether a mesh pipeline is currently bound on this list.
+    #[inline]
+    pub(crate) fn is_mesh_bound(&self) -> bool {
+        self.mesh_bound.load(Ordering::Relaxed)
+    }
+
+    /// Binds the rest pipeline on Intel if a mesh pipeline is currently bound.
+    /// Returns `Some(true)` if the graphics root signature was replaced.
+    pub(crate) fn leave_mesh(&self) -> Option<bool> {
+        if !self.mesh_bound.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        let root = self.mesh_root.swap(0, Ordering::Relaxed);
+        let replaced = crate::mesh_rest::record(&self.list, root, false);
+        crate::mesh_rest::fence(&self.list);
+        replaced
+    }
+
+    /// Carries this list's barrier entries (prior + own) into `next.prior_entries`
+    /// across a cut part boundary without mutating `next.entries`.
+    pub(crate) fn carry_entries_to(&self, next: &HostList) {
+        let mut dst = next.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
+        dst.clear();
+        dst.extend(self.prior_entries.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+        dst.extend(self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    }
+
     /// The host layout of flattened subresource `subresource` of `copy` at
     /// this point of the list's recording: the submitted layout with this
     /// list's own barrier entries covering `subresource` applied in order.
@@ -11966,8 +12016,9 @@ impl HostList {
     ) -> Option<u32> {
         let initial = copy.layout_of(subresource)?;
         let shape = copy.shape();
+        let prior = self.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+        let relevant = prior.iter().chain(entries.iter()).filter_map(|(held, sub, stated)| {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
@@ -15025,6 +15076,7 @@ impl Meter {
             }
             crate::made::log(frames);
             crate::allocators::log(frames);
+            crate::mesh_rest::line(frames);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);

@@ -21,6 +21,7 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod amdgen;
+mod mesh_rest;
 mod askwhy;
 mod texheap;
 mod barriers;

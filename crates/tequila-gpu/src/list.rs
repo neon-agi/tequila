@@ -131,6 +131,201 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Accumulated command units toward the 64 KiB Intel Battlemage list cut.
+    cut_units: u32,
+}
+
+const INTEL_LIST_CUT_MAX: u32 = 192;
+const INTEL_REPLAY_OVERHEAD: u32 = 8;
+const BARRIER_MAX_UNITS: u32 = 64;
+
+fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
+    let clamp_intel = is_intel && !is_xe_hpg;
+    match asked.map(str::trim) {
+        Some(v) => {
+            let asked = v.parse::<u32>().unwrap_or(0);
+            if clamp_intel && asked > INTEL_LIST_CUT_MAX {
+                INTEL_LIST_CUT_MAX
+            } else {
+                asked
+            }
+        }
+        None if clamp_intel => INTEL_LIST_CUT_MAX,
+        None => 0,
+    }
+}
+
+fn list_cut() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = list_cut_for(
+            std::env::var("TEQUILA_LIST_CUT").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
+        if limit > 0 {
+            tracing::info!(
+                limit,
+                effective = effective_cut_limit(limit, crate::host::is_intel()),
+                mesh_kept = crate::mesh_rest::kept_units(),
+                "command lists: 64 KiB list cut active (TEQUILA_LIST_CUT)"
+            );
+        }
+        limit
+    })
+}
+
+fn list_cut_mesh() -> u32 {
+    static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UNITS.get_or_init(|| {
+        std::env::var("TEQUILA_LIST_CUT_MESH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(16, |u| u.clamp(4, 256))
+    })
+}
+
+fn effective_cut_limit(limit: u32, is_intel: bool) -> u32 {
+    if limit == 0 {
+        return 0;
+    }
+    if is_intel {
+        limit.saturating_sub((limit / 8).max(1).min(limit - 1))
+    } else {
+        limit
+    }
+}
+
+fn replay_overhead_units(is_intel: bool) -> u32 {
+    if is_intel { INTEL_REPLAY_OVERHEAD } else { 0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutDecision {
+    Keep(u32),
+    Cut { next_units: u32 },
+}
+
+fn decide_cut(current: u32, add: u32, limit: u32, is_intel: bool) -> CutDecision {
+    let eff = effective_cut_limit(limit, is_intel);
+    if eff == 0 {
+        return CutDecision::Keep(current.saturating_add(add));
+    }
+    let next = current.saturating_add(add);
+    if next < eff {
+        CutDecision::Keep(next)
+    } else {
+        CutDecision::Cut {
+            next_units: replay_overhead_units(is_intel).saturating_add(add),
+        }
+    }
+}
+
+fn decide_cut_before_mesh(current: u32, mesh_units: u32, limit: u32, is_intel: bool) -> bool {
+    let eff = effective_cut_limit(limit, is_intel);
+    eff > 0 && current.saturating_add(mesh_units) >= eff
+}
+
+fn leave_mesh_guard(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let Some(host) = list.host.as_ref() else {
+        return;
+    };
+    if !host.is_mesh_bound() {
+        return;
+    }
+    if let Some(rr) = host.leave_mesh() {
+        crate::mesh_rest::note_guarded();
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_after_mesh_rest(rr);
+    }
+}
+
+fn cut_long_list(list: &mut List, after_units: u32) {
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    let is_intel = crate::host::is_intel();
+    if current.untouched() && !(list.cut_units != 0 && is_intel) {
+        list.cut_units = after_units;
+        return;
+    }
+    let alloc_kind = current.alloc_kind();
+    let Some(fresh) = fresh_list(alloc_kind) else {
+        list.cut_units = list.cut_units.saturating_add(after_units);
+        return;
+    };
+    let open = crate::query::hand_over(current);
+    current.close();
+    current.carry_entries_to(&fresh);
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+        crate::query::take_over(host, open);
+    }
+    list.cut_units = replay_overhead_units(is_intel).saturating_add(after_units);
+}
+
+fn charge_list(this: This, units: u32, force_cut: bool) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if force_cut {
+        cut_long_list(list, units);
+        return;
+    }
+    match decide_cut(list.cut_units, units, limit, crate::host::is_intel()) {
+        CutDecision::Keep(next) => list.cut_units = next,
+        CutDecision::Cut { .. } => cut_long_list(list, units),
+    }
+}
+
+fn maybe_cut_before_mesh(this: This) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let mesh_units = match list.host.as_ref() {
+        Some(host)
+            if list
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .would_keep_mesh(host) =>
+        {
+            crate::mesh_rest::kept_units()
+        }
+        _ => list_cut_mesh(),
+    };
+    if decide_cut_before_mesh(list.cut_units, mesh_units, limit, crate::host::is_intel()) {
+        cut_long_list(list, 0);
+    }
+}
+
+fn charge_mesh_list(this: This, kept: bool) {
+    let units = if kept {
+        crate::mesh_rest::kept_units()
+    } else {
+        list_cut_mesh()
+    };
+    charge_list(this, units, false);
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -639,6 +834,7 @@ fn cut(this: This, wait: ValueWait) {
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.close();
+    current.carry_entries_to(&fresh);
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(parts = list.earlier.len() + 2, "command lists: a list is cut at a wait for a memory value");
@@ -655,6 +851,7 @@ fn cut(this: This, wait: ValueWait) {
             .replay(host);
         crate::query::take_over(host, open);
     }
+    list.cut_units = replay_overhead_units(crate::host::is_intel());
 }
 
 /// Per-host-queue memory words that value waits have named ([`end_at_write`]):
@@ -748,6 +945,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let open = crate::query::hand_over(current);
     current.end_at_write();
     current.close();
+    current.carry_entries_to(&fresh);
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(
@@ -768,6 +966,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             .replay(host);
         crate::query::take_over(host, open);
     }
+    list.cut_units = replay_overhead_units(crate::host::is_intel());
     write(WRITE_ENDED);
 }
 
@@ -895,6 +1094,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
+        list.cut_units = 0;
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = states.pop().unwrap_or_default();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
@@ -1011,6 +1211,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
+        list.cut_units = 0;
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = states.pop().unwrap_or_default();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
@@ -1137,6 +1338,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        cut_units: 0,
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1198,6 +1400,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        list.cut_units = 0;
     }
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -1292,6 +1495,10 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = tequila_tracy::zone_fine!("list: barrier");
+    leave_mesh_guard(this);
+    if count > 0 {
+        charge_list(this, count.clamp(1, BARRIER_MAX_UNITS), false);
+    }
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1461,6 +1668,8 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = tequila_tracy::zone_fine!("list: copy buffer region");
+    leave_mesh_guard(this);
+    charge_list(this, 1, false);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1487,6 +1696,8 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = tequila_tracy::zone_fine!("list: copy resource");
+    leave_mesh_guard(this);
+    charge_list(this, 1, false);
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1546,6 +1757,8 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = tequila_tracy::zone_fine!("list: copy texture region");
+    leave_mesh_guard(this);
+    charge_list(this, 1, false);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1921,6 +2134,8 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = tequila_tracy::zone_fine!("list: resolve");
+    leave_mesh_guard(this);
+    charge_list(this, 1, false);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1990,6 +2205,8 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = tequila_tracy::zone_fine!("list: clear");
+    leave_mesh_guard(this);
+    charge_list(this, 1, false);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -2040,6 +2257,8 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = tequila_tracy::zone_fine!("list: clear");
+    leave_mesh_guard(this);
+    charge_list(this, 1, false);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -2085,6 +2304,8 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = tequila_tracy::zone_fine!("list: copy memory");
+    leave_mesh_guard(this);
+    charge_list(this, 2, false);
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2163,6 +2384,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    charge_list(this, 2, false);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2197,6 +2419,7 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _zone = tequila_tracy::zone_fine!("list: resolve queries");
+    leave_mesh_guard(this);
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2545,6 +2768,7 @@ mod state {
     ) {
         let _zone = tequila_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::charge_list(this, 4, false);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2552,11 +2776,15 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = tequila_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        super::leave_mesh_guard(this);
+        super::charge_list(this, 4, false);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        super::leave_mesh_guard(this);
+        super::charge_list(this, 4, false);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2568,7 +2796,13 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::maybe_cut_before_mesh(this);
+        let mut kept = false;
+        with_state(this, |list, s| {
+            kept = s.would_keep_mesh(list);
+            s.dispatch_mesh(list, x);
+        });
+        super::charge_mesh_list(this, kept);
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2587,7 +2821,13 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::maybe_cut_before_mesh(this);
+        let mut kept = false;
+        with_state(this, |list, s| {
+            kept = s.would_keep_mesh(list);
+            s.dispatch_mesh(list, x);
+        });
+        super::charge_mesh_list(this, kept);
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2599,6 +2839,7 @@ mod state {
     ) {
         let _zone = tequila_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::charge_list(this, 4, false);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2643,13 +2884,22 @@ extern "system" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        if kind == MESH {
+            maybe_cut_before_mesh(this);
+        }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
+        if kind == MESH {
+            charge_list(this, list_cut_mesh(), false);
+        } else {
+            charge_list(this, 4, false);
+        }
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -2828,6 +3078,11 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = tequila_tracy::zone_fine!("list: barrier groups");
+    leave_mesh_guard(this);
+    let isolate = count > BARRIER_MAX_UNITS;
+    if count > 0 {
+        charge_list(this, count.clamp(1, BARRIER_MAX_UNITS), isolate);
+    }
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     if count > 0 {
@@ -2841,6 +3096,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         if _orders {
             crate::barriers::title_ordered_indirect(list);
         }
+    }
+    if isolate {
+        charge_list(this, 0, true);
     }
 }
 
@@ -3152,5 +3410,29 @@ mod tests {
             let mut s = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             *s = saved;
         }
+    }
+
+    #[test]
+    fn list_cut_defaults_and_clamps_for_battlemage() {
+        assert_eq!(list_cut_for(None, true, false), INTEL_LIST_CUT_MAX);
+        assert_eq!(list_cut_for(None, true, true), 0);
+        assert_eq!(list_cut_for(None, false, false), 0);
+        assert_eq!(list_cut_for(Some("500"), true, false), INTEL_LIST_CUT_MAX);
+        assert_eq!(list_cut_for(Some("96"), true, false), 96);
+        assert_eq!(list_cut_for(Some("256"), false, false), 256);
+    }
+
+    #[test]
+    fn effective_limit_and_cut_decisions_leave_intel_safety_margin() {
+        assert_eq!(effective_cut_limit(0, true), 0);
+        assert_eq!(effective_cut_limit(192, true), 168);
+        assert_eq!(effective_cut_limit(192, false), 192);
+        assert_eq!(decide_cut(160, 4, 192, true), CutDecision::Keep(164));
+        assert_eq!(
+            decide_cut(164, 4, 192, true),
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 4 }
+        );
+        assert!(!decide_cut_before_mesh(150, 16, 192, true));
+        assert!(decide_cut_before_mesh(152, 16, 192, true));
     }
 }
