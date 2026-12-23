@@ -48,7 +48,7 @@ r39.5s key press ENTER 200
 r41.0s key press DOWN 180
 r42.0s key press ENTER 200
 
-# Step 9-10: Starting Credits -> Long press Enter for 5.5s to skip into prison scene
+# Step 9-10: Opening sequence -> Long press Enter for 5.5s to skip into active world
 r47.0s mark CREDITS_START
 r53.0s key press ENTER 5500
 
@@ -80,6 +80,6 @@ w85.0s key up SHIFT
 w86.0s mark BENCH_END
 w88.0s quit
 
-# Fallback exit if credits/intro never crosses 500 draws/frame
+# Fallback exit if intro never crosses 500 draws/frame
 r360.0s mark BENCH_TIMEOUT_END
 r362.0s quit

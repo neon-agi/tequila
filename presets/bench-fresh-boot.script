@@ -51,14 +51,14 @@ r39.5s key press ENTER 200
 r41.0s key press DOWN 180
 r42.0s key press ENTER 200
 
-# Step 9-10: Starting Credits -> Long press Enter for 5.5s to skip into prison scene
+# Step 9-10: Opening sequence -> Long press Enter for 5.5s to skip into active world
 r47.0s mark CREDITS_START
 r53.0s key press ENTER 5500
 
 # Wait 15 s after entering active world (draws/frame >= 500) for load/opening cinematic to finish
 w15.0s mark BENCH_START
 
-# 300 s on-foot figure-8 / square movement loop (NO LT/aim) to stay inside dense downtown.
+# 300 s on-foot figure-8 / square movement loop (NO LT/aim) to stay inside the active scene area.
 # Uses left stick forward + sprint (A) plus keyboard W + SHIFT fallback.
 w15.0s loop 300s every 60s {
     0.0s  stick l 0.0 1.0
@@ -85,6 +85,6 @@ w315.0s key up SHIFT
 w316.0s mark BENCH_END
 w318.0s quit
 
-# Fallback exit if credits/intro never crosses 500 draws/frame
+# Fallback exit if intro never crosses 500 draws/frame
 r580.0s mark BENCH_TIMEOUT_END
 r582.0s quit

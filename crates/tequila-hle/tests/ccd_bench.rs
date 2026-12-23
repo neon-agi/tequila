@@ -128,7 +128,7 @@ fn b2_simulated_frame_recording_ccd0_vs_cross_ccd() {
     let ccd1_mask = domains[1].1;
     let all_mask = ccd0_mask | ccd1_mask;
 
-    // Simulate GTA VI's 5 parallel command-recording threads + 1 frame/submit thread:
+    // Simulate the title's 5 parallel command-recording threads + 1 frame/submit thread:
     // Each "frame", the 5 recording threads read a shared 16 MiB scene/state buffer (fits in one 32 MiB L3!)
     // and write command packets into shared per-worker rings, then signal an atomic barrier so the
     // frame thread immediately consumes all 5 command lists.

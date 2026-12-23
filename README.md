@@ -128,8 +128,8 @@ Launch via **`benchmark.exe`**, **`launch.exe --benchmark`**, or the in-game **`
 - **Bundled PresentMon `2.6.0`:** automatically writes a shareable **4K report submission pack** (summary markdown, trimmed PresentMon CSV, and HUD proof PNG) to `runner\bench\reports\`.
 
 ```powershell
-.\benchmark.exe                          # 5-minute (300 s) looped downtown benchmark (4K default on >=8 GB GPUs)
-.\benchmark.exe --full                   # Force full 5-minute (300 s) looped downtown route
+.\benchmark.exe                          # 5-minute (300 s) looped world benchmark (4K default on >=8 GB GPUs)
+.\benchmark.exe --full                   # Force full 5-minute (300 s) looped world route
 .\benchmark.exe --quick                  # Fast 70 s quick looped run (default for A/B & suites)
 .\benchmark.exe --current-res            # Benchmark your currently saved GameSetup resolution
 .\benchmark.exe --4k                     # 4K Output Test (3840x2160 Quality, Series X, WDDM memory safeguards ON; 300 s full default)

@@ -156,7 +156,7 @@ pub(crate) fn opt_gpu_pacer() -> bool {
         let on = std::env::var_os("TEQUILA_OPT_GPU_PACER")
             .and_then(|v| v.to_str().map(str::trim).map(str::to_owned))
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
-        tracing::info!(on, "perf: PengVIn-style adaptive title-frame GPU pacer (auto-off with FG / Anti-Lag 2) (TEQUILA_OPT_GPU_PACER)");
+        tracing::info!(on, "perf: adaptive title-frame GPU pacer (auto-off with FG / Anti-Lag 2) (TEQUILA_OPT_GPU_PACER)");
         on
     })
 }

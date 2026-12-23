@@ -709,7 +709,7 @@ fn print_missing_golden_guide(has_live_saves: bool) {
     println!("|                  NO GOLDEN SAVE SNAPSHOT FOUND                         |");
     println!("+------------------------------------------------------------------------+");
     println!("| A golden save lets benchmark.exe skip the intro/setup and run clean,   |");
-    println!("| repeatable 5-minute (300s) looped downtown benchmarks (~6 min total).  |");
+    println!("| repeatable 5-minute (300s) looped world benchmarks (~6 min total).     |");
     println!("|                                                                        |");
     println!("| HOW TO CREATE YOUR OWN GOLDEN SAVE (3 steps):                          |");
     println!("|   1. Run launch.exe, finish initial setup & load into your scene.      |");
@@ -1877,7 +1877,7 @@ fn parse_run_log(
     }
     let low_draw_note = if low_draw_windows > 0 {
         format!(
-            "WARN: {low_draw_windows}/{n} windows ({low_draw_stretches} stretch(es), longest {longest_stretch}) dropped below 2000 or <50% of median draws (min={draws_min}, med={draws_med}) -- route may have left dense downtown"
+            "WARN: {low_draw_windows}/{n} windows ({low_draw_stretches} stretch(es), longest {longest_stretch}) dropped below 2000 or <50% of median draws (min={draws_min}, med={draws_med}) -- route may have left the active high-density area"
         )
     } else {
         String::new()

@@ -254,7 +254,7 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     //
     // Apply even pacing to any blocking frame-event wait (`ORIGIN` or `FLIP`),
-    // not only `ORIGIN`: GTA VI polls `ORIGIN` (`timeout_ms = 0` +
+    // not only `ORIGIN`: the title polls `ORIGIN` (`timeout_ms = 0` +
     // `TOKEN_ON_TIMEOUT`) and paces on its blocking pre-Present `FLIP` wait.
     let even = even_pacing() && limit >= interval;
     if even {
@@ -332,7 +332,7 @@ pub(crate) extern "system" fn statistics(
 }
 
 // ------------------------------------------------------------ Adaptive Title-Frame GPU Pacer
-// Pure-D3D12 PengVIn-style alternative to AMD Anti-Lag 2: sleeps briefly at the
+// Pure-D3D12 adaptive alternative to AMD Anti-Lag 2: sleeps briefly at the
 // start of `ingame_ticking` (never inside `Present`) when the GPU already has a
 // frame in flight, keeping GPU queue lead short without starving 1440p or calling
 // `amdxc64` Anti-Lag 2 APIs.

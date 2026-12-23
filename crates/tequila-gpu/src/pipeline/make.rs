@@ -1738,7 +1738,7 @@ fn worker_count() -> usize {
         None => (logical * 3 / 4).clamp(2, 24),
     };
     // On AMD the default is at most 8: the driver's compiler (amdxc64) crashes under parallel
-    // load (gamingwithhomie/tequila #208, v1.1.12-amd); TEQUILA_PRELOAD_THREADS still wins.
+    // load; TEQUILA_PRELOAD_THREADS still wins.
     let workers = if env_val.is_none() && tequila_shader::emit::host_is_amd_now() { workers.min(8) } else { workers };
     tracing::info!(workers, "host pipeline workers: started");
     workers
@@ -1893,13 +1893,12 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
 /// (page fault, 0x887A0006): every GPU crash record with breadcrumbs from an
 /// RX 9000 card that stopped at one of two programs stopped at this one or at
-/// [`AMD_MESH_ASKED`] (tequila #65 on an RX 9060 XT, play logs 18 and 20 at the
-/// gun shop; wizardslop #10, the zoom-in at the bachelor party). Left out by
+/// [`AMD_MESH_ASKED`] (observed on RX 9060 XT in indoor and cutscene scenes). Left out by
 /// default on an RX 9000 card ([`amd_leave_out`]).
 const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
 
-/// The other mesh program such records stopped at (tequila #68 on an RX 9070 XT,
-/// play log 17). Fewer reports: left out only when `TEQUILA_AMD_LEAVE_OUT` names it.
+/// The other mesh program such records stopped at (observed on RX 9070 XT).
+/// Fewer reports: left out only when `TEQUILA_AMD_LEAVE_OUT` names it.
 const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
 
 /// Whether an AMD card's PCI device id is an RX 9000 card (RDNA 4: Navi 48

@@ -17,7 +17,7 @@ r7.0s  key press ENTER 200
 # Wait 15 s after entering active world (draws/frame >= 500) for load/opening cinematic to finish
 w15.0s mark BENCH_START
 
-# 300 s on-foot figure-8 / square movement loop (NO LT/aim) to stay inside dense downtown.
+# 300 s on-foot figure-8 / square movement loop (NO LT/aim) to stay inside the active scene area.
 # Uses left stick forward + sprint (A) plus keyboard W + SHIFT fallback.
 w15.0s loop 300s every 60s {
     0.0s  stick l 0.0 1.0

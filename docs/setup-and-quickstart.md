@@ -108,33 +108,3 @@ Whenever you:
 
 > [!IMPORTANT]
 > If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Tequila\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
-
----
-
-## 5. Using `tequila` Inside AmericasLauncher (Optional)
-
-Tequila does not require an external launcher, but if you want to build and launch this fork from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
-
-1. Close **AmericasLauncher**.
-2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
-3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
-   ```json
-   {
-     "id": "tequila",
-     "name": "Tequila (Enhanced)",
-     "gitUrl": "https://github.com/gamingwithhomie/tequila.git",
-     "dependencies": [
-       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
-       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
-       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
-     ],
-     "buildCommands": [
-       "cargo build --release -p tequila"
-     ],
-     "exe": "target\\release\\tequila.exe",
-     "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "Community Enhanced Tequila fork.",
-     "recommended": {}
-   }
-   ```
-4. Note that when launching outside `Tequila\bin\`, you must also point `TEQUILA_SHADER_REPLACE`, `TEQUILA_DLSS_PATH`, and `TEQUILA_FSR_PATH` to the folders from the Tequila runtime package.

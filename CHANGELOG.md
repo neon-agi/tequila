@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Installer, Portable ZIP & Source Build Parity (`launcher/main.rs`, `tools/make-portable.ps1`, `presets/options.ini`, `README.md`):**
   - First launch of portable ZIP or source builds (no `configured = 1` stamp in `runner\options.ini`) now auto-detects hardware and writes the exact same safe RAM/VRAM/Resolution `options.ini` & `settings.ini` combo as `TEQUILA-Setup.exe`.
   - Added `tools/make-portable.ps1` to assemble matching self-contained portable folders directly from source (only the optional golden save remains installer-exclusive).
-- **5-Minute Looped Downtown Benchmark & Script Engine (`script.rs`, `benchmark/main.rs`, `presets/bench-*.script`):**
+- **5-Minute Looped Benchmark & Script Engine (`script.rs`, `benchmark/main.rs`, `presets/bench-*.script`):**
   - Added `<when> loop <total>s [every <cycle>s] { ... }` block expansion to the input script engine with strict syntax and anchor validation.
   - Updated default benchmark scripts to wait 15 s in-world (`draws/frame >= 500`) then run a 300 s symmetric figure-8 on-foot movement loop (`stick l` + sprint `A`, `W`+`SHIFT` fallback, slow right-stick turns, no LT/aim), added `--quick` (70 s, default for `--ab-ace` / `--ab-fence` / `--suite`) and `--full` (300 s, default for `--single` & `--4k`), raised default post-ready watchdogs to `600s` (full) / `240s` (quick), wired `--4k` to the **`4K OUTPUT TEST`** safeguarded profile, and added draw-drop stretch warnings in reports and `history.jsonl`.
 
@@ -213,7 +213,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **GPU-Completion Present Pacing (`TEQUILA_OPT_PACE_PRESENT=1` in `host.rs` & `perf_flags.rs`):** After submitting 100% of Frame `N`'s scene command lists and back-buffer copy (`Host::execute_own`), waits on `LINE_LANDED` for Frame `N-1`'s present flight (`older_flown`) to land before calling `swap_chain.Present` — cutting `3k–5.5k` median jitter `-51%` (`4.79 -> 2.34 ms`) and tightening p99 `-6` to `-9 ms` across driving buckets with zero GPU starvation.
 
 ### Fixed
-- **Blocking `FLIP` Even-Pacing (`frame.rs`):** Extended `even_pacing` (enabled by default with `TEQUILA_OPT_PACE_PRESENT`, per-event-kind `LAST_BEGIN` anchors) to pace GTA VI's blocking pre-Present `FLIP` wait (`kind == 2`) in addition to `ORIGIN`.
+- **Blocking `FLIP` Even-Pacing (`frame.rs`):** Extended `even_pacing` (enabled by default with `TEQUILA_OPT_PACE_PRESENT`, per-event-kind `LAST_BEGIN` anchors) to pace the title's blocking pre-Present `FLIP` wait (`kind == 2`) in addition to `ORIGIN`.
 
 ## [v2.10.0] – 2026-12-11
 
@@ -254,19 +254,19 @@ Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader
   probably the green water and lights) (5d7f95f).
 - RX 6000: compute 3e28ebd6128bd351 (first-cutscene crash) has its heap indices marked non-uniform,
   on by default on RX 6000; `TEQUILA_HEAP_NONUNIFORM` / `heap_nonuniform` to change the list (39da78c).
-- A second descriptor heap keeps its table until the GPU has run the list (22dd01b, from
-  gamingwithhomie/tequila a3eef66).
-- Unfilled indirect draw and mesh records run empty; direct mesh dispatches are capped (e670613,
-  from gamingwithhomie/tequila 037e2b7).
-- Boat mission: no hang after the binoculars scene (a128ae1, from gamingwithhomie/tequila PR #103).
-- Pipeline wait no longer drops one-time colour-table and skin draws (fea84bb, from
-  gamingwithhomie/tequila c048b3a, #335).
+- A second descriptor heap keeps its table until the GPU has run the list (22dd01b).
+  
+- Unfilled indirect draw and mesh records run empty; direct mesh dispatches are capped (e670613).
+  
+- Cutscene sequence: no hang after camera transition (a128ae1).
+- Pipeline wait no longer drops one-time colour-table and skin draws (fea84bb).
+  
 - The device-removed data is logged before a crash stops the game (464871e).
 
 ### Added
-- First-person view: F7 or the F10 menu (1337ebc, from gamingwithhomie/tequila PR #86).
-- Frame generation without the HUD in the generated frames (d2a20de, from gamingwithhomie/tequila
-  PR #84); off by default in the package (`fg_hudless`) after a crash report (#56).
+- First-person view: F7 or the F10 menu (1337ebc).
+- Frame generation without the HUD in the generated frames (d2a20de); off by default in the package (`fg_hudless`) after a crash report.
+  
 - `TEQUILA_DSP_GAIN` and `TEQUILA_DSP_CONVOLVE=0` against crackling sound (e49298a).
 - Package: launcher options Pipeline wait, CPU cores, Shader compile threads; `options.ini` keys
   `pipeline_wait`, `cpu_cores`, `compile_threads`, `heap_nonuniform`, `fg_hudless`, `leave_out`.
@@ -275,15 +275,15 @@ Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader
 
 Back to the base that worked: **2026.12.05-amd-3 with the RX 6000 fix of test build 3**. amd-4 and
 amd-4.1 (upstream v1.1.0 merged) left characters drawn as their hair alone for some players and are
-withdrawn; their changes come back one at a time once that is found. Built on gamingwithhomie/tequila
-v1.0.10.
+withdrawn; their changes come back one at a time once that is found.
+
 
 ### Fixed
 - **AMD Radeon RX 6000 (RDNA 2) crash** ("device removed", exit -2005270523) a few seconds after
   entering the world: descriptor heap indices are read as one value for the wave before their handle
   is made (`heap_first_lane`, `TEQUILA_HEAP_FIRST_LANE`). On by default on RX 6000 (AMD cards without
   byte offset views); `on` in `options.ini` (or the launcher) also on other AMD cards, which helped an
-  RX 9000 that crashed at the gun shop. Found and measured on an RX 6750 XT by a tester.
+  RX 9000 that crashed in an indoor scene. Found and measured on an RX 6750 XT by a tester.
 
 ### Added
 - **Launcher** (`launcher.cmd`): a window to pick the console, frame rate, the AMD crash fix, mouse and
@@ -304,7 +304,7 @@ Same `tequila.exe` as 2026.12.05-amd-2; the package changes.
 
 ## [2026.12.05-amd-2] – 2026-12-05
 
-Based on gamingwithhomie/tequila up to **v1.0.10**.
+
 
 ### Added
   the mouse turns the camera 1:1 instead of emulating the right stick; mouse buttons follow the seat
@@ -314,13 +314,13 @@ Based on gamingwithhomie/tequila up to **v1.0.10**.
   Alt+Enter still switches.
 - **FSR frame generation version** can be pinned: `fsr_fg_version = 3.1 | 4.0` in `options.ini`
   (`TEQUILA_FSR_FG_VERSION`). A pin the runtime refuses falls back to its own pick.
-- **`TEQUILA_FSR_VERSION=3`** pins the FSR upscaler to 3.1.6 (from gamingwithhomie's `amd-test`).
+- **`TEQUILA_FSR_VERSION=3`** pins the FSR upscaler to 3.1.6.
 - The pipeline progress panel says that you can continue once the pipelines are compiled.
 
 ### Changed
 - **English is the default language.** The OS language only when asked for (`TEQUILA_LANGUAGE=auto`);
   any language can still be picked in F10.
-- Merged gamingwithhomie/tequila v1.0.7 to v1.0.10: water surface mosaic fix, letterbox/pillarbox on
+- Included water surface mosaic fix, letterbox/pillarbox on
   16:10, 21:9 and 32:9 monitors, faster pipeline prewarm, indexed DirectStorage checks, phone call
   audio, custom resolution fix, 7 UI languages, smoother built-in mouse look, stable shader cache keys
   across line endings.
@@ -332,7 +332,7 @@ Based on gamingwithhomie/tequila up to **v1.0.10**.
   translated before stays as it was.
 - Four replacement shaders made for 32-lane waves declare `WaveSize(32)`, so an AMD card runs them as
   NVIDIA does.
-- **BVH builder atomic UAV fences** on AMD (`TEQUILA_BVH_FENCES=0|1` overrides; from gamingwithhomie's
+- **BVH builder atomic UAV fences** on AMD (`TEQUILA_BVH_FENCES=0|1` overrides).
 
 ### Notes
 - Use the **complete ZIP**: `bin\tequila.exe` belongs to the `bin\shader-replace` of the same package.
@@ -343,7 +343,7 @@ Based on gamingwithhomie/tequila up to **v1.0.10**.
 
 ## [2026.12.05-amd-fix] – 2026-12-05
 
-Based on gamingwithhomie/tequila `1c2a608` with its changes up to `d5656ef3`.
+
 
 ### Fixed (AMD Radeon)
 - **Black picture:** the descriptor heap is 1,000,000 views on every card, as on NVIDIA. On AMD it was

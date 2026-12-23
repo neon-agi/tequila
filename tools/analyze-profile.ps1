@@ -17,7 +17,7 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\analyze-profile.ps1
-  powershell -ExecutionPolicy Bypass -File tools\analyze-profile.ps1 -PresentMon D:\caps\pmcap-tequila.exe.csv -Out D:\Games\GTA6\docs\run.md
+  powershell -ExecutionPolicy Bypass -File tools\analyze-profile.ps1 -PresentMon D:\caps\pmcap-tequila.exe.csv -Out D:\bench\run.md
 #>
 [CmdletBinding()]
 param(
