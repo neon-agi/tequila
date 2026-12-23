@@ -2,6 +2,22 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.2.0 — TEQUILA] - 2026-12-23
+
+### Added & Fixed
+- **Intel Arc / Battlemage Runtime Stability Fixes (Zero Shader-Cache Invalidation):**
+  - Added runtime-only Intel fixes gated behind `is_intel()`: split `is_intel_vendor()` / `is_intel()` / `is_intel_xe_hpg()`, `host::retire()` for unused PSOs, no-op blend state for non-integer `RenderTargetWriteMask == 0`, `ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK)`, `keep_command_memory` (`TEQUILA_COMMAND_MEMORY`), per-list command allocators (`TEQUILA_ALLOCATOR_PER_LIST`, default ON on Battlemage Xe2), RAM-scaled IGC compile gate (`3`/`4`/`6` concurrent PSOs + pause when free RAM `< 2.5 GiB`), `mesh_rest` PSO guard + 64 KiB `list_cut` (`TEQUILA_LIST_CUT`), and live F10 VRAM telemetry.
+- **Cross-Hardware VRAM & RAM Safeguards, Live Watchdog & Interactive Setup UI (`tools/safeguards.rs`, `tools/hw_detect.rs`, `apps/tequila/src/run.rs`, `cardmem.rs`, `mips.rs`, `overlay.rs`, `gamesetup/main.rs`, `installer/main.rs`, `settings/menu.rs`):**
+  - Added shared zero-dependency rules engine (`tools/safeguards.rs`) compiled into `tequila.exe`, `launch.exe`, `GameSetup.exe`, `TEQUILA-Setup.exe`, and `benchmark.exe`, using live DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` WDDM budgets minus safety reserve.
+  - Added non-blocking startup clamp in `tequila.exe` (works even on direct CLI launches without `launch.exe`) with a 10 s bottom-center HUD notice (`Place::Notice`), plus a live VRAM/RAM watchdog (`WatchdogState`) that steps down `kept_mips` and `texture_drop` automatically under sustained memory pressure.
+  - Replaced flat preset lists in `GameSetup.exe` and `TEQUILA-Setup.exe` with interactive **RAM + VRAM + Resolution** 3-dropdown combos, live vendor/compatibility filtering (upscalers, FSR versions, FG, Anti-Lag 2, Reflex), read-only auto Advanced limits, **`4K Output Test`** checkbox (fixed `3840x2160` Quality / Series X with WDDM memory safeguards ON and HUD badge), and bottom **Disable safeguards (unlock all)** override; mirrored safeguard caps in the in-game `F10` menu.
+- **Installer, Portable ZIP & Source Build Parity (`launcher/main.rs`, `tools/make-portable.ps1`, `presets/options.ini`, `README.md`):**
+  - First launch of portable ZIP or source builds (no `configured = 1` stamp in `runner\options.ini`) now auto-detects hardware and writes the exact same safe RAM/VRAM/Resolution `options.ini` & `settings.ini` combo as `TEQUILA-Setup.exe`.
+  - Added `tools/make-portable.ps1` to assemble matching self-contained portable folders directly from source (only the optional golden save remains installer-exclusive).
+- **5-Minute Looped Downtown Benchmark & Script Engine (`script.rs`, `benchmark/main.rs`, `presets/bench-*.script`):**
+  - Added `<when> loop <total>s [every <cycle>s] { ... }` block expansion to the input script engine with strict syntax and anchor validation.
+  - Updated default benchmark scripts to wait 15 s in-world (`draws/frame >= 500`) then run a 300 s symmetric figure-8 on-foot movement loop (`stick l` + sprint `A`, `W`+`SHIFT` fallback, slow right-stick turns, no LT/aim), added `--quick` (70 s, default for `--ab-ace` / `--ab-fence` / `--suite`) and `--full` (300 s, default for `--single` & `--4k`), raised default post-ready watchdogs to `600s` (full) / `240s` (quick), wired `--4k` to the **`4K OUTPUT TEST`** safeguarded profile, and added draw-drop stretch warnings in reports and `history.jsonl`.
+
 ## [v3.1.2 — TEQUILA] - 2026-12-23
 
 ### Fixed

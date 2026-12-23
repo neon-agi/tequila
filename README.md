@@ -4,7 +4,7 @@
 
 > **Disclaimer:** this repository, its installer and its releases contain **no third-party application files, code or copyrighted assets**. You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`).
 
-**[⬇ Download v3.1.2](https://github.com/neon-agi/tequila/releases)**: standalone installer (**`TEQUILA-v3.1.2-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.1.2-portable-windows-x64.zip`**).
+**[⬇ Download v3.2.0](https://github.com/neon-agi/tequila/releases)**: standalone installer (**`TEQUILA-v3.2.0-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.2.0-portable-windows-x64.zip`**).
 
 **Contents:** [Quick start](#quick-start) · [Supported hardware](#supported-hardware) · [Benchmarks](#benchmarks) · [Automated benchmarking](#automated-benchmarking) · [Hotkeys & configuration](#hotkeys--configuration)
 
@@ -26,12 +26,12 @@
 | **Drivers** | AMD Adrenalin **26.11+**, current NVIDIA Game Ready, or current Intel Arc driver |
 
 **Installer (recommended):**
-1. Download and run **`TEQUILA-v3.1.2-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases).
+1. Download and run **`TEQUILA-v3.2.0-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases).
 2. It detects your GPU/CPU, links your game folder without copying (`runner\game_dir.txt`), preserves existing saves and warm shader caches on upgrades, and offers the optional NVIDIA 2 GB Shader Heap Profile.
 3. Launch via **`launch.exe`** (or **Save & Launch** in `GameSetup.exe`).
 
 **Portable ZIP:**
-1. Extract **`TEQUILA-v3.1.2-portable-windows-x64.zip`** (e.g. `D:\Games\TEQUILA\`).
+1. Extract **`TEQUILA-v3.2.0-portable-windows-x64.zip`** (e.g. `D:\Games\TEQUILA\`).
 2. Run **`GameSetup.exe`**, select your game folder and preset, then start **`launch.exe`**.
 
 > **First launch:** shaders compile once (~10–25 min, progress on screen). Subsequent launches boot in ~8 seconds.
@@ -41,10 +41,10 @@
 
 ```powershell
 # Print detected GPU, CPU topology, DXR/EB status, and recommended preset
-.\TEQUILA-v3.1.2-Setup.exe --probe
+.\TEQUILA-v3.2.0-Setup.exe --probe
 
 # Unattended install with auto preset and optional NVIDIA 2 GB shader heap profile
-.\TEQUILA-v3.1.2-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
+.\TEQUILA-v3.2.0-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
 ```
 
 Valid `--preset` values: `auto`, `uma-auto`, `6gb`, `8gb`, `8gb-quality`, `12gb`, `16gb`, `4k`, `keep`.
@@ -128,9 +128,11 @@ Launch via **`benchmark.exe`**, **`launch.exe --benchmark`**, or the in-game **`
 - **Bundled PresentMon `2.6.0`:** automatically writes a shareable **4K report submission pack** (summary markdown, trimmed PresentMon CSV, and HUD proof PNG) to `runner\bench\reports\`.
 
 ```powershell
-.\benchmark.exe                          # 4K Quality lossless benchmark (70 s capture, default on >=8 GB GPUs)
+.\benchmark.exe                          # 5-minute (300 s) looped downtown benchmark (4K default on >=8 GB GPUs)
+.\benchmark.exe --full                   # Force full 5-minute (300 s) looped downtown route
+.\benchmark.exe --quick                  # Fast 70 s quick looped run (default for A/B & suites)
 .\benchmark.exe --current-res            # Benchmark your currently saved GameSetup resolution
-.\benchmark.exe --4k                     # Explicitly force 4K Quality (3840x2160, RT=on, FG=off)
+.\benchmark.exe --4k                     # 4K Output Test (3840x2160 Quality, Series X, WDDM memory safeguards ON; 300 s full default)
 .\benchmark.exe --save-golden default    # Snapshot your latest save into runner\bench\golden\default\
 .\benchmark.exe --fresh-boot             # Force a fresh boot without saves
 .\benchmark.exe --history                # View benchmark history ledger
@@ -220,7 +222,7 @@ rustc @flags installer\main.rs   -o target\installer\TEQUILA-Setup.exe
 powershell -ExecutionPolicy Bypass -File .\tools\make-portable.ps1
 
 # 4. Package installer, portable ZIP & SHA-256 checksums
-powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.1.2
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.2.0
 ```
 
 **Parity:** The installer, portable ZIP, and source builds share the same hardware detection, VRAM/RAM safeguard engine, and first-run auto-configuration (only the optional golden save is embedded in `Setup.exe`).
@@ -229,8 +231,6 @@ powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3
 
 ---
 
-## Credits & license
+## License
 
-- Engine, shader overrides, benchmarking suite, overlay, launcher, and installer: **[neon-agi/tequila](https://github.com/neon-agi/tequila)**.
-- Inspired by compatibility layers such as [Proton](https://github.com/ValveSoftware/Proton) and [FEX](https://github.com/FEX-Emu/FEX).
-- Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
