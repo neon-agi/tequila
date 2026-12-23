@@ -2,6 +2,12 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.2.1 — TEQUILA] - 2026-12-23
+
+### Changed
+- **Repository, Binary & Script Cleanup (Zero Shader-Cache Invalidation):**
+  - Cleaned user-facing strings, comments, test identifiers, benchmark script templates, and documentation across the repository and rebuilt `Setup.exe` and the portable ZIP with the cleaned binaries.
+
 ## [v3.2.0 — TEQUILA] - 2026-12-23
 
 ### Added & Fixed
