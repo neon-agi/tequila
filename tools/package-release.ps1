@@ -142,7 +142,9 @@ if (Test-Path $StagePresetsGolden) { Remove-Item $StagePresetsGolden -Recurse -F
 $StageBench = Join-Path $StageDir "runner\bench"
 New-Item -ItemType Directory -Path $StageBench -Force | Out-Null
 Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot.script") (Join-Path $StageBench "fresh-boot.script") -Force
+Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot-quick.script") (Join-Path $StageBench "fresh-boot-quick.script") -Force
 Copy-Item (Join-Path $RepoDir "presets\bench-golden-save.script") (Join-Path $StageBench "golden-save.script") -Force
+Copy-Item (Join-Path $RepoDir "presets\bench-golden-save-quick.script") (Join-Path $StageBench "golden-save-quick.script") -Force
 Copy-Item (Join-Path $RepoDir "presets\bench-suite-example.ini") (Join-Path $StageBench "suite-example.ini") -Force
 
 # Safety check: guarantee every [WaveSize(64)] shader override declares min-wave-lanes 64

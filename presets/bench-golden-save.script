@@ -1,9 +1,10 @@
-# TEQUILA Golden Save Benchmark Script
+# TEQUILA Golden Save Benchmark Script (Full 5-minute / 300 s run)
 #
 # Use with:
-#   benchmark.exe --save-golden boat-run     (freezes current runner\data\ saves once)
-#   benchmark.exe --golden boat-run          (benchmarks against a fresh copy every run)
-#   benchmark.exe --golden boat-run --ab-ace (A/B suite on the exact same save!)
+#   benchmark.exe --save-golden default          (freezes current runner\data\ saves once)
+#   benchmark.exe --golden default               (300 s measured run against a fresh copy)
+#   benchmark.exe --golden default --quick       (70 s quick A/B run)
+#   benchmark.exe --golden default --ab-ace      (A/B suite on the exact same save!)
 #
 # Timing prefixes:
 #   r<secs>s  = seconds AFTER post-preload input unlocks (holding_input=false && frame>=10)
@@ -13,15 +14,36 @@
 r2.0s  key press ENTER 200
 r7.0s  key press ENTER 200
 
-# Automated In-World Measurement Window (anchors automatically once draws/frame >= 500)
-w5.0s  mark BENCH_START
-w5.0s  stick r 0.35 0.0
-w30.0s stick r -0.35 0.0
-w55.0s stick r 0.25 0.0
-w68.0s stick r 0.0 0.0
-w75.0s mark BENCH_END
-w77.0s quit
+# Wait 15 s after entering active world (draws/frame >= 500) for load/opening cinematic to finish
+w15.0s mark BENCH_START
+
+# 300 s on-foot figure-8 / square movement loop (NO LT/aim) to stay inside dense downtown.
+# Uses left stick forward + sprint (A) plus keyboard W + SHIFT fallback.
+w15.0s loop 300s every 60s {
+    0.0s  stick l 0.0 1.0
+    0.0s  down A
+    0.0s  key down W
+    0.0s  key down SHIFT
+    0.0s  stick r 0.0 0.0
+    6.0s  stick r 0.42 0.0
+    12.0s stick r 0.0 0.0
+    18.0s stick r 0.42 0.0
+    24.0s stick r 0.0 0.0
+    30.0s stick r -0.42 0.0
+    36.0s stick r 0.0 0.0
+    42.0s stick r -0.42 0.0
+    48.0s stick r 0.25 0.0
+    54.0s stick r -0.25 0.0
+}
+
+w315.0s stick l 0.0 0.0
+w315.0s stick r 0.0 0.0
+w315.0s up A
+w315.0s key up W
+w315.0s key up SHIFT
+w316.0s mark BENCH_END
+w318.0s quit
 
 # Fallback exit if the golden save never crosses 500 draws/frame (generous for cold first-run map load)
-r360.0s mark BENCH_TIMEOUT_END
-r362.0s quit
+r580.0s mark BENCH_TIMEOUT_END
+r582.0s quit

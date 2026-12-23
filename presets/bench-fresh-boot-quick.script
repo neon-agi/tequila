@@ -1,0 +1,85 @@
+# TEQUILA Automated Fresh-Game Benchmark Script (Quick 70 s run)
+#
+# Timing prefixes:
+#   r<secs>s  = seconds AFTER post-preload input unlocks (holding_input=false && frame>=10)
+#   w<secs>s  = seconds AFTER entering active world (draws/frame >= 500)
+#   <secs>s   = seconds since process start
+#   f<frame>  = frame count
+
+# Step 1: Account Picker Screen -> Enter (game logo follows)
+r2.0s  key press ENTER 200
+
+# Step 2: Navigation Experience Screen -> Right Arrow, Enter
+r10.0s key press RIGHT 180
+r11.0s key press ENTER 200
+
+# Step 3: UI Text Size Screen -> Enter
+r13.0s key press ENTER 200
+
+# Step 4: Subtitle Screen -> Right Arrow, Enter
+r15.0s key press RIGHT 180
+r16.0s key press ENTER 200
+
+# Step 5: Brightness Screen -> Right Arrow 10 times, Enter
+r18.00s key press RIGHT 120
+r18.35s key press RIGHT 120
+r18.70s key press RIGHT 120
+r19.05s key press RIGHT 120
+r19.40s key press RIGHT 120
+r19.75s key press RIGHT 120
+r20.10s key press RIGHT 120
+r20.45s key press RIGHT 120
+r20.80s key press RIGHT 120
+r21.15s key press RIGHT 120
+r22.20s key press ENTER 200
+
+# Step 6: Finish Setup Screen -> Enter
+r24.2s key press ENTER 200
+
+# Step 7: Legal Notice Screen -> Down, wait >5s countdown, Down again (focus resets to top), Enter
+r26.5s key press DOWN 180
+r33.5s key press DOWN 180
+r34.5s key press ENTER 200
+
+# Step 8: Legal Terms & Policies Screen -> Enter, Down, Enter, Down, Enter
+r37.0s key press ENTER 200
+r38.5s key press DOWN 180
+r39.5s key press ENTER 200
+r41.0s key press DOWN 180
+r42.0s key press ENTER 200
+
+# Step 9-10: Starting Credits -> Long press Enter for 5.5s to skip into prison scene
+r47.0s mark CREDITS_START
+r53.0s key press ENTER 5500
+
+# Wait 15 s after entering active world (draws/frame >= 500) for load/opening cinematic to finish
+w15.0s mark BENCH_START
+
+# 70 s on-foot figure-8 / square movement loop (NO LT/aim) scaled to 35 s cycle.
+# Uses left stick forward + sprint (A) plus keyboard W + SHIFT fallback.
+w15.0s loop 70s every 35s {
+    0.0s  stick l 0.0 1.0
+    0.0s  down A
+    0.0s  key down W
+    0.0s  key down SHIFT
+    0.0s  stick r 0.0 0.0
+    4.0s  stick r 0.42 0.0
+    9.0s  stick r 0.0 0.0
+    13.0s stick r 0.42 0.0
+    18.0s stick r 0.0 0.0
+    21.0s stick r -0.42 0.0
+    26.0s stick r 0.0 0.0
+    30.0s stick r -0.42 0.0
+}
+
+w85.0s stick l 0.0 0.0
+w85.0s stick r 0.0 0.0
+w85.0s up A
+w85.0s key up W
+w85.0s key up SHIFT
+w86.0s mark BENCH_END
+w88.0s quit
+
+# Fallback exit if credits/intro never crosses 500 draws/frame
+r360.0s mark BENCH_TIMEOUT_END
+r362.0s quit

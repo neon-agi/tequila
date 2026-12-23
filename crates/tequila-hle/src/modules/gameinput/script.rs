@@ -19,6 +19,19 @@
 //!         key down <KEY> | key up <KEY>
 //!         mark <label...>         emit === BENCHMARK MARKER #N (<label>) ===
 //!         quit                    cleanly shut down and exit(0)
+//!
+//! Block loops (time anchors `<s>s`, `r<s>s`, or `w<s>s` only):
+//!
+//! ```text
+//! <when> loop <total>s [every <cycle>s] {
+//!     <offset>s <what>
+//!     ...
+//! }
+//! ```
+//!
+//! Repeats the relative `<offset>s <what>` lines inside `{ ... }` starting at
+//! `<when>` for `<total>` seconds (strictly `< total`), every `<cycle>` seconds
+//! (or using the body's maximum offset when `every` is omitted).
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
@@ -144,6 +157,24 @@ fn parse_secs(raw: &str, label: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("bad time `{label}`"))
 }
 
+fn parse_positive_secs(raw: &str, label: &str) -> Result<Duration, String> {
+    let trimmed = raw.strip_suffix('s').unwrap_or(raw);
+    let dur = parse_secs(trimmed, label)?;
+    if dur.is_zero() {
+        return Err(format!("loop duration `{label}` must be > 0"));
+    }
+    Ok(dur)
+}
+
+fn when_plus(anchor: When, offset: Duration) -> Result<When, String> {
+    match anchor {
+        When::Seconds(base) => Ok(When::Seconds(base.saturating_add(offset))),
+        When::ReadySeconds(base) => Ok(When::ReadySeconds(base.saturating_add(offset))),
+        When::WorldSeconds(base) => Ok(When::WorldSeconds(base.saturating_add(offset))),
+        When::Frame(_) => Err("loop requires a time anchor (<s>s, r<s>s, or w<s>s)".into()),
+    }
+}
+
 fn when(word: &str) -> Result<When, String> {
     if let Some(frame) = word.strip_prefix('f') {
         frame
@@ -224,18 +255,136 @@ fn what(words: &[&str]) -> Result<What, String> {
     })
 }
 
+struct LoopBlock {
+    start_line: usize,
+    anchor: When,
+    total: Duration,
+    explicit_cycle: Option<Duration>,
+    body: Vec<(Duration, What)>,
+}
+
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
 /// A UTF-8 byte order mark before the first line is skipped.
 fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
+    let mut active_loop: Option<LoopBlock> = None;
     for (i, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
+        let line_no = i + 1;
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
+
+        if let Some(mut blk) = active_loop.take() {
+            if words == ["}"] {
+                if blk.body.is_empty() {
+                    return Err((blk.start_line, "empty loop block".into()));
+                }
+                let cycle = match blk.explicit_cycle {
+                    Some(c) => c,
+                    None => {
+                        let max_off = blk
+                            .body
+                            .iter()
+                            .map(|(o, _)| *o)
+                            .max()
+                            .unwrap_or(Duration::ZERO);
+                        if max_off.is_zero() {
+                            return Err((
+                                blk.start_line,
+                                "loop needs `every <cycle>s` or steps with positive offset".into(),
+                            ));
+                        }
+                        max_off
+                    }
+                };
+                let mut cycle_start = Duration::ZERO;
+                while cycle_start < blk.total {
+                    for (offset, step_what) in &blk.body {
+                        let rel = cycle_start.saturating_add(*offset);
+                        if rel < blk.total {
+                            let w = when_plus(blk.anchor, rel).map_err(|e| (blk.start_line, e))?;
+                            steps.push(Step {
+                                when: w,
+                                what: step_what.clone(),
+                            });
+                        }
+                    }
+                    cycle_start = cycle_start.saturating_add(cycle);
+                }
+                continue;
+            }
+            if words.contains(&"{") || words.contains(&"loop") {
+                return Err((line_no, "nested loop blocks are not supported".into()));
+            }
+            let offset = first
+                .strip_suffix('s')
+                .filter(|s| !s.starts_with(['r', 'w', 'f']))
+                .ok_or_else(|| {
+                    (
+                        line_no,
+                        format!("loop step offset `{first}` must be relative `<secs>s`"),
+                    )
+                })
+                .and_then(|s| parse_secs(s, first).map_err(|e| (line_no, e)))?;
+            if let Some(c) = blk.explicit_cycle
+                && offset >= c
+            {
+                return Err((
+                    line_no,
+                    format!(
+                        "loop step offset `{first}` must be less than cycle {:.3}s",
+                        c.as_secs_f64()
+                    ),
+                ));
+            }
+            let step_what = what(rest).map_err(|e| (line_no, e))?;
+            blk.body.push((offset, step_what));
+            active_loop = Some(blk);
+            continue;
+        }
+
+        if words == ["}"] {
+            return Err((line_no, "unexpected `}` outside loop block".into()));
+        }
+
+        match words.as_slice() {
+            [anchor_tok, "loop", total_tok, "{"] => {
+                let anchor = when(anchor_tok).map_err(|e| (line_no, e))?;
+                when_plus(anchor, Duration::ZERO).map_err(|e| (line_no, e))?;
+                let total = parse_positive_secs(total_tok, total_tok).map_err(|e| (line_no, e))?;
+                active_loop = Some(LoopBlock {
+                    start_line: line_no,
+                    anchor,
+                    total,
+                    explicit_cycle: None,
+                    body: Vec::new(),
+                });
+                continue;
+            }
+            [anchor_tok, "loop", total_tok, "every", cycle_tok, "{"] => {
+                let anchor = when(anchor_tok).map_err(|e| (line_no, e))?;
+                when_plus(anchor, Duration::ZERO).map_err(|e| (line_no, e))?;
+                let total = parse_positive_secs(total_tok, total_tok).map_err(|e| (line_no, e))?;
+                let cycle = parse_positive_secs(cycle_tok, cycle_tok).map_err(|e| (line_no, e))?;
+                active_loop = Some(LoopBlock {
+                    start_line: line_no,
+                    anchor,
+                    total,
+                    explicit_cycle: Some(cycle),
+                    body: Vec::new(),
+                });
+                continue;
+            }
+            _ => {}
+        }
+
         let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
-        steps.push(step.map_err(|e| (i + 1, e))?);
+        steps.push(step.map_err(|e| (line_no, e))?);
+    }
+    if let Some(blk) = active_loop {
+        return Err((blk.start_line, "unclosed loop block (missing `}`)".into()));
     }
     Ok(steps)
 }
@@ -276,6 +425,60 @@ w57s quit
         assert_eq!(steps[2].what, What::Mark("BENCH START".to_owned()));
         assert_eq!(steps[3].when, When::WorldSeconds(Duration::from_secs(57)));
         assert_eq!(steps[3].what, What::Quit);
+    }
+
+    #[test]
+    fn loop_every_expands_repeated_cycles_strictly_below_total() {
+        let text = "\
+w15s loop 25s every 10s {
+    0s stick r 0.4 0.0
+    5s stick r -0.4 0.0
+}
+";
+        let steps = parse(text).expect("valid loop script");
+        // Cycles start at 0s, 10s, 20s; 20s+5s == 25s is excluded (strictly < total).
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].when, When::WorldSeconds(Duration::from_secs(15)));
+        assert_eq!(steps[1].when, When::WorldSeconds(Duration::from_secs(20)));
+        assert_eq!(steps[2].when, When::WorldSeconds(Duration::from_secs(25)));
+        assert_eq!(steps[3].when, When::WorldSeconds(Duration::from_secs(30)));
+        assert_eq!(steps[4].when, When::WorldSeconds(Duration::from_secs(35)));
+    }
+
+    #[test]
+    fn loop_without_every_uses_max_offset_as_cycle() {
+        let text = "\
+r10s loop 12s {
+    0s down A
+    4s up A
+}
+";
+        let steps = parse(text).expect("valid implicit-cycle loop");
+        // Cycles at 0s, 4s, 8s; (8s + 4s) == 12s == total -> excluded.
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].when, When::ReadySeconds(Duration::from_secs(10)));
+        assert_eq!(steps[1].when, When::ReadySeconds(Duration::from_secs(14)));
+        assert_eq!(steps[2].when, When::ReadySeconds(Duration::from_secs(14)));
+        assert_eq!(steps[3].when, When::ReadySeconds(Duration::from_secs(18)));
+        assert_eq!(steps[4].when, When::ReadySeconds(Duration::from_secs(18)));
+    }
+
+    #[test]
+    fn loop_rejects_malformed_blocks_and_frame_anchors() {
+        // Unclosed block
+        assert_eq!(parse("w15s loop 10s {\n  0s down A\n").unwrap_err().0, 1);
+        // Stray closing brace
+        assert_eq!(parse("}\n").unwrap_err().0, 1);
+        // Frame anchor disallowed
+        assert_eq!(parse("f10 loop 10s {\n  1s down A\n}\n").unwrap_err().0, 1);
+        // Zero cycle
+        assert_eq!(parse("w1s loop 10s every 0s {\n  0s down A\n}\n").unwrap_err().0, 1);
+        // Body offset >= explicit cycle
+        assert_eq!(parse("w1s loop 10s every 5s {\n  5s down A\n}\n").unwrap_err().0, 2);
+        // Empty block
+        assert_eq!(parse("w1s loop 10s {\n}\n").unwrap_err().0, 1);
+        // Nested loop
+        assert_eq!(parse("w1s loop 10s {\n  0s loop 5s {\n}\n").unwrap_err().0, 2);
     }
 }
 
@@ -649,5 +852,54 @@ mod tests {
         // +2s after world: DOWN fires.
         s.advance_at(t0 + Duration::from_secs(4), 100, false, 1500);
         assert!(s.keys().iter().any(|k| k.virtual_key == 0x28));
+    }
+
+    #[test]
+    fn loop_executes_movement_and_releases_cleanly_in_scripted() {
+        let text = "\
+w15s loop 20s every 10s {
+    0s stick l 0.0 1.0
+    0s down A
+    0s key down W
+    0s key down SHIFT
+    0s stick r 0.0 0.0
+    5s stick r 0.42 0.0
+}
+w35s stick l 0.0 0.0
+w35s stick r 0.0 0.0
+w35s up A
+w35s key up W
+w35s key up SHIFT
+";
+        let t0 = Instant::now();
+        let mut s = scripted(text);
+        // Lock ready + world at t0
+        s.advance_at(t0, 20, false, 1000);
+        assert!(s.world_at.is_some());
+        assert_eq!(s.buttons & A, 0);
+        assert!(s.sticks[0].is_none());
+
+        // At w15s: loop starts, moving forward with sprint + W + SHIFT
+        s.advance_at(t0 + Duration::from_secs(15), 200, false, 1200);
+        assert_eq!(s.sticks[0], Some((0.0, 1.0)));
+        assert_eq!(s.sticks[1], None);
+        assert_eq!(s.buttons & A, A);
+        assert!(s.keys().iter().any(|k| k.virtual_key == b'W'));
+        assert!(s.keys().iter().any(|k| k.virtual_key == 0x10));
+
+        // At w20s: right stick turns
+        s.advance_at(t0 + Duration::from_secs(20), 300, false, 1200);
+        assert_eq!(s.sticks[1], Some((0.42, 0.0)));
+
+        // At w25s: cycle 2 resets right stick to center
+        s.advance_at(t0 + Duration::from_secs(25), 400, false, 1200);
+        assert_eq!(s.sticks[1], None);
+
+        // At w35s: clean release
+        s.advance_at(t0 + Duration::from_secs(35), 500, false, 1200);
+        assert_eq!(s.sticks[0], None);
+        assert_eq!(s.sticks[1], None);
+        assert_eq!(s.buttons & A, 0);
+        assert!(s.keys().is_empty());
     }
 }
