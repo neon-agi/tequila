@@ -4,6 +4,134 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(windows)]
+#[path = "../../../tools/hw_detect.rs"]
+#[allow(dead_code)]
+mod hw_detect;
+
+fn read_ini_key(path: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for raw in text.lines() {
+        let line = raw.split(';').next().unwrap_or("").split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case(key) {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn find_options_ini() -> Option<std::path::PathBuf> {
+    if let Some(p) = tequila_hle::run_info::options_ini() {
+        return Some(p.to_path_buf());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.parent()?.join("options.ini");
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(windows)]
+fn apply_runtime_safeguards(
+    settings_path: &Path,
+    console: Console,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+) -> (Console, Option<u64>, Option<u64>) {
+    use tequila_hle::safeguards;
+
+    let options_ini = find_options_ini();
+    let safeguards_on = match std::env::var("TEQUILA_SAFEGUARDS").ok() {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "disabled"),
+        None => options_ini
+            .as_deref()
+            .and_then(|p| read_ini_key(p, "safeguards"))
+            .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "disabled")),
+    };
+    let four_k_test = std::env::var("TEQUILA_4K_OUTPUT_TEST").ok().is_some_and(|v| v.trim() == "1")
+        || options_ini
+            .as_deref()
+            .and_then(|p| read_ini_key(p, "four_k_output_test"))
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    if four_k_test {
+        // SAFETY: startup before worker threads read the environment.
+        unsafe { std::env::set_var("TEQUILA_4K_OUTPUT_TEST", "1") };
+    }
+    if !safeguards_on {
+        // SAFETY: startup before worker threads read the environment.
+        unsafe { std::env::set_var("TEQUILA_SAFEGUARDS", "off") };
+        println!("safeguards     disabled (safeguards = off)");
+        return (console, stream_budget, card_budget);
+    }
+
+    let hw = hw_detect::detect_hardware();
+    let caps = safeguards::HardwareCaps {
+        is_uma: hw.gpu.is_uma,
+        dedicated_mb: hw.gpu.dedicated_mb,
+        wddm_budget_mb: hw.gpu.wddm_budget_mb,
+        os_ram_mb: hw.os_ram_mb,
+        total_uma_mb: hw.total_uma_mb,
+        is_nvidia_rtx: matches!(hw.gpu.vendor, hw_detect::GpuVendor::Nvidia(_)),
+        is_amd: hw.gpu.vendor.is_amd(),
+        is_rdna4: hw.gpu.vendor.is_rdna4(),
+        is_intel: hw.gpu.vendor.is_intel(),
+    };
+    let requested_res = std::env::var("TEQUILA_RESOLUTION")
+        .ok()
+        .or_else(|| read_ini_key(settings_path, "resolution"))
+        .and_then(|s| safeguards::ResolutionTier::parse_resolution(&s));
+    let kept_mips_mb = std::env::var("TEQUILA_KEPT_MIPS_MB")
+        .ok()
+        .or_else(|| options_ini.as_deref().and_then(|p| read_ini_key(p, "kept_mips_mb")))
+        .and_then(|s| s.trim().parse::<u64>().ok().filter(|&n| n > 0));
+
+    let outcome = safeguards::clamp_runtime_request(
+        &caps,
+        true,
+        four_k_test,
+        safeguards::RuntimeRequest {
+            console_series_s: matches!(console, Console::SeriesS),
+            resolution: requested_res,
+            card_budget_mb: card_budget,
+            stream_budget_mb: stream_budget,
+            kept_mips_mb,
+        },
+    );
+
+    if let Some(max_res) = outcome.max_resolution {
+        // SAFETY: startup before worker threads read the environment.
+        unsafe { std::env::set_var("TEQUILA_SAFEGUARD_MAX_RES", max_res.resolution_str()) };
+    }
+    if let Some(mb) = outcome.kept_mips_mb {
+        if kept_mips_mb.is_some_and(|cur| mb < cur) {
+            // SAFETY: startup before worker threads read the environment.
+            unsafe { std::env::set_var("TEQUILA_KEPT_MIPS_MB", mb.to_string()) };
+        }
+    }
+    if !outcome.adjustments.is_empty() {
+        for adj in &outcome.adjustments {
+            println!("safeguards     adjusted: {adj}");
+            tracing::warn!("safeguards: adjusted {adj}");
+        }
+        let mut lines = outcome.adjustments.clone();
+        lines.push("Set safeguards = off in options.ini to disable.".to_owned());
+        tequila_hle::overlay::show_notice(
+            "SAFEGUARDS ACTIVE",
+            &lines,
+            std::time::Duration::from_secs(10),
+        );
+    }
+
+    let clamped_console = if outcome.console_series_s {
+        Console::SeriesS
+    } else {
+        console
+    };
+    (clamped_console, outcome.stream_budget_mb, outcome.card_budget_mb)
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -114,7 +242,15 @@ pub fn run(
     tequila_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     tequila_hle::modules::files::mount_at('T', &temp);
+    let settings_path = storage.with_file_name("settings.ini");
     tequila_hle::runtime::set_title(tequila_hle::runtime::Title { storage, ..title });
+    #[cfg(windows)]
+    let (console, stream_budget, card_budget) = apply_runtime_safeguards(
+        &settings_path,
+        console,
+        stream_budget,
+        card_budget,
+    );
     tequila_hle::console::set(match console {
         Console::SeriesX => tequila_hle::console::Console::SeriesX,
         Console::SeriesS => tequila_hle::console::Console::SeriesS,

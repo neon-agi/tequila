@@ -788,7 +788,13 @@ pub fn load(path: PathBuf) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         if let Some(value) = o.written() {
-            let (width, height) = size_of(value);
+            let (mut width, mut height) = size_of(value);
+            if let Some((max_w, max_h)) = safeguard_max_resolution()
+                && (width > max_w || height > max_h)
+            {
+                println!("safeguards     clamping output resolution {width}x{height} -> {max_w}x{max_h}");
+                (width, height) = (max_w, max_h);
+            }
             tequila_gpu::set_present_size(width, height);
         }
         let given = match (&o.env, o.running) {
@@ -1058,6 +1064,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     }
 }
 
+fn safeguard_max_resolution() -> Option<(u32, u32)> {
+    let raw = std::env::var("TEQUILA_SAFEGUARD_MAX_RES").ok()?;
+    let tier = tequila_gpu::safeguards::ResolutionTier::parse_resolution(&raw)?;
+    Some(tier.dimensions())
+}
+
 /// Puts an option's value into a settings block; nothing for one of the
 /// layer's own options.
 ///
@@ -1069,7 +1081,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
         match target {
             Target::Field { at, kind } => write(block, at, kind, v),
             Target::OutputSize { width_at, height_at } => {
-                let (w, h) = size_of(v);
+                let (mut w, mut h) = size_of(v);
+                if let Some((max_w, max_h)) = safeguard_max_resolution()
+                    && (w > max_w || h > max_h)
+                {
+                    (w, h) = (max_w, max_h);
+                }
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable

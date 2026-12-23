@@ -64,6 +64,23 @@ pub fn is_benchmark() -> bool {
     *BENCH.get_or_init(|| env_trimmed("TEQUILA_BENCH_MODE") == "1")
 }
 
+/// Whether this launch uses the fixed `4K Output Test` profile (`TEQUILA_4K_OUTPUT_TEST=1`).
+pub fn is_4k_output_test() -> bool {
+    static TEST4K: OnceLock<bool> = OnceLock::new();
+    *TEST4K.get_or_init(|| env_trimmed("TEQUILA_4K_OUTPUT_TEST") == "1")
+}
+
+/// Whether automatic VRAM/RAM safeguards are enabled (`TEQUILA_SAFEGUARDS`, default ON).
+pub fn safeguards_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            env_trimmed("TEQUILA_SAFEGUARDS").to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "disabled"
+        )
+    })
+}
+
 fn flag_on(val: &str) -> bool {
     let v = val.trim();
     v != "0" && !v.eq_ignore_ascii_case("off")
@@ -95,6 +112,9 @@ fn format_summary(workers: &str, ace: &str, fw: &str, prof: &str, dred: &str, be
     }
     if bench {
         parts.push("BENCH".to_owned());
+    }
+    if is_4k_output_test() {
+        parts.push("4K OUTPUT TEST".to_owned());
     }
     parts.join(" | ")
 }

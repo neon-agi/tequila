@@ -150,9 +150,10 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Notice = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Notice];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -197,7 +198,8 @@ pub(crate) fn note_output(width: u32, height: u32) {
     }
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static NOTICE_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -299,8 +301,46 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
+/// Shows a non-blocking timed notice banner at the bottom-center of the screen.
+pub fn show_notice(title: &str, lines: &[String], duration: std::time::Duration) {
+    let mut rows = Vec::with_capacity(lines.len() + 1);
+    rows.push(Row {
+        band: Band::Title,
+        spans: vec![Span { column: 0, text: title.to_owned(), tone: Tone::Fixed }],
+    });
+    for line in lines {
+        rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: line.clone(), tone: Tone::Text }],
+        });
+    }
+    let panel = Panel { columns: 42, rows }.fit(36);
+    *NOTICE_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::time::Instant::now() + duration);
+    put(Place::Notice, panel);
+}
+
+fn expire_notice() {
+    if !SLOTS[Place::Notice as usize].shown.load(Ordering::Acquire) {
+        return;
+    }
+    let expired = {
+        let mut until = NOTICE_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+        if until.is_some_and(|t| std::time::Instant::now() >= t) {
+            *until = None;
+            true
+        } else {
+            false
+        }
+    };
+    if expired {
+        take_away(Place::Notice);
+    }
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
+    expire_notice();
     SHOWN.load(Ordering::Acquire)
 }
 
@@ -1268,7 +1308,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1331,6 +1371,7 @@ mod copy {
         height: u32,
     ) -> Option<PreparedPanels> {
         super::note_output(width, height);
+        super::expire_notice();
         let texel = texel(format)?;
         let mut out = Vec::new();
         for &place in &PLACES {
@@ -1359,7 +1400,7 @@ mod copy {
                         (s > 0).then_some(())?;
                         (raster(panel, Look::menu(s)), 0)
                     }
-                    Place::Corner | Place::Top => {
+                    Place::Corner | Place::Top | Place::Notice => {
                         let look = Look::corner(corner_scale(height));
                         let (w, h) = size(panel, &look);
                         (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1402,6 +1443,7 @@ mod copy {
                 Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
                 Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
                 Place::Top => ((width - f.Width) / 2, inset),
+                Place::Notice => ((width - f.Width) / 2, height.saturating_sub(f.Height + inset)),
             };
             out.push(PanelCopy {
                 slot: Arc::clone(slot),
@@ -1427,6 +1469,7 @@ mod copy {
         height: u32,
     ) -> Option<Vec<Held>> {
         super::note_output(width, height);
+        super::expire_notice();
         let texel = texel(format)?;
         let buffers: Vec<Held> = PLACES
             .iter()
@@ -1471,13 +1514,13 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Notice => {
                     let mut look = Look::corner(corner_scale(height));
                     look.border = true;
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    let alpha = if place == Place::Top {
-                        0.82
+                    let alpha = if matches!(place, Place::Top | Place::Notice) {
+                        0.88
                     } else {
                         (super::panels::opacity() * 0.88).clamp(0.0, 0.94)
                     };
@@ -1547,6 +1590,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Notice => ((width - f.Width) / 2, height.saturating_sub(f.Height + inset)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1606,6 +1650,10 @@ mod copy {
                 }
             }
             Place::Top => (((width - f.Width) / 2, (14 * height).div_ceil(941)), (f.Width, f.Height)),
+            Place::Notice => {
+                let inset = (14 * height).div_ceil(941);
+                (((width - f.Width) / 2, height.saturating_sub(f.Height + inset)), (f.Width, f.Height))
+            }
         };
         super::blend::draw(
             host,

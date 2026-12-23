@@ -107,6 +107,8 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 pub mod run_info;
+#[path = "../../../tools/safeguards.rs"]
+pub mod safeguards;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;

@@ -1699,7 +1699,15 @@ impl Store {
         // `TEQUILA_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
         // free space says (it counts every pool's holes, which a texture of
         // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        let watchdog_cap = {
+            let mb = WATCHDOG_CAP_MB.load(std::sync::atomic::Ordering::Relaxed);
+            (mb != u64::MAX).then_some(mb << 20)
+        };
+        let effective_cap = match (kept_cap(), watchdog_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(cap) = effective_cap {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1739,6 +1747,16 @@ const SMALL_KEPT_MIPS_MB: u64 = 256;
 const DEFAULT_UMA_KEPT_MIPS_MB: u64 = 512;
 const AUTO_32GB_UMA_KEPT_MIPS_MB: u64 = 1536;
 const LARGE_UMA_KEPT_MIPS_MB: u64 = 2048;
+
+static WATCHDOG_CAP_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Dynamically tightens the kept-mip cache ceiling from the live VRAM/RAM watchdog.
+pub(crate) fn set_watchdog_cap_mb(mb: u64) {
+    let prev = WATCHDOG_CAP_MB.fetch_min(mb, std::sync::atomic::Ordering::Relaxed);
+    if mb < prev {
+        tracing::warn!(mb, "kept mip levels: live watchdog lowered cap to {mb} MiB");
+    }
+}
 
 /// `TEQUILA_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set:
 /// - UMA: 2048 MiB on >= 14 GiB L1 carveouts, 1536 MiB on 32+ GB UMA in `UMA Auto Mode`

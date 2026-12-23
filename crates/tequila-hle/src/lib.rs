@@ -64,6 +64,8 @@ pub use tequila_gpu::descriptor::view_slot_freed;
 pub use tequila_gpu::descriptor::view_slot_freeing;
 pub use tequila_gpu::heapfeed;
 pub use tequila_gpu::mips;
+pub use tequila_gpu::overlay;
+pub use tequila_gpu::safeguards;
 pub use tequila_gpu::slotfree;
 #[cfg(feature = "diagnostics")]
 pub use tequila_gpu::tableslots;

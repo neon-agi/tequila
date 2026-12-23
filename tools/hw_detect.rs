@@ -62,6 +62,21 @@ const IID_ID3D12_DEVICE: Guid = Guid {
 };
 
 #[repr(C)]
+struct DxgiQueryVideoMemoryInfo {
+    budget: u64,
+    current_usage: u64,
+    available_for_reservation: u64,
+    current_reservation: u64,
+}
+
+const IID_IDXGI_ADAPTER3: Guid = Guid {
+    data1: 0x6459_67a4,
+    data2: 0x1392,
+    data3: 0x4310,
+    data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+};
+
+#[repr(C)]
 struct DxgiAdapterDesc1 {
     description: [u16; 128],
     vendor_id: u32,
@@ -220,6 +235,7 @@ pub struct GpuInfo {
     pub device_id: u32,
     pub vendor: GpuVendor,
     pub dedicated_mb: u64,
+    pub wddm_budget_mb: u64,
     pub shared_mb: u64,
     pub is_uma: bool,
     pub cache_coherent_uma: bool,
@@ -337,8 +353,11 @@ pub struct HardwareReport {
 
 impl HardwareReport {
     pub fn prefer_series_s(&self) -> bool {
+        if self.os_ram_mb > 0 && self.os_ram_mb < 15_000 {
+            return true;
+        }
         if !self.gpu.is_uma {
-            self.gpu.dedicated_mb > 0 && self.gpu.dedicated_mb < 7_000
+            self.gpu.dedicated_mb > 0 && self.gpu.dedicated_mb < 9_000
         } else {
             self.total_uma_mb > 0 && self.total_uma_mb < 20_000
         }
@@ -770,6 +789,31 @@ fn detect_gpu(os_ram_mb: u64) -> GpuInfo {
                             let name = from_wide_nul(&desc.description);
                             let l1 = (desc.dedicated_video_memory as u64) / (1024 * 1024);
                             let l0 = (desc.shared_system_memory as u64) / (1024 * 1024);
+                            // Query live WDDM local memory budget via IDXGIAdapter3::QueryVideoMemoryInfo (slot 14).
+                            let mut wddm_budget_mb = l1;
+                            let mut a3: *mut c_void = null_mut();
+                            let a_qi: QiFn = std::mem::transmute(*a_vtbl.add(0));
+                            if a_qi(adapter, &IID_IDXGI_ADAPTER3, &mut a3) == S_OK && !a3.is_null() {
+                                type QueryVmemFn = unsafe extern "system" fn(
+                                    *mut c_void,
+                                    u32,
+                                    u32,
+                                    *mut DxgiQueryVideoMemoryInfo,
+                                ) -> Hresult;
+                                let a3_vtbl = *(a3 as *const *const usize);
+                                let qvmem: QueryVmemFn = std::mem::transmute(*a3_vtbl.add(14));
+                                let mut info = DxgiQueryVideoMemoryInfo {
+                                    budget: 0,
+                                    current_usage: 0,
+                                    available_for_reservation: 0,
+                                    current_reservation: 0,
+                                };
+                                if qvmem(a3, 0, 0, &mut info) == S_OK && info.budget > 0 {
+                                    wddm_budget_mb = info.budget / (1024 * 1024);
+                                }
+                                let a3_release: ReleaseFn = std::mem::transmute(*a3_vtbl.add(2));
+                                a3_release(a3);
+                            }
                             let (is_uma, coherent, dxr_11, enhanced_barriers) =
                                 probe_adapter_caps(adapter, l1, l0);
                             let cand = GpuInfo {
@@ -778,6 +822,7 @@ fn detect_gpu(os_ram_mb: u64) -> GpuInfo {
                                 vendor_id: desc.vendor_id,
                                 device_id: desc.device_id,
                                 dedicated_mb: l1,
+                                wddm_budget_mb,
                                 shared_mb: l0,
                                 is_uma,
                                 cache_coherent_uma: coherent,
@@ -813,6 +858,7 @@ fn detect_gpu(os_ram_mb: u64) -> GpuInfo {
         device_id: 0,
         vendor: GpuVendor::Other,
         dedicated_mb: 8192,
+        wddm_budget_mb: 8192,
         shared_mb: 8192,
         is_uma: false,
         cache_coherent_uma: false,
@@ -1032,6 +1078,7 @@ mod tests {
             device_id,
             vendor: classify_gpu(vendor_id, device_id, name),
             dedicated_mb: l1,
+            wddm_budget_mb: l1,
             shared_mb: 16_384,
             is_uma: uma,
             cache_coherent_uma: uma,

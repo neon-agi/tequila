@@ -259,10 +259,105 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    let figs = l.figures;
+    let heaps = l.heaps;
+    if figs.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    drop(l);
+    if let Some(f) = figs {
+        watchdog_tick(f);
+    }
+    (figs, heaps)
+}
+
+#[derive(Default)]
+struct WatchdogState {
+    over_streak: u32,
+    stage: u8,
+    last_check: Option<Instant>,
+    last_action: Option<Instant>,
+}
+
+impl WatchdogState {
+    /// Returns `Some(new_stage)` (1, 2, or 3) when memory pressure persists for
+    /// 3 consecutive checks (~6 s) with a 20 s cooldown between escalations.
+    fn step(&mut self, now: Instant, over_budget: bool) -> Option<u8> {
+        if self.last_check.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+            return None;
+        }
+        self.last_check = Some(now);
+        if !over_budget {
+            self.over_streak = 0;
+            return None;
+        }
+        self.over_streak = self.over_streak.saturating_add(1);
+        if self.over_streak < 3 || self.stage >= 3 {
+            return None;
+        }
+        if self.last_action.is_some_and(|t| now.duration_since(t) < Duration::from_secs(20)) {
+            return None;
+        }
+        self.stage += 1;
+        self.over_streak = 0;
+        self.last_action = Some(now);
+        Some(self.stage)
+    }
+}
+
+fn watchdog_tick(f: Figures) {
+    if !crate::run_info::safeguards_enabled() {
+        return;
+    }
+    static STATE: Mutex<WatchdogState> = Mutex::new(WatchdogState {
+        over_streak: 0,
+        stage: 0,
+        last_check: None,
+        last_action: None,
+    });
+    let vram_over = f.budget > 0 && f.used > f.budget;
+    let ram_over = crate::host::available_physical_ram().is_some_and(|avail| avail < (1024 << 20));
+    let action = {
+        let mut st = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.step(Instant::now(), vram_over || ram_over)
+    };
+    let Some(stage) = action else { return };
+    let reason = if vram_over && ram_over {
+        "VRAM & RAM pressure"
+    } else if vram_over {
+        format_vram_pressure()
+    } else {
+        "low OS RAM (<1 GB free)"
+    };
+    let msg = match stage {
+        1 => {
+            crate::mips::set_watchdog_cap_mb(128);
+            "Lowered kept mip cache to 128 MB".to_owned()
+        }
+        2 => {
+            crate::mips::set_watchdog_cap_mb(0);
+            let next = (texture_drop() + 1).min(MOST_TEXTURE_DROP);
+            ask_texture_drop(next);
+            format!("Cleared mip cache & lowered texture detail (-{next} mip)")
+        }
+        _ => {
+            ask_texture_drop(MOST_TEXTURE_DROP);
+            "Lowered texture detail to minimum (-2 mip)".to_owned()
+        }
+    };
+    tracing::warn!(stage, reason, used_mb = f.used >> 20, budget_mb = f.budget >> 20, "{msg}");
+    crate::overlay::show_notice(
+        "MEMORY SAFEGUARD",
+        &[
+            format!("{reason}: {msg}"),
+            "Set safeguards = off in options.ini to disable.".to_owned(),
+        ],
+        Duration::from_secs(8),
+    );
+}
+
+fn format_vram_pressure() -> &'static str {
+    "VRAM over budget"
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -602,5 +697,26 @@ mod placement_budget_tests {
         // 64 GB or more: 20 GiB floor, or the carve-out when that is larger
         assert_eq!(uma_budget_cap_for(512 * MB, 31_000 * MB, 63_000 * MB, true), 20 * GB);
         assert_eq!(uma_budget_cap_for(32 * GB, 16 * GB, 31 * GB, true), 32 * GB);
+    }
+
+    #[test]
+    fn watchdog_requires_three_ticks_and_respects_cooldown() {
+        let mut st = WatchdogState::default();
+        let t0 = Instant::now();
+        // Transient 2-tick spike must not fire.
+        assert_eq!(st.step(t0, true), None);
+        assert_eq!(st.step(t0 + Duration::from_secs(3), true), None);
+        // Recovery resets streak.
+        assert_eq!(st.step(t0 + Duration::from_secs(6), false), None);
+        // 3 consecutive over-budget ticks fire Stage 1.
+        assert_eq!(st.step(t0 + Duration::from_secs(9), true), None);
+        assert_eq!(st.step(t0 + Duration::from_secs(12), true), None);
+        assert_eq!(st.step(t0 + Duration::from_secs(15), true), Some(1));
+        // Cooldown blocks immediate Stage 2.
+        assert_eq!(st.step(t0 + Duration::from_secs(18), true), None);
+        assert_eq!(st.step(t0 + Duration::from_secs(21), true), None);
+        assert_eq!(st.step(t0 + Duration::from_secs(24), true), None);
+        // After 20s cooldown, fires Stage 2.
+        assert_eq!(st.step(t0 + Duration::from_secs(36), true), Some(2));
     }
 }
