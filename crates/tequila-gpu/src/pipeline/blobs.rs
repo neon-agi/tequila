@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -670,6 +670,76 @@ pub(crate) fn warming_pass_over(name: &str, kind: &str) -> bool {
     false
 }
 
+const IGC_MIN_FREE_BYTES: u64 = 2560 << 20; // 2.5 GiB
+
+/// Leaf concurrency gate for Intel's `igc-default64.dll` PSO compiler.
+static IGC_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn intel_igc_limit_for(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(0..=16) => 3,
+        Some(17..=24) => 4,
+        _ => 6,
+    }
+}
+
+fn intel_igc_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if !crate::host::is_intel() {
+            return 0;
+        }
+        let ram_gib = crate::host::total_physical_ram_gib();
+        let limit = intel_igc_limit_for(ram_gib);
+        tracing::info!(
+            limit,
+            ram_gib = ?ram_gib,
+            min_free_mb = IGC_MIN_FREE_BYTES >> 20,
+            "pipeline blobs: Intel IGC compile gate enabled"
+        );
+        limit
+    })
+}
+
+struct IgcPermit(bool);
+
+impl IgcPermit {
+    fn acquire() -> Self {
+        let foreground = !WARMING.get().0;
+        Self::acquire_with(intel_igc_limit(), foreground, || {
+            crate::host::available_physical_ram()
+                .is_some_and(|avail| avail < IGC_MIN_FREE_BYTES)
+        })
+    }
+
+    fn acquire_with(limit: usize, foreground: bool, memory_short: impl Fn() -> bool) -> Self {
+        if limit == 0 {
+            return Self(false);
+        }
+        let (lock, cvar) = &IGC_GATE;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Forward-progress invariant: background waits on memory pressure only while *active > 0.
+        while *active >= limit || (!foreground && *active > 0 && memory_short()) {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self(true)
+    }
+}
+
+impl Drop for IgcPermit {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let (lock, cvar) = &IGC_GATE;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        drop(active);
+        cvar.notify_all();
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -688,6 +758,7 @@ pub(crate) fn pipeline(
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
+                let _igc = IgcPermit::acquire();
                 let _call = call("load", name);
                 invoke_create(name, kind_name, "load", || create(Some(&blob)))
             };
@@ -735,6 +806,7 @@ pub(crate) fn pipeline(
     };
     let created = Instant::now();
     let pso = {
+        let _igc = IgcPermit::acquire();
         let _call = call("make", name);
         invoke_create(name, kind_name, "make", || create(None))?
     };
@@ -992,5 +1064,26 @@ mod seh_tests {
         assert_eq!(fault.access_kind, 0);
         assert_eq!(fault.access_address, 0x8);
         assert_ne!(fault.address, 0);
+    }
+
+    #[test]
+    fn intel_igc_limit_scales_by_system_ram() {
+        assert_eq!(intel_igc_limit_for(Some(8)), 3);
+        assert_eq!(intel_igc_limit_for(Some(16)), 3);
+        assert_eq!(intel_igc_limit_for(Some(24)), 4);
+        assert_eq!(intel_igc_limit_for(Some(32)), 6);
+        assert_eq!(intel_igc_limit_for(None), 6);
+    }
+
+    #[test]
+    fn igc_permit_noop_when_unlimited_and_makes_progress_under_pressure() {
+        let p = IgcPermit::acquire_with(0, false, || true);
+        assert!(!p.0);
+        drop(p);
+
+        // Even when memory_short() is true, active == 0 must still acquire (no deadlock).
+        let p2 = IgcPermit::acquire_with(3, false, || true);
+        assert!(p2.0);
+        drop(p2);
     }
 }

@@ -129,6 +129,45 @@ impl Lease {
             lock(&self.pooled).recording = false;
         }
     }
+
+    /// Whether this list is still open for recording on its allocator.
+    pub(crate) fn recording(&self) -> bool {
+        self.recording.load(Relaxed)
+    }
+}
+
+/// Allocators kept alive on Intel after their owning thread exits so command
+/// memory is never released while other Intel command lists are in flight.
+static KEPT_ALLOCATORS: Mutex<[Vec<Arc<Pooled>>; 3]> =
+    Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+
+fn keep_intel_allocators() -> bool {
+    crate::host::is_intel() && crate::list::keep_command_memory()
+}
+
+fn per_list_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => is_intel && !is_xe_hpg,
+    }
+}
+
+/// Whether each command list receives an exclusive allocator (`TEQUILA_ALLOCATOR_PER_LIST`,
+/// default on for Intel Arc Battlemage Xe2, off elsewhere).
+pub(crate) fn per_list() -> bool {
+    static PER_LIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PER_LIST.get_or_init(|| {
+        let on = per_list_for(
+            std::env::var("TEQUILA_ALLOCATOR_PER_LIST").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
+        if on {
+            tracing::info!("command allocators: per-list allocator mode active (Intel Battlemage guard)");
+        }
+        on
+    })
 }
 
 impl Drop for Lease {
@@ -153,9 +192,11 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// owning thread's [`Home`] pool, or drops it if that thread has ended.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
-    let Some(home) = pooled.home.upgrade() else {
+    let keep = keep_intel_allocators();
+    let home = pooled.home.upgrade();
+    if home.is_none() && !keep {
         return;
-    };
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -163,7 +204,12 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    home.push(kind, pooled, &FREE_COUNT);
+    if let Some(home) = home {
+        home.push(kind, pooled, &FREE_COUNT);
+    } else {
+        KEPT_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+        FREE_COUNT.fetch_add(1, Relaxed);
+    }
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -254,6 +300,18 @@ mod tests {
         assert_eq!(home.pop(COPY, &free_count), Some("cp"));
         assert_eq!(free_count.load(Relaxed), 0);
     }
+
+    #[test]
+    fn per_list_for_defaults_on_for_battlemage_only() {
+        use super::per_list_for;
+        assert!(per_list_for(None, true, false));
+        assert!(!per_list_for(None, true, true));
+        assert!(!per_list_for(None, false, false));
+        assert!(per_list_for(Some("1"), false, false));
+        assert!(per_list_for(Some("on"), true, true));
+        assert!(!per_list_for(Some("0"), true, false));
+        assert!(!per_list_for(Some("off"), true, false));
+    }
 }
 
 impl Taken {
@@ -277,7 +335,14 @@ impl Drop for Taken {
     fn drop(&mut self) {
         self.let_go();
         if let Some(home) = self.home.take() {
-            drop(home.drain_all(&FREE_COUNT));
+            let drained = home.drain_all(&FREE_COUNT);
+            if keep_intel_allocators() && !drained.is_empty() {
+                let mut kept = KEPT_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner());
+                for p in drained {
+                    kept[p.kind].push(p);
+                    FREE_COUNT.fetch_add(1, Relaxed);
+                }
+            }
         }
     }
 }
@@ -296,31 +361,43 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
-        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
-            let mut taken = taken.borrow_mut();
-            if taken.frame != frame {
-                taken.let_go();
-                taken.frame = frame;
-            }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
-            match found {
-                Some(p) => Ok(p),
-                None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
-                    let p = take(kind, true, Some(&home))?;
-                    claim(&p, frame);
-                    taken.by_kind[kind].push(p.clone());
-                    Ok(p)
+    let pooled = if per_list() {
+        let home = TAKEN
+            .try_with(|taken| {
+                let mut taken = taken.borrow_mut();
+                taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone()
+            })
+            .ok();
+        let p = take(kind, false, home.as_ref())?;
+        claim(&p, frame);
+        p
+    } else {
+        TAKEN
+            .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+                let mut taken = taken.borrow_mut();
+                if taken.frame != frame {
+                    taken.let_go();
+                    taken.frame = frame;
                 }
-            }
-        })
-        .unwrap_or_else(|_| {
-            // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false, None)?;
-            claim(&p, frame);
-            Ok(p)
-        })?;
+                let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+                match found {
+                    Some(p) => Ok(p),
+                    None => {
+                        let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                        let p = take(kind, true, Some(&home))?;
+                        claim(&p, frame);
+                        taken.by_kind[kind].push(p.clone());
+                        Ok(p)
+                    }
+                }
+            })
+            .unwrap_or_else(|_| {
+                // The thread is ending: one allocator for this list alone.
+                let p = take(kind, false, None)?;
+                claim(&p, frame);
+                Ok(p)
+            })?
+    };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
@@ -345,7 +422,17 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept in this thread's [`Home`] pool or made,
 /// taken by a thread (`taken`) or by one list alone.
 fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT));
+    let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT)).or_else(|| {
+        if keep_intel_allocators() {
+            let item = KEPT_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+            if item.is_some() {
+                FREE_COUNT.fetch_sub(1, Relaxed);
+            }
+            item
+        } else {
+            None
+        }
+    });
     let pooled = match kept {
         Some(p) => p,
         None => {

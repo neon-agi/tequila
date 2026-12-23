@@ -164,6 +164,49 @@ pub(crate) fn presented() {
 /// The frame line's figures of its last second, as f32 bits (NaN before the first).
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_FPS_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Snapshot of live runtime telemetry for UI overlays and VRAM guardrails.
+#[derive(Clone, Debug, Default)]
+pub struct LiveTelemetry {
+    pub fps: Option<f64>,
+    pub gpu_busy: Option<f32>,
+    pub vram_used: u64,
+    pub vram_budget: u64,
+    pub shared_used: u64,
+    pub dedicated_bytes: u64,
+    pub adapter_name: Option<String>,
+    pub is_intel: bool,
+}
+
+/// Reads current telemetry without lazily creating a D3D12 host device.
+pub fn live_telemetry() -> LiveTelemetry {
+    let fps_raw = f32::from_bits(LAST_FPS_BITS.load(Ordering::Relaxed));
+    let fps = (!fps_raw.is_nan() && fps_raw > 0.0).then_some(f64::from(fps_raw));
+    let busy_raw = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    let gpu_busy = (!busy_raw.is_nan()).then_some(busy_raw.clamp(0.0, 100.0));
+    let (vram_used, vram_budget, shared_used, dedicated_bytes) = crate::host::host_if_ready()
+        .map(|h| {
+            let ded = h.adapter_memory();
+            match h.video_memory_groups() {
+                Some(g) => (g[0][1], g[0][0], g[1][1], ded),
+                None => (0, 0, 0, ded),
+            }
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let (adapter_name, _) = crate::host::adapter_info();
+    let is_intel = crate::host::is_intel() || crate::host::is_intel_vendor();
+    LiveTelemetry {
+        fps,
+        gpu_busy,
+        vram_used,
+        vram_budget,
+        shared_used,
+        dedicated_bytes,
+        adapter_name,
+        is_intel,
+    }
+}
 
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
@@ -732,7 +775,9 @@ mod sampler {
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let fps_val = n as f32 * 1000.0 / sum;
+                super::LAST_FPS_BITS.store(fps_val.to_bits(), Ordering::Relaxed);
+                let rate = format!("{fps_val:.0}");
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {

@@ -2208,9 +2208,70 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+pub(crate) const INTEL: u32 = 0x8086;
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_DEVICE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ADAPTER_INFO: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+
+fn record_host_device(vendor: u32, device_id: u32) {
+    if vendor != 0 {
+        HOST_VENDOR.store(vendor, Ordering::Relaxed);
+        HOST_DEVICE_ID.store(device_id, Ordering::Relaxed);
+        HOST_IS_AMD.store(vendor == 0x1002, Ordering::Relaxed);
+        HOST_IS_NVIDIA.store(vendor == 0x10de, Ordering::Relaxed);
+        HOST_IS_INTEL.store(vendor == INTEL && !on_wine(), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn host_vendor() -> u32 {
+    HOST_VENDOR.load(Ordering::Relaxed)
+}
+
+pub(crate) fn host_device_id() -> u32 {
+    HOST_DEVICE_ID.load(Ordering::Relaxed)
+}
+
+/// Intel Arc Alchemist (Xe-HPG / DG2, `0x56xx`). Battlemage (Xe2, `0xe2xx`) returns `false`.
+fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && (device_id & 0xff00) == 0x5600
+}
+
+/// Whether the active host D3D12 adapter is an Intel Arc Alchemist (Xe-HPG) GPU on Windows.
+pub(crate) fn is_intel_xe_hpg() -> bool {
+    is_intel() && is_xe_hpg_device(host_vendor(), host_device_id())
+}
+
+/// Whether the active host D3D12 adapter is an Intel vendor GPU (`0x8086`), including under Wine.
+pub(crate) fn is_intel_vendor() -> bool {
+    host_vendor() == INTEL
+}
+
+/// Cached `(adapter_name, driver_version)` strings captured when the host device is created.
+pub fn adapter_info() -> (Option<String>, Option<String>) {
+    ADAPTER_INFO.get().cloned().unwrap_or((None, None))
+}
+
+/// Returns the already-initialized host device without lazily creating one.
+pub(crate) fn host_if_ready() -> Option<&'static Host> {
+    HOST.get().and_then(|o| o.as_ref())
+}
+
+/// Total installed physical OS RAM in GiB, if queried successfully.
+pub(crate) fn total_physical_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain zeroed struct filled by GlobalMemoryStatusEx.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys > 0 {
+        Some(m.ullTotalPhys >> 30)
+    } else {
+        None
+    }
+}
 
 /// Whether the active host D3D12 adapter is an AMD GPU (`0x1002`), lock-free
 /// and safe to query before or during device initialization.
@@ -2224,14 +2285,13 @@ pub fn is_nvidia() -> bool {
     HOST_IS_NVIDIA.load(Ordering::Relaxed)
 }
 
-/// Whether the active host D3D12 adapter is an Intel GPU (`0x8086`), lock-free
-/// and safe to query before or during device initialization.
+/// Whether the active host D3D12 adapter is an Intel GPU (`0x8086`) on native Windows
+/// (disabled under Wine/Proton), lock-free and safe to query during device initialization.
 pub fn is_intel() -> bool {
     HOST_IS_INTEL.load(Ordering::Relaxed)
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => {
             HOST_IS_AMD.store(host.is_amd(), Ordering::Relaxed);
@@ -2355,13 +2415,17 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         // AMD (0x1002), NVIDIA (0x10DE), Intel (0x8086): set vendor flags before any
         // shader translation runs so each GPU family gets its optimal lowering.
-        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let ids = adapter_desc.as_ref().map(|d| (d.VendorId, d.DeviceId));
+        if let Some(d) = adapter_desc.as_ref() {
+            record_host_device(d.VendorId, d.DeviceId);
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]).trim().to_owned();
+            let _ = ADAPTER_INFO.set(((!name.is_empty()).then_some(name), None));
+        }
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         let is_nvidia = ids.is_some_and(|(vendor, _)| vendor == 0x10de);
-        let is_intel = ids.is_some_and(|(vendor, _)| vendor == 0x8086);
-        HOST_IS_AMD.store(is_amd, Ordering::Relaxed);
-        HOST_IS_NVIDIA.store(is_nvidia, Ordering::Relaxed);
-        HOST_IS_INTEL.store(is_intel, Ordering::Relaxed);
+        let is_intel_native = is_intel();
         tequila_shader::emit::set_host_amd(is_amd);
         tequila_shader::emit::set_host_nvidia(is_nvidia);
         if is_nvidia {
@@ -2369,10 +2433,28 @@ fn create() -> windows::core::Result<Host> {
                 card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
                 "host device: NVIDIA GPU detected (native Wave32 lowering, DLSS / DLSS-G / Reflex supported)"
             );
-        } else if is_intel {
+        } else if is_intel_native {
+            let background_work_disabled = if let Ok(dev6) = device.cast::<ID3D12Device6>() {
+                dev6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                    None,
+                    None,
+                )
+                .is_ok()
+            } else {
+                false
+            };
             tracing::info!(
                 card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
-                "host device: Intel GPU detected (native Wave32 lowering, FSR / XeSS FG supported)"
+                xe_hpg = is_intel_xe_hpg(),
+                background_work_disabled,
+                "host device: Intel GPU on Windows detected (native Wave32 lowering, Battlemage runtime guards active)"
+            );
+        } else if is_intel_vendor() {
+            tracing::info!(
+                card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+                "host device: Intel GPU under Wine detected (Windows-only Intel guards skipped)"
             );
         }
         if tequila_shader::emit::amd_fast_lower() {
@@ -2513,6 +2595,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+            let device_id = desc.as_ref().map_or(0, |d| d.DeviceId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
@@ -2520,9 +2603,11 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
+                        record_host_device(vendor, device_id);
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
+                            device = format_args!("{device_id:#06x}"),
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
@@ -11635,6 +11720,18 @@ impl HostList {
         self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
     }
 
+    /// Closes a recording list that is being dropped/cancelled so it can be
+    /// safely returned to the idle pool on Intel instead of freeing command memory.
+    pub(crate) fn close_cancelled(&self) -> windows::core::Result<()> {
+        let leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lease) = leases[LEASE_LIST].as_ref().filter(|l| l.recording()) {
+            // SAFETY: this list belongs to us and is currently open for recording.
+            unsafe { self.list.Close()? };
+            lease.closed();
+        }
+        Ok(())
+    }
+
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
@@ -17582,5 +17679,20 @@ mod present_pacing_tests {
         assert_eq!(super::poll_event(event, 0), Ok(true));
         assert!(super::wait_card(event, "test signaled event").is_ok());
         unsafe { CloseHandle(event) }.expect("CloseHandle");
+    }
+
+    #[test]
+    fn xe_hpg_detection_distinguishes_alchemist_from_battlemage() {
+        use super::{INTEL, is_xe_hpg_device};
+        // Alchemist (Xe-HPG / DG2)
+        assert!(is_xe_hpg_device(INTEL, 0x56a0));
+        assert!(is_xe_hpg_device(INTEL, 0x5690));
+        // Battlemage (Xe2)
+        assert!(!is_xe_hpg_device(INTEL, 0xe20b));
+        assert!(!is_xe_hpg_device(INTEL, 0xe20c));
+        assert!(!is_xe_hpg_device(INTEL, 0xe212));
+        // Non-Intel vendors
+        assert!(!is_xe_hpg_device(0x1002, 0x56a0));
+        assert!(!is_xe_hpg_device(0x10de, 0x56a0));
     }
 }

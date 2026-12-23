@@ -203,7 +203,13 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            // On Intel under Windows, defer dropping unused warmed PSOs until
+            // in-flight submissions finish (avoids Battlemage driver faults).
+            if crate::host::is_intel() {
+                crate::host::retire(made);
+            } else {
+                drop(made);
+            }
         }
         {
             let (lock, done) = &DONE;

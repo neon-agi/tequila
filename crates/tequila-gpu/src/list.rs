@@ -295,6 +295,60 @@ static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync:
 
 static IDLE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Host lists that failed to close cleanly on cancel and are kept alive on
+/// Intel rather than freeing command memory while other lists run.
+static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether host command lists and their allocators are never released
+/// (`TEQUILA_COMMAND_MEMORY`: `keep`/`1`/`on`, `release`/`0`/`off`; defaults
+/// to `keep` on native Windows Intel to avoid Battlemage page faults).
+pub(crate) fn keep_command_memory() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = match std::env::var("TEQUILA_COMMAND_MEMORY").ok().as_deref().map(str::trim) {
+            Some("release" | "0" | "off") => false,
+            Some("keep" | "1" | "on") => true,
+            _ => crate::host::is_intel(),
+        };
+        if keep {
+            tracing::warn!(
+                "command lists: host lists and their command allocators are kept alive (Intel Battlemage guard)"
+            );
+        }
+        keep
+    })
+}
+
+fn return_cancelled(host: crate::host::HostList) {
+    if !host.released() {
+        if let Err(error) = host.close_cancelled() {
+            tracing::warn!(%error, "command lists: cannot recycle cancelled list; keeping alive");
+            KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(host, 0));
+            return;
+        }
+        host.release();
+    }
+    let bucket = idle_bucket(host.alloc_kind());
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut idle[bucket];
+    slot.0.push(Idle(host, bytes));
+    slot.1 += bytes;
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        if keep_command_memory() {
+            if let Some(host) = self.host.take() {
+                return_cancelled(host);
+            }
+            for part in self.earlier.drain(..) {
+                return_cancelled(part.host);
+            }
+        }
+    }
+}
+
 /// Pops up to `need[bucket]` idle host lists for each bucket in a single lock.
 fn take_idle_lists(need: [usize; 2]) -> [Vec<crate::host::HostList>; 2] {
     let mut out = [Vec::new(), Vec::new()];
@@ -342,12 +396,13 @@ fn return_spares(pool: [Vec<crate::host::HostList>; 2], states: Vec<Box<crate::d
         }
     }
     if !pool[0].is_empty() || !pool[1].is_empty() {
+        let keep_all = keep_command_memory();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         for (bucket, lists) in pool.into_iter().enumerate() {
             let slot = &mut idle[bucket];
             for host in lists {
                 let bytes = host.scratch_kept();
-                if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
+                if keep_all || (slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1) {
                     slot.0.push(Idle(host, bytes));
                     slot.1 += bytes;
                 }
@@ -430,6 +485,7 @@ fn spare_list(alloc_kind: usize) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let keep_all = keep_command_memory();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -446,10 +502,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-                continue;
+                if !keep_all {
+                    continue;
+                }
             }
             let bucket = idle_bucket(host.alloc_kind());
-            if projected[bucket] >= IDLE_MOST.0 {
+            if !keep_all && projected[bucket] >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -473,7 +531,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (bucket, host, bytes) in to_idle {
                 let slot = &mut idle[bucket];
-                if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
+                if keep_all || (slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1) {
                     slot.0.push(Idle(host, bytes));
                     slot.1 += bytes;
                 } else {
@@ -498,10 +556,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            continue;
+            if !keep_all {
+                continue;
+            }
         }
         let bucket = idle_bucket(host.alloc_kind());
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner())[bucket].0.len() >= IDLE_MOST.0 {
+        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner())[bucket].0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -512,7 +572,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let slot = &mut idle[bucket];
-        if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
+        if keep_all || (slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1) {
             slot.0.push(Idle(host, bytes));
             slot.1 += bytes;
         } else {
@@ -1055,19 +1115,18 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| {
+        host: {
             let alloc_kind = crate::queues::alloc_kind_for(crate::queues::for_kind(kind));
-            match h.new_list_for(alloc_kind) {
-                Ok(mut list) => {
+            if keep_command_memory() {
+                fresh_list(alloc_kind)
+            } else {
+                crate::host::host().and_then(|h| {
+                    let mut list = h.new_list_for(alloc_kind).ok()?;
                     list.mark_title();
                     Some(list)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "command lists: no host command list");
-                    None
-                }
+                })
             }
-        }),
+        },
         state: {
             let mut state = Box::new(crate::draw::State::default());
             state.set_pipeline(pipeline);
@@ -1128,7 +1187,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
+        if !list.earlier.is_empty() && keep_command_memory() {
+            for part in list.earlier.drain(..) {
+                return_cancelled(part.host);
+            }
+        } else {
+            list.earlier.clear();
+        }
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
