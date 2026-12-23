@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.1.2 — TEQUILA] - 2026-12-23
+
+### Fixed
+- **Clean Tagged Release Version Stamp:**
+  - Rebuilt `tequila.exe` from the clean annotated `v3.1.2` tag so the F9 Perf HUD, Mini HUD, window title, and `tequila.exe --version` display `v3.1.2` instead of `v3.1.0-dirty`.
+- **In-Game Run Menu Version (`crates/tequila-gpu/src/lib.rs`, `crates/tequila-hle/src/run_menu.rs`):**
+  - Added `tequila_gpu::build_version()` and wired it into the Run Menu so it displays the exact release tag (`v3.1.2`) instead of falling back to `vdev` (and prevents double `vv` prefixing).
+- **Automated Release Packaging Gate (`tools/package-release.ps1`):**
+  - Rejects `-dirty` versions, verifies `installed\runner\bin\tequila.exe --version` equals `TEQUILA <Version>`, scans binary strings to reject any embedded `vN.N.N-dirty` strings, requires `<Version>` in binary strings, and checks SHA-256 parity with `target\release\tequila.exe` before packaging. Synchronized `installed\runner\BUILD.txt` stamping.
+
 ## [v3.1.1 — TEQUILA] - 2026-12-21
 
 ### Fixed

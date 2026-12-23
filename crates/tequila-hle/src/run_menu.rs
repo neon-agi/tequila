@@ -454,8 +454,16 @@ fn item_row(selected: bool, label: &str, value: impl Into<String>, when: &str, w
     }
 }
 
+fn format_ver_badge(version: &str) -> String {
+    if version.starts_with('v') || version.starts_with('V') {
+        version.to_owned()
+    } else {
+        format!("v{version}")
+    }
+}
+
 fn render(m: &RunMenu) -> Panel {
-    let version = option_env!("TEQUILA_VERSION").unwrap_or("dev");
+    let ver_badge = format_ver_badge(tequila_gpu::build_version());
     let title = match run_info::id() {
         Some(id) => format!("TEQUILA RUN MENU  #{id}"),
         None => "TEQUILA RUN MENU".to_owned(),
@@ -513,7 +521,7 @@ fn render(m: &RunMenu) -> Panel {
     let rows = vec![
         Row {
             band: Band::Title,
-            spans: vec![span(LABEL_AT, title, Tone::Heading), right(format!("v{version}"), Tone::Dim)],
+            spans: vec![span(LABEL_AT, title, Tone::Heading), right(ver_badge, Tone::Dim)],
         },
         info_row("Log", log_text, Tone::Text),
         info_row("Active", active, Tone::Value),
@@ -839,5 +847,16 @@ mod tests {
         assert!(m.swallow.as_ref().is_some_and(|sw| sw.active(BACK, 0, &[0x1B], now + Duration::from_millis(50))));
         assert!(m.swallow.as_ref().is_some_and(|sw| !sw.active(0, 0, &[], now + Duration::from_millis(80))));
         assert!(m.swallow.as_ref().is_some_and(|sw| !sw.active(BACK, 0, &[0x1B], now + SWALLOW_MAX)));
+    }
+
+    #[test]
+    fn build_version_badge_never_falls_back_to_dev_or_double_v() {
+        let ver = tequila_gpu::build_version();
+        assert!(!ver.is_empty());
+        assert_ne!(ver, "dev");
+        assert_eq!(format_ver_badge("v3.1.2"), "v3.1.2");
+        assert_eq!(format_ver_badge("V3.1.2"), "V3.1.2");
+        assert_eq!(format_ver_badge("3.1.2"), "v3.1.2");
+        assert!(!format_ver_badge(ver).starts_with("vv"));
     }
 }

@@ -53,6 +53,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
+if ($Version -match '-dirty$') {
+    throw "Version gate failed: refusing to package dirty version '$Version'. Commit and tag cleanly before packaging."
+}
+
 $PortableName = "TEQUILA-$Version-portable-windows-x64"
 $StageDir = Join-Path $OutDir $PortableName
 $PortableZip = Join-Path $OutDir "$PortableName.zip"
@@ -61,6 +65,33 @@ $ChecksumsPath = Join-Path $OutDir "TEQUILA-$Version-SHA256SUMS.txt"
 
 if (-not (Test-Path $StubExe)) {
     throw "Required installer stub missing: $StubExe (build installer\main.rs into it first, or pass -StubExe)"
+}
+
+# Pre-packaging binary & HUD version gate: verify tequila.exe was rebuilt on the clean tagged commit.
+$TequilaExe = Join-Path $RunnerDir "bin\tequila.exe"
+if (-not (Test-Path $TequilaExe)) {
+    throw "Required runtime binary missing: $TequilaExe"
+}
+$cliVer = (& $TequilaExe --version).Trim()
+if ($LASTEXITCODE -ne 0 -or $cliVer -ne "TEQUILA $Version") {
+    throw "Version gate failed: '$TequilaExe --version' returned '$cliVer' (exit=$LASTEXITCODE), expected 'TEQUILA $Version'. Commit, tag '$Version', and rebuild tequila.exe before packaging."
+}
+$exeBytes = [System.IO.File]::ReadAllBytes($TequilaExe)
+$exeText = [System.Text.Encoding]::ASCII.GetString($exeBytes)
+$dirtyHits = @([regex]::Matches($exeText, "v\d+\.\d+\.\d+-dirty") | ForEach-Object { $_.Value } | Sort-Object -Unique)
+if ($dirtyHits.Count -gt 0) {
+    throw "Version gate failed: embedded -dirty version string(s) found in tequila.exe: $($dirtyHits -join ', ')"
+}
+if ($exeText -notmatch [regex]::Escape($Version)) {
+    throw "Version gate failed: expected version '$Version' not found in tequila.exe binary strings."
+}
+$TargetReleaseExe = Join-Path $RepoDir "target\release\tequila.exe"
+if (Test-Path $TargetReleaseExe) {
+    $hTarget = (Get-FileHash -Algorithm SHA256 -Path $TargetReleaseExe).Hash
+    $hInstalled = (Get-FileHash -Algorithm SHA256 -Path $TequilaExe).Hash
+    if ($hTarget -ne $hInstalled) {
+        throw "Version gate failed: SHA-256 mismatch between target\release\tequila.exe ($hTarget) and installed copy ($hInstalled)."
+    }
 }
 
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }

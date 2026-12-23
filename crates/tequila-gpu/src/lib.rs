@@ -212,6 +212,15 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// Compile-time build tag (`vX.Y.Z` from `TEQUILA_VERSION`), falling back to
+/// the crate's `CARGO_PKG_VERSION`.
+pub const fn build_version() -> &'static str {
+    match option_env!("TEQUILA_VERSION") {
+        Some(v) => v,
+        None => env!("CARGO_PKG_VERSION"),
+    }
+}
+
 /// Clean project + version string for window captions (e.g. `"TEQUILA v2.13.0"`),
 /// never mentioning any title/game name.
 pub fn window_title() -> &'static str {

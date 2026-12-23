@@ -4,7 +4,7 @@
 
 > **Disclaimer:** this repository, its installer and its releases contain **no third-party application files, code or copyrighted assets**. You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`).
 
-**[⬇ Download v3.1.1](https://github.com/neon-agi/tequila/releases)**: standalone installer (**`TEQUILA-v3.1.1-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.1.1-portable-windows-x64.zip`**).
+**[⬇ Download v3.1.2](https://github.com/neon-agi/tequila/releases)**: standalone installer (**`TEQUILA-v3.1.2-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.1.2-portable-windows-x64.zip`**).
 
 **Contents:** [Quick start](#quick-start) · [Supported hardware](#supported-hardware) · [Benchmarks](#benchmarks) · [Automated benchmarking](#automated-benchmarking) · [Hotkeys & configuration](#hotkeys--configuration)
 
@@ -26,12 +26,12 @@
 | **Drivers** | AMD Adrenalin **26.11+**, current NVIDIA Game Ready, or current Intel Arc driver |
 
 **Installer (recommended):**
-1. Download and run **`TEQUILA-v3.1.1-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases).
+1. Download and run **`TEQUILA-v3.1.2-Setup.exe`** from [Releases](https://github.com/neon-agi/tequila/releases).
 2. It detects your GPU/CPU, links your game folder without copying (`runner\game_dir.txt`), preserves existing saves and warm shader caches on upgrades, and offers the optional NVIDIA 2 GB Shader Heap Profile.
 3. Launch via **`launch.exe`** (or **Save & Launch** in `GameSetup.exe`).
 
 **Portable ZIP:**
-1. Extract **`TEQUILA-v3.1.1-portable-windows-x64.zip`** (e.g. `D:\Games\TEQUILA\`).
+1. Extract **`TEQUILA-v3.1.2-portable-windows-x64.zip`** (e.g. `D:\Games\TEQUILA\`).
 2. Run **`GameSetup.exe`**, select your game folder and preset, then start **`launch.exe`**.
 
 > **First launch:** shaders compile once (~10–25 min, progress on screen). Subsequent launches boot in ~8 seconds.
@@ -41,10 +41,10 @@
 
 ```powershell
 # Print detected GPU, CPU topology, DXR/EB status, and recommended preset
-.\TEQUILA-v3.1.1-Setup.exe --probe
+.\TEQUILA-v3.1.2-Setup.exe --probe
 
 # Unattended install with auto preset and optional NVIDIA 2 GB shader heap profile
-.\TEQUILA-v3.1.1-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
+.\TEQUILA-v3.1.2-Setup.exe --install-dir "D:\Games\TEQUILA" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
 ```
 
 Valid `--preset` values: `auto`, `uma-auto`, `6gb`, `8gb`, `8gb-quality`, `12gb`, `16gb`, `4k`, `keep`.
@@ -217,7 +217,7 @@ rustc @flags uninstaller\main.rs -o ..\installed\uninstall.exe
 rustc @flags installer\main.rs   -o target\installer\TEQUILA-Setup.exe
 
 # 3. Package installer, portable ZIP & SHA-256 checksums
-powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.1.1
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v3.1.2
 ```
 
 </details>

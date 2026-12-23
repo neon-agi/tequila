@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.1.1
+//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.1.2
 //! (Multi-Vendor NVIDIA / AMD / Intel & Strix Halo Direct-UMA Runtime).
 //!
 //! Features:
@@ -906,8 +906,8 @@ fn register_uninstall_entry(install_dir: &Path) {
             let bytes = val.to_le_bytes();
             let _ = RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4);
         };
-        set_sz("DisplayName", "TEQUILA v3.1.1");
-        set_sz("DisplayVersion", "3.1.1");
+        set_sz("DisplayName", "TEQUILA v3.1.2");
+        set_sz("DisplayVersion", "3.1.2");
         set_sz("Publisher", "TEQUILA");
         set_sz("InstallLocation", &install_dir.to_string_lossy());
         set_sz("DisplayIcon", &format!("{},0", launch_exe.display()));
@@ -1424,7 +1424,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.1.1 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
+                    hwnd, hinst, "STATIC", "TEQUILA v3.1.2 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
                     SS_NOPREFIX, 0, 18, 12, 724, 26, 0, ui.font_title,
                 );
                 let subtitle = if detect_embedded_payload().is_some() {
@@ -1708,7 +1708,7 @@ fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.1.1 Setup");
+        let title = to_wide("TEQUILA v3.1.2 Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1803,11 +1803,11 @@ fn main() {
                 }
             }
             "--version" | "-v" => {
-                println!("TEQUILA-Setup v3.1.1");
+                println!("TEQUILA-Setup v3.1.2");
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("TEQUILA-Setup.exe v3.1.1 — Native Windows Installer for TEQUILA");
+                println!("TEQUILA-Setup.exe v3.1.2 — Native Windows Installer for TEQUILA");
                 println!("Run with no arguments to launch the GUI wizard.");
                 println!("CLI flags:");
                 println!("  --probe                           Print detected GPU/CPU/VRAM/UMA/RAM info");
