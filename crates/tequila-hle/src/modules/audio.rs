@@ -1181,6 +1181,58 @@ fn voice_log(xma: &Xma) {
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
+#[cfg(windows)]
+struct MmcssGuard(*mut std::ffi::c_void, unsafe extern "system" fn(*mut std::ffi::c_void) -> i32);
+
+#[cfg(windows)]
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle returned by `AvSetMmThreadCharacteristicsW`.
+            unsafe { (self.1)(self.0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn register_pro_audio() -> Option<MmcssGuard> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    if std::env::var_os("TEQUILA_AUDIO_MMCSS").is_some_and(|v| v.to_str().map(str::trim) == Some("0")) {
+        return None;
+    }
+    type AvSetFn = unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
+    type AvRevertFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+    // SAFETY: dynamic lookup of Windows standard Multimedia Class Scheduler library.
+    unsafe {
+        let lib = LoadLibraryA(c"avrt.dll".as_ptr().cast());
+        if lib.is_null() {
+            tracing::warn!("XMA decoder: avrt.dll unavailable; MMCSS Pro Audio registration skipped");
+            return None;
+        }
+        let set_ptr = GetProcAddress(lib, c"AvSetMmThreadCharacteristicsW".as_ptr().cast());
+        let rev_ptr = GetProcAddress(lib, c"AvRevertMmThreadCharacteristics".as_ptr().cast());
+        let (Some(set_p), Some(rev_p)) = (set_ptr, rev_ptr) else {
+            tracing::warn!("XMA decoder: MMCSS exports missing; check Get-Service MMCSS if audio crackles");
+            return None;
+        };
+        let set_fn: AvSetFn = std::mem::transmute(set_p);
+        let rev_fn: AvRevertFn = std::mem::transmute(rev_p);
+        let task: [u16; 10] = [
+            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16,
+            b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16,
+            b'o' as u16, 0,
+        ];
+        let mut idx = 0u32;
+        let handle = set_fn(task.as_ptr(), &mut idx);
+        if handle.is_null() {
+            tracing::warn!("XMA decoder: MMCSS Pro Audio registration failed; check Get-Service MMCSS if audio crackles");
+            return None;
+        }
+        tracing::info!("XMA decoder: registered with MMCSS Pro Audio (TEQUILA_AUDIO_MMCSS=0 disables)");
+        Some(MmcssGuard(handle, rev_fn))
+    }
+}
+
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
@@ -1193,6 +1245,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("tequila XMA decoder".into())
                 .spawn(move || {
+                    #[cfg(windows)]
+                    let _mmcss = register_pro_audio();
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};

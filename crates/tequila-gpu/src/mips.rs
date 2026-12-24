@@ -1758,6 +1758,11 @@ pub(crate) fn set_watchdog_cap_mb(mb: u64) {
     }
 }
 
+/// Restores the kept-mip cache ceiling during hysteresis recovery.
+pub(crate) fn restore_watchdog_cap_mb(mb: u64) {
+    WATCHDOG_CAP_MB.store(mb, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `TEQUILA_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set:
 /// - UMA: 2048 MiB on >= 14 GiB L1 carveouts, 1536 MiB on 32+ GB UMA in `UMA Auto Mode`
 ///   (even with BIOS Auto / 512 MB carveout), 512 MiB on 24 GB UMA, 256 MiB on 16 GB UMA,

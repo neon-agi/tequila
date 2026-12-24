@@ -274,6 +274,7 @@ fn look() -> (Option<Figures>, u64) {
 #[derive(Default)]
 struct WatchdogState {
     over_streak: u32,
+    under_streak: u32,
     stage: u8,
     last_check: Option<Instant>,
     last_action: Option<Instant>,
@@ -291,6 +292,7 @@ impl WatchdogState {
             self.over_streak = 0;
             return None;
         }
+        self.under_streak = 0;
         self.over_streak = self.over_streak.saturating_add(1);
         if self.over_streak < 3 || self.stage >= 3 {
             return None;
@@ -303,6 +305,31 @@ impl WatchdogState {
         self.last_action = Some(now);
         Some(self.stage)
     }
+
+    /// Hysteresis recovery: on budgets >= 11.5 GiB, after 30 consecutive 2-second
+    /// ticks (~60 s) with >= 512 MiB VRAM headroom and >= 2.5 GiB free OS RAM,
+    /// step the safeguard stage down by 1.
+    fn step_recovery(&mut self, can_recover: bool) -> Option<u8> {
+        if !can_recover || self.stage == 0 {
+            self.under_streak = 0;
+            return None;
+        }
+        self.under_streak = self.under_streak.saturating_add(1);
+        if self.under_streak < 30 {
+            return None;
+        }
+        self.under_streak = 0;
+        self.stage -= 1;
+        Some(self.stage)
+    }
+}
+
+/// Releases empty spare GPU heaps before a live upscaler/FG context switch.
+pub(crate) fn trim_for_upscaler_switch() {
+    let dropped = crate::heaps::let_go_empty_spares();
+    if dropped > 0 {
+        tracing::info!(dropped, "cardmem: released empty spare heaps before upscaler switch");
+    }
 }
 
 fn watchdog_tick(f: Figures) {
@@ -311,16 +338,51 @@ fn watchdog_tick(f: Figures) {
     }
     static STATE: Mutex<WatchdogState> = Mutex::new(WatchdogState {
         over_streak: 0,
+        under_streak: 0,
         stage: 0,
         last_check: None,
         last_action: None,
     });
+    let avail_ram = crate::host::available_physical_ram();
     let vram_over = f.budget > 0 && f.used > f.budget;
-    let ram_over = crate::host::available_physical_ram().is_some_and(|avail| avail < (1024 << 20));
-    let action = {
+    let ram_over = avail_ram.is_some_and(|avail| avail < (1024 << 20));
+    let can_recover = f.budget >= (23 << 29)
+        && f.used.saturating_add(512 << 20) < f.target()
+        && avail_ram.is_none_or(|avail| avail >= (2560 << 20));
+    let (action, recovered) = {
         let mut st = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.step(Instant::now(), vram_over || ram_over)
+        let prev = st.last_check;
+        let act = st.step(Instant::now(), vram_over || ram_over);
+        let rec = if act.is_none() && st.last_check != prev {
+            st.step_recovery(can_recover)
+        } else {
+            None
+        };
+        (act, rec)
     };
+    if let Some(new_stage) = recovered {
+        match new_stage {
+            0 => {
+                crate::mips::restore_watchdog_cap_mb(u64::MAX);
+                ask_texture_drop(0);
+            }
+            1 => {
+                crate::mips::restore_watchdog_cap_mb(128);
+                ask_texture_drop(0);
+            }
+            _ => {
+                let next = texture_drop().saturating_sub(1);
+                ask_texture_drop(next);
+            }
+        }
+        tracing::info!(
+            stage = new_stage,
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            "cardmem: memory headroom restored; stepped safeguard down"
+        );
+        return;
+    }
     let Some(stage) = action else { return };
     let reason = if vram_over && ram_over {
         "VRAM & RAM pressure"
@@ -718,5 +780,17 @@ mod placement_budget_tests {
         assert_eq!(st.step(t0 + Duration::from_secs(24), true), None);
         // After 20s cooldown, fires Stage 2.
         assert_eq!(st.step(t0 + Duration::from_secs(36), true), Some(2));
+    }
+
+    #[test]
+    fn watchdog_recovers_after_sustained_headroom() {
+        let mut st = WatchdogState::default();
+        st.stage = 2;
+        for _ in 0..29 {
+            assert_eq!(st.step_recovery(true), None);
+        }
+        assert_eq!(st.step_recovery(true), Some(1));
+        assert_eq!(st.step_recovery(false), None);
+        assert_eq!(st.under_streak, 0);
     }
 }

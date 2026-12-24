@@ -2,6 +2,24 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.3.0 — TEQUILA] - 2026-12-25
+
+> **Note:** First launch after upgrading from `v3.2.1` or earlier performs a one-time cold shader/PSO cache rebuild for the new Wave32/Intel lowering passes.
+
+### Added & Fixed
+- **Intel Arc & Wave32 GPU Stability (`host.rs`, `draw.rs`, `rt.rs`, `tequila-shader`):**
+  - Propagated `prior_gpu_writes` across split `list_cut` parts (`TEQUILA_PART_WRITES`) so cross-part resource barriers are preserved on Intel Arc GPUs (addresses [#3](https://github.com/neon-agi/tequila/issues/3) & [#4](https://github.com/neon-agi/tequila/issues/4)).
+  - Added all-thread in-flight command-list breadcrumb marker resolution (`try_snapshot_inflight_notes` / `resolve_breadcrumb_markers`) and automatic 1-session post-crash DRED arming (`dred-next-run.txt`, cleared on clean exit).
+  - Added Wave32/Intel shader lowering passes while keeping AMD RDNA native fast lowering intact: Intel bitcast `med3` select, 64-bit typed `image_atomic_umax` ROV/CAS fallback (`TEQUILA_TYPED_ATOMIC64_FALLBACK`), `s_waitcnt_vscnt null, 0` workgroup barrier preservation (`TEQUILA_STORE_WAITS`), Wave32 cross-half barrier synthesis (`TEQUILA_HALVES_MEET`), Wave32 shared-memory light-mask accumulation (`TEQUILA_LIGHT_WORDS_SHARED`), nested-loop `fold_limits` guard (`TEQUILA_LOOP_LIMIT_NESTS`), and uniform control-flow barrier hoisting (`TEQUILA_EVEN_WAITS`).
+  - Kept lossless Series X ray tracing enabled on `>= 8 GB` Intel Arc GPUs.
+- **Engine Threading, Crash & Startup-PSO Hardening (`queue_put.rs`, `job_contexts.rs`, `phase_room.rs`, `hooks.rs`, `detour.rs`, `pipeline/`, `ziplogs.rs`):**
+  - Added `WaitOnAddress` / `WakeByAddressAll` queue-slot wakeup (`TEQUILA_QUEUE_PUT_WAKE`), frame-job batch context pool expansion `3 -> 16` (`TEQUILA_JOB_CONTEXTS`) plus 5 s exhaustion wait (`TEQUILA_JOB_CONTEXT_WAIT`, with `call_stub` multi-slot allocation support in `tequila-loader`), 128-entry render-phase job ring backpressure wait (`TEQUILA_PHASE_QUEUE_WAIT`), early loading-screen frame-heap global-constants guard (`TEQUILA_GUARD_LOADING_CONSTANTS`), and clean bare `WM_CLOSE` shutdown handling.
+  - Pre-queued 626 startup pipeline variants from `known-variants.bin` (`TEQUILA_KNOWN_VARIANTS`), enabled the SEH PSO creation guard across all Windows GPU vendors with per-driver fault quarantine (`driver-faults.txt`, `TEQUILA_PSO_QUARANTINE`), added `>= 20 ms` D3D12 stall diagnostics for `CreateHeap`/heap-release/`ExecuteCommandLists`, and upgraded `tequila.exe zip-logs` to `zlib-rs` raw DEFLATE bundling trailing pipeline recipes and fault logs.
+- **VRAM/RAM Hysteresis, Driver-Cache Resilience & Large Pages (`cardmem.rs`, `mips.rs`, `heaps.rs`, `blobs.rs`, `launcher/main.rs`):**
+  - Added 60 s VRAM watchdog hysteresis recovery (`restore_watchdog_cap_mb`), pre-switch upscaler empty-spare trim, churn-aware spare heap retention (`TEQUILA_HEAP_KEEP`), lazy post-device NVIDIA `DXCache` shrink detection & `.blob` re-warm (`TEQUILA_CHECK_DRIVER_CACHE`), and automatic `MIMALLOC_ALLOW_LARGE_OS_PAGES=1` (`large_pages = default`) on `>= 28 GiB` RAM hosts.
+- **Visual, Display, Audio, Input & OS Guards (`pipeline/host.rs`, `planes.rs`, `xefg.rs`, `audio.rs`, `lifecycle.rs`, `gameinput.rs`, `stall.rs`, `advisor.rs`, `sampler.rs`):**
+  - Added `D16_UNORM_S8_UINT` (`118`) `DepthBias * 256` shadow-acne scaling (`TEQUILA_D16_BIAS`), XeSS-FG non-16:9 letterbox/pillarbox HUDless viewport rect tagging, dynamic `avrt.dll` `Pro Audio` MMCSS XMA decoder registration (`TEQUILA_AUDIO_MMCSS`), `SC_SCREENSAVE`/`SC_MONITORPOWER` & focus-scoped Sticky/Filter/Toggle Keys suppression (`TEQUILA_ACCESSIBILITY_KEYS`), pad rumble mute while actively on KB+M (`TEQUILA_PAD_RUMBLE_ON_MNK`), sleep-aware stall watchdog (`TEQUILA_STALL_AWAY`), sub-ms frame clock remainder carry (`TEQUILA_CLOCK_CARRY`), Power Saver / single-channel desktop RAM / Raptor Lake microcode `< 0x12B` advisor checks, and opt-in `texture_filtering = default | 16x | 16x-sharp` (`TEQUILA_TEXTURE_FILTERING`).
+
 ## [v3.2.1 — TEQUILA] - 2026-12-23
 
 ### Changed

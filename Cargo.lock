@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "tequila"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -435,11 +435,12 @@ dependencies = [
  "tracing",
  "walkdir",
  "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "tequila-core"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -449,11 +450,11 @@ dependencies = [
 
 [[package]]
 name = "tequila-formats"
-version = "3.2.1"
+version = "3.3.0"
 
 [[package]]
 name = "tequila-game"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "memchr",
  "tequila-core",
@@ -467,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-gpu"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -485,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-hle"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "blake3",
  "opus-pure",
@@ -504,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-loader"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -519,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-pe"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "object",
  "thiserror",
@@ -527,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-pipeline"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -538,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-shader"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "blake3",
  "tequila-tracy",
@@ -550,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-tracy"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

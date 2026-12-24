@@ -355,6 +355,20 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Machine offsets where the two halves of a console wave64 group must meet on wave32 hosts.
+    pub halves_meet: &'static [usize],
+}
+
+const HALVES_MEET: [(u64, &[usize]); 2] = [
+    (0x038b_dace_6570_bb21, &[0x20d4]),
+    (0x508b_d37c_5156_bbe2, &[0x20d4]),
+];
+
+fn halves_meet_of(h: u64) -> &'static [usize] {
+    HALVES_MEET
+        .iter()
+        .find(|e| e.0 == h && super::host_uses_wave32() && super::halves_meet_enabled())
+        .map_or(&[], |e| e.1)
 }
 
 /// The lowering details of the program in `c`.
@@ -376,6 +390,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        halves_meet: halves_meet_of(h),
     }
 }
 
@@ -393,6 +408,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            halves_meet: &[],
         }) };
 }
 
@@ -657,7 +673,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, uint_buffer, halves_meet,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -681,6 +697,10 @@ fn rules_digest_with_scoped(
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        for &at in halves_meet {
+            f.u64(22);
+            f.usize(at);
         }
         any = true;
     }

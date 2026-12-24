@@ -140,22 +140,68 @@ impl Heap {
     }
 }
 
+const REMADE_WITHIN_MS: u64 = 30_000;
+const KEEP_FOR_MS: u64 = 120_000;
+
+fn heap_keep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("TEQUILA_HEAP_KEEP").is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+    })
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Churn {
+    last_release: Option<u64>,
+    keep_until: u64,
+}
+
+impl Churn {
+    const NEW: Self = Self { last_release: None, keep_until: 0 };
+
+    fn made(&mut self, now: u64) {
+        if self.last_release.is_some_and(|at| now.saturating_sub(at) <= REMADE_WITHIN_MS) {
+            self.keep_until = now + KEEP_FOR_MS;
+        }
+    }
+
+    fn released(&mut self, now: u64) {
+        self.last_release = Some(now);
+    }
+
+    fn keeps(&self, on: bool, now: u64) -> bool {
+        on && now < self.keep_until
+    }
+}
+
+fn max_empty_spares(kind: Kind, keeps: bool) -> usize {
+    let is_uma = crate::host::host().is_some_and(|h| h.is_uma());
+    let on_card = matches!(kind, Kind::Card | Kind::CardTiles);
+    if !is_uma && !on_card && keeps {
+        let ok_ram = crate::host::available_physical_ram().is_none_or(|a| a >= (1536 << 20));
+        if ok_ram { 2 } else { 0 }
+    } else {
+        1
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    churn: Churn,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 5]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -228,8 +274,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let began = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let ms = began.elapsed().as_millis();
+    if ms >= 20 {
+        tracing::info!(kind = kind as usize, size_mb = size >> 20, ms, "d3d12 stall: CreateHeap took >= 20 ms");
+    }
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -268,6 +319,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    pool.churn.made(crate::host::now_ms());
     Some((heap, number, 0))
 }
 
@@ -298,7 +350,16 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let max_spares = 1;
+        let now = crate::host::now_ms();
+        let kind_enum = match kind {
+            0 => Kind::Card,
+            1 => Kind::Upload,
+            2 => Kind::ReadBack,
+            3 => Kind::Shared,
+            _ => Kind::CardTiles,
+        };
+        let keeps = pool.churn.keeps(heap_keep_on(), now);
+        let max_spares = max_empty_spares(kind_enum, keeps);
         let other_empty = || {
             pool.heaps
                 .iter()
@@ -308,6 +369,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
                 >= max_spares
         };
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+            pool.churn.released(now);
             pool.heaps[heap].take()
         } else {
             None
@@ -322,8 +384,44 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        let began = std::time::Instant::now();
+        drop(h);
+        let ms = began.elapsed().as_millis();
+        if ms >= 20 {
+            tracing::info!(kind, ms, "d3d12 stall: heap release took >= 20 ms");
+        }
+    }
+}
+
+/// Immediately releases all empty spare heaps across every pool.
+pub(crate) fn let_go_empty_spares() -> usize {
+    let mut dropped = Vec::new();
+    {
+        let mut pools = pools();
+        let now = crate::host::now_ms();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(Heap::empty) {
+                    if let Some(h) = slot.take() {
+                        pool.churn.released(now);
+                        dropped.push((kind, h));
+                    }
+                }
+            }
+        }
+    }
+    let count = dropped.len();
+    for (kind, h) in dropped {
+        let place = if kind == Kind::Card as usize || kind == Kind::CardTiles as usize {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        };
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+    count
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

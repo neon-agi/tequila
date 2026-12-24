@@ -353,6 +353,99 @@ fn hook(hwnd: HWND) {
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
 /// Sogou, etc.) never pop up candidate boxes or intercept WASD/Shift keys
 /// during gameplay. Opt out with `TEQUILA_IME_DETACH=0`.
+fn set_accessibility_hotkeys_suppressed(suppress: bool) {
+    if std::env::var_os("TEQUILA_ACCESSIBILITY_KEYS")
+        .is_some_and(|v| v.to_str().map(str::trim) == Some("1"))
+    {
+        return;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct StickyKeys {
+        cb_size: u32,
+        flags: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FilterKeys {
+        cb_size: u32,
+        flags: u32,
+        wait_ms: u32,
+        delay_ms: u32,
+        repeat_ms: u32,
+        bounce_ms: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ToggleKeys {
+        cb_size: u32,
+        flags: u32,
+    }
+    const SPI_GETSTICKYKEYS: u32 = 0x003A;
+    const SPI_SETSTICKYKEYS: u32 = 0x003B;
+    const SPI_GETFILTERKEYS: u32 = 0x0032;
+    const SPI_SETFILTERKEYS: u32 = 0x0033;
+    const SPI_GETTOGGLEKEYS: u32 = 0x0034;
+    const SPI_SETTOGGLEKEYS: u32 = 0x0035;
+    const HOTKEYACTIVE: u32 = 0x0000_0004;
+    const SKF_STICKYKEYSON: u32 = 0x0000_0001;
+    const FKF_FILTERKEYSON: u32 = 0x0000_0001;
+    const TKF_TOGGLEKEYSON: u32 = 0x0000_0001;
+
+    struct Saved {
+        sticky: StickyKeys,
+        filter: FilterKeys,
+        toggle: ToggleKeys,
+    }
+    static SAVED: LazyLock<Mutex<Option<Saved>>> = LazyLock::new(|| Mutex::new(None));
+
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, pv_param: *mut c_void, win_ini: u32) -> i32;
+    }
+
+    let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if suppress {
+            if guard.is_some() {
+                return;
+            }
+            let mut sticky = StickyKeys { cb_size: std::mem::size_of::<StickyKeys>() as u32, flags: 0 };
+            let mut filter = FilterKeys {
+                cb_size: std::mem::size_of::<FilterKeys>() as u32,
+                flags: 0,
+                wait_ms: 0,
+                delay_ms: 0,
+                repeat_ms: 0,
+                bounce_ms: 0,
+            };
+            let mut toggle = ToggleKeys { cb_size: std::mem::size_of::<ToggleKeys>() as u32, flags: 0 };
+            let ok_s = SystemParametersInfoW(SPI_GETSTICKYKEYS, sticky.cb_size, (&raw mut sticky).cast(), 0) != 0;
+            let ok_f = SystemParametersInfoW(SPI_GETFILTERKEYS, filter.cb_size, (&raw mut filter).cast(), 0) != 0;
+            let ok_t = SystemParametersInfoW(SPI_GETTOGGLEKEYS, toggle.cb_size, (&raw mut toggle).cast(), 0) != 0;
+            if !(ok_s && ok_f && ok_t) {
+                return;
+            }
+            *guard = Some(Saved { sticky, filter, toggle });
+            if sticky.flags & SKF_STICKYKEYSON == 0 && sticky.flags & HOTKEYACTIVE != 0 {
+                sticky.flags &= !HOTKEYACTIVE;
+                let _ = SystemParametersInfoW(SPI_SETSTICKYKEYS, sticky.cb_size, (&raw mut sticky).cast(), 0);
+            }
+            if filter.flags & FKF_FILTERKEYSON == 0 && filter.flags & HOTKEYACTIVE != 0 {
+                filter.flags &= !HOTKEYACTIVE;
+                let _ = SystemParametersInfoW(SPI_SETFILTERKEYS, filter.cb_size, (&raw mut filter).cast(), 0);
+            }
+            if toggle.flags & TKF_TOGGLEKEYSON == 0 && toggle.flags & HOTKEYACTIVE != 0 {
+                toggle.flags &= !HOTKEYACTIVE;
+                let _ = SystemParametersInfoW(SPI_SETTOGGLEKEYS, toggle.cb_size, (&raw mut toggle).cast(), 0);
+            }
+        } else if let Some(mut saved) = guard.take() {
+            let _ = SystemParametersInfoW(SPI_SETSTICKYKEYS, saved.sticky.cb_size, (&raw mut saved.sticky).cast(), 0);
+            let _ = SystemParametersInfoW(SPI_SETFILTERKEYS, saved.filter.cb_size, (&raw mut saved.filter).cast(), 0);
+            let _ = SystemParametersInfoW(SPI_SETTOGGLEKEYS, saved.toggle.cb_size, (&raw mut saved.toggle).cast(), 0);
+        }
+    }
+}
+
 fn detach_ime(hwnd: HWND) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
@@ -372,6 +465,12 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// Whether a message asks the window to close: user close (close button,
+/// Alt+F4, window menu) or a bare `WM_CLOSE` (e.g. Task Manager End task).
+fn is_close(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -381,10 +480,17 @@ extern "system" fn window_proc(
     if message == wm::WM_SETTEXT && unsafe { is_america_launcher_w(lparam as PCWSTR) } {
         lparam = clean_window_title_w() as LPARAM;
     }
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A console title never sees a close, nor a WM_CLOSE from it.
+    if is_close(message, wparam) {
         end_title("window closed", Box::new(|| {}));
+        return 0;
+    }
+    // Suppress screensaver / monitor sleep while game window is active.
+    const SC_SCREENSAVE: usize = 0xF140;
+    const SC_MONITORPOWER: usize = 0xF170;
+    if message == wm::WM_SYSCOMMAND
+        && matches!(wparam & 0xFFF0, SC_SCREENSAVE | SC_MONITORPOWER)
+    {
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -404,6 +510,10 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
+        set_accessibility_hotkeys_suppressed(true);
+    }
+    if message == wm::WM_KILLFOCUS {
+        set_accessibility_hotkeys_suppressed(false);
     }
     if tequila_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
@@ -453,6 +563,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     let finish = move |how: &str| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
+        set_accessibility_hotkeys_suppressed(false);
+        tequila_gpu::clear_dred_stamp();
         if let Some(then) = then.take() {
             then();
         }
@@ -653,12 +765,22 @@ mod wndproc_tests {
         // Custom message reaches the original ANSI procedure.
         // SAFETY: valid HWND we own.
         assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
+
+        assert!(is_close(wm::WM_CLOSE, 0));
+        assert!(is_close(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 3));
+        assert!(!is_close(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
+        assert!(!is_close(wm::WM_DESTROY, 0));
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 1);
 
         // Hooking the same window a second time must be a no-op (no recursion).
         hook(hwnd);
         // SAFETY: valid HWND we own.
         assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
+
+        assert!(is_close(wm::WM_CLOSE, 0));
+        assert!(is_close(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 3));
+        assert!(!is_close(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
+        assert!(!is_close(wm::WM_DESTROY, 0));
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
 
         // Destroying the window removes its entry on WM_NCDESTROY.

@@ -469,6 +469,21 @@ fn run() -> Result<(i32, String), String> {
         }
         _ => {}
     }
+    match opt(&opts, "large_pages", "default") {
+        "on" | "1" | "true" => {
+            cmd.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
+        }
+        "off" | "0" | "false" => {}
+        _ => {
+            if caps.os_ram_mb >= 28 * 1024 {
+                cmd.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
+            }
+        }
+    }
+    let tex_filter = opt(&opts, "texture_filtering", "default");
+    if matches!(tex_filter, "16x" | "16x-sharp") {
+        cmd.env("TEQUILA_TEXTURE_FILTERING", tex_filter);
+    }
     // Modern KB+M defaults (live auto-switch with gamepad + F10 Controls right-stick bindings).
     cmd.env("TEQUILA_MOUSE_CAMERA", "direct");
     cmd.env("TEQUILA_KEYBOARD_DRIVING", "1");

@@ -12,6 +12,16 @@ thread_local! {
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether Wave32 compute programs with more than 64 threads balance uneven
+/// group-sync barrier counts across acyclic branches (`TEQUILA_EVEN_WAITS`,
+/// default on; `0` disables).
+pub fn even_waits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("TEQUILA_EVEN_WAITS").is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+    })
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -1243,6 +1253,13 @@ impl Shader {
         }
         if super::loop_tails_enabled() {
             self.m.duplicate_loop_tails();
+        }
+        let group = self
+            .host_threads()
+            .filter(|_| self.mesh.is_none())
+            .map_or(0, |t| t.iter().product());
+        if group > 64 && self.wave_size.is_some_and(|w| w < 64) && even_waits_enabled() {
+            self.m.even_syncs();
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.

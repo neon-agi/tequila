@@ -1200,8 +1200,10 @@ fn listed() {
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut known_queued, mut variants, mut without_shader] = [0u64; 4];
+        let mut seen_keys = HashSet::with_capacity(list.len());
         for listed in &list {
+            seen_keys.insert(listed.key());
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1221,14 +1223,37 @@ fn listed() {
                 variants += 1;
             }
         }
+        for listed in super::created::known_variants() {
+            if !seen_keys.insert(listed.key()) {
+                continue;
+            }
+            let shaders: Option<Vec<Arc<Shader>>> = listed
+                .shaders
+                .iter()
+                .map(|(stage, hash)| stored.resolve(stage, hash))
+                .collect();
+            let Some(shaders) = shaders else {
+                continue;
+            };
+            let graphics = listed.graphics();
+            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let p = shared(Pending::new(shaders, graphics));
+            queue(&p);
+            known_queued += 1;
+            if variant {
+                queue(&shared(Pending::quad_of(&p)));
+                variants += 1;
+            }
+        }
         tracing::info!(
             listed = list.len(),
             queued,
+            known_variants_queued = known_queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
+            "pipelines: those of the title's creations in earlier runs are queued (TEQUILA_KNOWN_VARIANTS=0 disables known variants)"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });

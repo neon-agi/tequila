@@ -1114,6 +1114,29 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
     global_table_bound::<1>(context, block)
 }
 
+static TABLE_CONSTANTS: AtomicUsize = AtomicUsize::new(0);
+static TABLE_CONSTANTS_HEAP: AtomicUsize = AtomicUsize::new(0);
+
+fn constants_without_heap(table: u64, buffer: u64, cursors: u64) -> bool {
+    table != 0 && buffer == 0 && cursors == 0
+}
+
+extern "system" fn constants_into_table(context: u64, table: u64, buffer: u64) -> u64 {
+    // SAFETY: the title's eight bytes of frame-heap cursors inside its mapped image.
+    let cursors = unsafe { (TABLE_CONSTANTS_HEAP.load(Ordering::Relaxed) as *const u64).read_volatile() };
+    if constants_without_heap(table, buffer, cursors) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("global tables: constants requested before frame heaps are initialized; skipped");
+        });
+        return 0;
+    }
+    // SAFETY: original function with identical three-integer signature.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TABLE_CONSTANTS.load(Ordering::Acquire)) };
+    original(context, table, buffer)
+}
+
 /// Detours the two functions that bind a global block's shared table in
 /// the image at `base`, if it is a build we have them for, so that one
 /// thread rewrites a block's table in a frame and no other thread records
@@ -1137,6 +1160,55 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
         }
+    }
+    let guard_on = std::env::var_os("TEQUILA_GUARD_LOADING_CONSTANTS")
+        .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+    if guard_on {
+        TABLE_CONSTANTS_HEAP.store(base + tables.constants_heap, Ordering::Relaxed);
+        let f = &tables.constants;
+        // SAFETY: table matches this exact image hash and no title code runs yet.
+        if let Err(e) = unsafe {
+            tequila_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                constants_into_table as *const () as usize,
+                &TABLE_CONSTANTS,
+            )
+        } {
+            tracing::warn!(
+                "hook: global constants at title+{:#x} not placed: {e} (TEQUILA_GUARD_LOADING_CONSTANTS)",
+                f.rva
+            );
+        }
+    }
+}
+
+/// Carries sub-millisecond frame remainder into the title's step timer at >60 FPS
+/// (`TEQUILA_CLOCK_CARRY`, default on; `0` disables).
+pub fn clock_carry(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const FN_RVA: usize = 0x0222_6040;
+    const FN_HEAD: [u8; 12] = [0x45, 0x84, 0xC9, 0x74, 0x51, 0xC5, 0xFA, 0x10, 0x1D, 0x73, 0x3E, 0xF3];
+    const PATCH_RVA: usize = FN_RVA + 0xB7;
+    const OLD: [u8; 3] = [0x89, 0x51, 0x10]; // mov [rcx+10h], edx
+    const NEW: [u8; 3] = [0x89, 0x41, 0x10]; // mov [rcx+10h], eax
+    if std::env::var_os("TEQUILA_CLOCK_CARRY").is_some_and(|v| v.to_str().map(str::trim) == Some("0")) {
+        return;
+    }
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    // SAFETY: read-only check on the matched retail image.
+    let head = unsafe { std::slice::from_raw_parts((base + FN_RVA) as *const u8, FN_HEAD.len()) };
+    if head != FN_HEAD {
+        tracing::warn!("title clock: unexpected prologue at title+{FN_RVA:#x}; clock carry skipped");
+        return;
+    }
+    // SAFETY: verified 3-byte instruction patch before title execution begins.
+    match unsafe { tequila_loader::patch(base + PATCH_RVA, &OLD, &NEW) } {
+        Ok(()) => tracing::info!("title clock: sub-ms frame remainder carried across steps (TEQUILA_CLOCK_CARRY)"),
+        Err(e) => tracing::warn!("title clock: patch at title+{PATCH_RVA:#x} failed: {e}"),
     }
 }
 

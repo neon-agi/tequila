@@ -332,7 +332,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+    // Below the host RAM floor a new card
     // copy is not made either: the copy stays on the host. Uploads that
     // return host memory are never gated on this.
     if !crate::host::host_ram_ok() {

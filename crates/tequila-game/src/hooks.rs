@@ -809,6 +809,10 @@ pub struct GlobalTables {
     /// block (bit 0: written this frame), and the number of blocks.
     pub written: usize,
     pub blocks: usize,
+    /// Function putting global constants into a table being rewritten, and
+    /// the frame-heap cursor qword it draws from (both zero before heaps exist).
+    pub constants: Function,
+    pub constants_heap: usize,
 }
 
 /// What describes the title's descriptor tables to the layer
@@ -1636,6 +1640,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         written: 0x765_1190,
         blocks: 62,
+        constants: Function { rva: 0x4E3_10F0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+        constants_heap: 0x77A_E348,
     }),
     descriptor_tables: Some(DescriptorTables {
         // Each begins with eight pushes and the frame's allocation; the

@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_STATES, D3D12_VIEWPORT, ID3D12CommandQueue, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
@@ -34,6 +37,7 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RES_BACK_BUFFER: u32 = 4;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
@@ -470,6 +474,7 @@ pub(crate) fn tag(
     hudless: &ID3D12Resource,
     hudless_state: D3D12_RESOURCE_STATES,
     size: [u32; 2],
+    bars: Option<D3D12_VIEWPORT>,
 ) -> Option<[ID3D12Resource; 2]> {
     let mut running = held();
     let r = running.as_mut()?;
@@ -510,10 +515,10 @@ pub(crate) fn tag(
     }
     let was_enabled = r.enabled;
     set_enabled(api, r, true);
-    let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
+    let tag = |kind: u32, res: &ID3D12Resource, (base, size): ([u32; 2], [u32; 2]), state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
         validity: RV_ONLY_NOW,
-        base: [0, 0],
+        base,
         size,
         resource: res.as_raw(),
         incoming_state: state.0,
@@ -529,15 +534,20 @@ pub(crate) fn tag(
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();
+    let inputs_area = ([0, 0], input.vectors_size);
+    let picture = picture_area(bars, size);
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, inputs_area, rest));
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, inputs_area, rest));
         }
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, picture, hudless_state));
+        }
+        if code == SUCCESS && bars.is_some() {
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_BACK_BUFFER, hudless, picture, hudless_state));
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
@@ -558,6 +568,16 @@ pub(crate) fn tag(
     Some([input.depth, input.vectors])
 }
 
+fn picture_area(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> ([u32; 2], [u32; 2]) {
+    match bars {
+        None => ([0, 0], size),
+        Some(v) => (
+            [v.TopLeftX.round().max(0.0) as u32, v.TopLeftY.round().max(0.0) as u32],
+            [v.Width.round().max(1.0) as u32, v.Height.round().max(1.0) as u32],
+        ),
+    }
+}
+
 /// XeLL's wait before the frame of `r.id`, once per id (when `TEQUILA_XELL_SLEEP=1|on|true`).
 fn sleep(api: &Api, r: &mut Running) {
     if r.slept != Some(r.id) {
@@ -576,7 +596,16 @@ fn sleep(api: &Api, r: &mut Running) {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let code = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if code != SUCCESS {
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 20 {
+                tracing::warn!(on, code, "XeSS frame generation: could not switch enabled state");
+            }
+            if on {
+                return;
+            }
+        }
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
@@ -587,10 +616,14 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 
 /// Right before the present call: the frame's id handed to the swap chain.
 pub(crate) fn before_present() {
-    let running = held();
+    let mut running = held();
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
-    let Some(r) = running.as_ref() else { return };
+    let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
+    if !std::mem::take(&mut r.tagged) {
+        r.meter.untagged += 1;
+        set_enabled(api, r, false);
+    }
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
@@ -644,5 +677,18 @@ mod tests {
         assert!(should_enable_after_tag(false, 2));
         assert!(should_enable_after_tag(false, 5));
         assert!(should_enable_after_tag(true, 1));
+    }
+
+    #[test]
+    fn picture_area_tracks_letterbox_and_pillarbox_viewports() {
+        assert_eq!(super::picture_area(None, [1920, 1080]), ([0, 0], [1920, 1080]));
+        let letterbox = crate::planes::aspect_viewport_for([1920, 1080], [2560, 1600]);
+        let (base, size) = super::picture_area(letterbox, [1920, 1080]);
+        assert_eq!(base[0], 0);
+        assert!(base[1] > 0 && size[1] < 1080);
+        let pillarbox = crate::planes::aspect_viewport_for([1920, 1080], [3440, 1440]);
+        let (base, size) = super::picture_area(pillarbox, [1920, 1080]);
+        assert_eq!(base[1], 0);
+        assert!(base[0] > 0 && size[0] < 1920);
     }
 }

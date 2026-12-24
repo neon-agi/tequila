@@ -772,6 +772,24 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
+/// Pipelines known to be created only during gameplay (hashes and graphics
+/// state only; no shaders or host paths), merged from verified runs.
+const KNOWN_VARIANTS: &[u8] = include_bytes!("known-variants.bin");
+
+fn known_variants_on() -> bool {
+    std::env::var_os("TEQUILA_KNOWN_VARIANTS").is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+}
+
+/// Known gameplay pipeline variants to pre-queue alongside [`list`] when
+/// their shaders are already present in `created-shaders.bin`.
+pub(crate) fn known_variants() -> Vec<Listed> {
+    if known_variants_on() {
+        parse(KNOWN_VARIANTS).0
+    } else {
+        Vec::new()
+    }
+}
+
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
@@ -782,6 +800,16 @@ pub(crate) fn list() -> Vec<Listed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_variants_parse_completely_and_uniquely() {
+        let (records, whole) = parse(KNOWN_VARIANTS);
+        assert_eq!(whole as usize, KNOWN_VARIANTS.len());
+        assert!(records.len() >= 600, "got {}", records.len());
+        let keys: HashSet<String> = records.iter().map(Listed::key).collect();
+        assert_eq!(keys.len(), records.len(), "known-variants.bin contains duplicate keys");
+        assert!(records.iter().all(|r| !r.shaders.is_empty() && r.state.is_some()));
+    }
 
     fn keys(list: &[(String, u32)]) -> Vec<&str> {
         list.iter().map(|(key, _)| key.as_str()).collect()

@@ -67,6 +67,62 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
     }
 }
 
+const PIPELINE_NOTES: [&str; 2] = ["driver-faults.txt", "warm-bad.txt"];
+const RECIPES_FILE: &str = "created-pipelines.bin";
+const RECIPES_TAG: &[u8; 8] = b"VICPSOS1";
+const RECIPES_TAKEN: usize = 8000;
+const RECIPES_MAX: u64 = 256 << 20;
+
+fn last_recipes(bytes: &[u8], most: usize) -> Option<Vec<u8>> {
+    let records = bytes.strip_prefix(RECIPES_TAG)?;
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while let Some((len, rest)) = records[at..].split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize;
+        if len > rest.len() {
+            break;
+        }
+        starts.push(at);
+        at += 4 + len;
+    }
+    let from = *starts.get(starts.len().saturating_sub(most))?;
+    Some([RECIPES_TAG.as_slice(), &records[from..at]].concat())
+}
+
+fn deflated_raw(data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut deflate = zlib_rs::Deflate::new(6, false, 15);
+    let mut out = vec![0u8; data.len().saturating_sub(1)];
+    if out.is_empty() {
+        return None;
+    }
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        match deflate.compress(&data[in_pos..], &mut out[out_pos..], zlib_rs::DeflateFlush::Finish) {
+            Ok(zlib_rs::Status::StreamEnd) => {
+                let written = deflate.total_out() as usize;
+                out.truncate(written);
+                return (written < data.len()).then_some(out);
+            }
+            Ok(zlib_rs::Status::Ok) => {
+                let next_in = deflate.total_in() as usize;
+                let next_out = deflate.total_out() as usize;
+                if next_in == in_pos && next_out == out_pos {
+                    return None;
+                }
+                in_pos = next_in;
+                out_pos = next_out;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Writes a standard ZIP file, using raw DEFLATE (method 8) whenever smaller
+/// and Store (method 0) otherwise.
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
@@ -76,35 +132,39 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let name_bytes = name.as_bytes();
         let crc = crc32(data);
         let size = data.len() as u32;
+        let packed = deflated_raw(data);
+        let method: u16 = if packed.is_some() { 8 } else { 0 };
+        let stored = packed.as_deref().unwrap_or(data);
+        let packed_size = stored.len() as u32;
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
         local.extend_from_slice(&0u16.to_le_bytes()); // flags
-        local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        local.extend_from_slice(&method.to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
         local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&packed_size.to_le_bytes());
         local.extend_from_slice(&size.to_le_bytes());
         local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // extra len
         local.extend_from_slice(name_bytes);
 
         f.write_all(&local)?;
-        f.write_all(data)?;
+        f.write_all(stored)?;
 
         // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&packed_size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
@@ -115,7 +175,7 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name_bytes);
 
-        offset = offset.wrapping_add((local.len() + data.len()) as u32);
+        offset = offset.wrapping_add((local.len() + stored.len()) as u32);
     }
 
     let cd_offset = offset;
@@ -188,6 +248,24 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+    }
+
+    // 4. Pipeline diagnostics and tail of created-pipelines.bin
+    let pipe_dir = std::env::var_os("TEQUILA_PIPELINE_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("cache").join("pipelines"));
+    for name in PIPELINE_NOTES {
+        let p = pipe_dir.join(name);
+        if p.is_file() {
+            add_file(format!("cache/pipelines/{name}"), &p);
+        }
+    }
+    let recipes_path = pipe_dir.join(RECIPES_FILE);
+    if recipes_path.is_file()
+        && fs::metadata(&recipes_path).is_ok_and(|m| m.len() <= RECIPES_MAX)
+        && let Some(last) = fs::read(&recipes_path).ok().and_then(|b| last_recipes(&b, RECIPES_TAKEN))
+    {
+        entries.push(("cache/pipelines/created-pipelines-last.bin".to_owned(), last));
     }
 
     let stamp = SystemTime::now()
@@ -267,5 +345,41 @@ mod encoding_tests {
             decode_text(b"caf\xE9 crash at +0x19f4f58"),
             "caf\u{FFFD} crash at +0x19f4f58"
         );
+    }
+
+    #[test]
+    fn deflated_raw_round_trips_and_shrinks_logs() {
+        let sample = "2026-12-25 INFO sample repetitive log line for compression check\n"
+            .repeat(200)
+            .into_bytes();
+        let packed = super::deflated_raw(&sample).expect("compressible log");
+        assert!(packed.len() < sample.len() / 5);
+        let mut infl = zlib_rs::Inflate::new(false, 15);
+        let mut out = vec![0u8; sample.len() + 64];
+        let status = infl.decompress(&packed, &mut out, zlib_rs::InflateFlush::Finish).expect("inflate");
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        assert_eq!(&out[..infl.total_out() as usize], sample.as_slice());
+    }
+
+    #[test]
+    fn last_recipes_keeps_only_whole_trailing_records() {
+        let mut bytes = super::RECIPES_TAG.to_vec();
+        for body in [b"one".as_slice(), b"two", b"three"] {
+            bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(body);
+        }
+        let tail = super::last_recipes(&bytes, 2).expect("tail");
+        let mut expected = super::RECIPES_TAG.to_vec();
+        for body in [b"two".as_slice(), b"three"] {
+            expected.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            expected.extend_from_slice(body);
+        }
+        assert_eq!(tail, expected);
+        assert_eq!(super::last_recipes(&bytes[..bytes.len() - 1], 1), {
+            let mut e = super::RECIPES_TAG.to_vec();
+            e.extend_from_slice(&3u32.to_le_bytes());
+            e.extend_from_slice(b"two");
+            Some(e)
+        });
     }
 }

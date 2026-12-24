@@ -331,12 +331,13 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if !(5..=MAX_DISPLACED).contains(&old.len()) {
         return Err(DetourError::Length(old.len()));
     }
-    if stub.len() > SLOT {
+    let need = stub.len().max(SLOT).next_multiple_of(16);
+    if stub.is_empty() || need > PAGE {
         return Err(DetourError::Length(stub.len()));
     }
     let at = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + need <= PAGE;
         let index = match pages.iter().position(serves) {
             Some(index) => index,
             None => {
@@ -356,7 +357,7 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
             VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
             FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
         }
-        pages[index].1 = used + SLOT;
+        pages[index].1 = used + need;
         page + used
     };
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
@@ -365,4 +366,33 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+
+    #[test]
+    fn call_stub_handles_stub_larger_than_single_slot() {
+        // 56-byte stub: 50 NOPs + `mov eax, 0x12345678` + `ret` (exceeds SLOT = 48).
+        let mut stub = vec![0x90u8; 50];
+        stub.extend_from_slice(&[0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3]);
+        assert!(stub.len() > SLOT);
+
+        // Target function: 6 NOPs + `ret` in its own executable page.
+        let orig: [u8; 6] = [0x90; 6];
+        // SAFETY: allocates a private RWX page for this test and frees it before returning.
+        let code = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as *mut u8;
+        assert!(!code.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(orig.as_ptr(), code, orig.len());
+            *code.add(orig.len()) = 0xC3; // ret
+            call_stub(code as usize, &orig, &stub).expect("call_stub should accept >48B stub");
+            let f: extern "system" fn() -> u32 = std::mem::transmute(code);
+            let got = f();
+            VirtualFree(code as *mut _, 0, MEM_RELEASE);
+            assert_eq!(got, 0x1234_5678);
+        }
+    }
 }

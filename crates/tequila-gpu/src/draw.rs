@@ -1660,11 +1660,15 @@ fn table_constants(
         drop(named);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
-    if crate::host::late()
-        && crate::host::flights_write(address as usize, address as usize + size as usize)
+    let addr = address as usize;
+    let end = addr.saturating_add(size as usize);
+    let flight_written = crate::host::late() && crate::host::flights_write(addr, end);
+    let part_written = list.part_writes_touch(addr, end);
+    if (flight_written || part_written)
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
+        && (!flight_written || crate::host::flights_write_only(&shadow, addr, end))
+        && (!part_written || list.part_writes_only(&shadow, addr, end))
         && let Some(at) = on_card(&shadow, 0)
     {
         return Some(at);
@@ -2017,15 +2021,20 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         shadow.refresh(list, address, len, ask);
         return Some(gpu);
     }
-    // Memory the GPU owns: from its host copy, on the card where the list
-    // stands.
-    if shadow.owned() {
+    // Memory the GPU owns or an earlier cut part of this list wrote: read
+    // from its host copy on the card where the list stands.
+    let addr = address as usize;
+    let end = addr.saturating_add(len as usize);
+    let part_written = list.part_writes_touch(addr, end) && list.part_writes_only(&shadow, addr, end);
+    if shadow.owned() || part_written {
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
+        if shadow.owned() {
+            crate::regions::refused(crate::regions::Refused::Constants, addr, len as usize);
+        }
     }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);

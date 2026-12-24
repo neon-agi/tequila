@@ -709,6 +709,10 @@ struct Lower<'a> {
     mbcnt_lo_all: HashMap<V, bool>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Standalone `s_waitcnt_vscnt null, 0` barriers to emit in compute shaders: (ir_block, inst_index) -> dx.op.barrier mode.
+    store_waits: HashMap<(usize, usize), u32>,
+    /// Machine offsets where the two halves of a console wave64 group must meet on wave32 hosts.
+    halves_meet: &'static [usize],
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -4477,6 +4481,81 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_TYPED_ATOMIC64_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`) on native Windows.
+pub fn set_host_intel(on: bool) {
+    HOST_IS_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_intel`] said the host GPU is Intel on native Windows.
+pub fn host_intel() -> bool {
+    HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether to lower 64-bit typed `image_atomic_umax` via
+/// ROV (pixel) or globally-coherent retry loop (compute) when the host GPU
+/// lacks `AtomicInt64OnTypedResourceSupported`.
+pub fn set_host_typed_atomic64_fallback(on: bool) {
+    HOST_TYPED_ATOMIC64_FALLBACK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether 64-bit typed `image_atomic_umax` uses the non-atomic fallback
+/// (`TEQUILA_TYPED_ATOMIC64_FALLBACK=0|1`, default from [`set_host_typed_atomic64_fallback`]).
+pub fn host_typed_atomic64_fallback() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| match std::env::var("TEQUILA_TYPED_ATOMIC64_FALLBACK").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    });
+    ov.unwrap_or_else(|| HOST_TYPED_ATOMIC64_FALLBACK.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether `med3` selects its NaN fallback as integer bits so Intel's compiler
+/// cannot fold it to a plain min/max (`TEQUILA_INTEL_MEDIAN_BITS=0|1`, default
+/// ON on Intel hosts, never on AMD).
+pub fn intel_median_bits() -> bool {
+    if host_is_amd() {
+        return false;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| match std::env::var("TEQUILA_INTEL_MEDIAN_BITS").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    });
+    ov.unwrap_or_else(host_intel)
+}
+
+/// Whether standalone `s_waitcnt_vscnt null, 0` instructions in compute shaders
+/// emit a UAV memory barrier (`TEQUILA_STORE_WAITS`, default ON; `0` disables).
+pub fn store_waits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TEQUILA_STORE_WAITS").is_none_or(|v| v.to_str().map(str::trim) != Some("0")))
+}
+
+/// Whether listed compute programs insert a Wave32 half-wave barrier
+/// (`TEQUILA_HALVES_MEET`, default ON; `0` disables).
+pub fn halves_meet_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TEQUILA_HALVES_MEET").is_none_or(|v| v.to_str().map(str::trim) != Some("0")))
+}
+
+/// Whether shared light-word masks are preserved across Wave32 halves
+/// (`TEQUILA_LIGHT_WORDS_SHARED`, default ON; `0` disables).
+pub fn light_words_shared_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TEQUILA_LIGHT_WORDS_SHARED").is_none_or(|v| v.to_str().map(str::trim) != Some("0")))
+}
+
+/// Whether nested non-barrier loops avoid multiplying iteration limits
+/// (`TEQUILA_LOOP_LIMIT_NESTS`, default ON; `0` disables).
+pub fn loop_limit_nests_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TEQUILA_LOOP_LIMIT_NESTS").is_none_or(|v| v.to_str().map(str::trim) != Some("0")))
+}
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
@@ -5559,6 +5638,16 @@ impl<'a> Lower<'a> {
             mesh_counts: None,
             mbcnt_lo_all: HashMap::new(),
             no_barrier,
+            store_waits: if x.native.stage == HwStage::Cs {
+                kept_store_waits(p, x.st)
+            } else {
+                HashMap::new()
+            },
+            halves_meet: if LANE_PAIRS.get() {
+                &[]
+            } else {
+                super::by_hash::current_lowering().halves_meet
+            },
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -6379,6 +6468,8 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                self.halves_meet(&p.blocks[b].insts[i]);
+                self.store_wait(b, i);
                 if self
                     .mesh_alloc
                     .as_ref()
@@ -6395,6 +6486,7 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
                     }
@@ -6404,6 +6496,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            self.store_wait(b, i);
             if self
                 .mesh_alloc
                 .as_ref()
@@ -8017,6 +8110,12 @@ impl<'a> Lower<'a> {
         let nan_3 = self.is_nan_f32(third);
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        if !amd_fast_lower() && intel_median_bits() {
+            let least_bits = self.as_int(least);
+            let median_bits = self.as_int(median);
+            let picked = self.s.m.select(c, nan, least_bits, median_bits);
+            return self.as_float(picked);
+        }
         self.s.m.select(c, nan, least, median)
     }
 
@@ -8350,6 +8449,27 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    fn halves_meet(&mut self, inst: &Inst) {
+        if !self.halves_meet.contains(&inst.machine.offset) {
+            return;
+        }
+        self.close_span();
+        let mode = self.s.m.i32(1 | 2 | 8);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    fn store_wait(&mut self, b: usize, i: usize) {
+        let Some(mode) = self.store_waits.remove(&(b, i)) else {
+            return;
+        };
+        self.close_span();
+        let c = self.cur;
+        let mode_v = self.s.m.i32(mode);
+        let void = self.s.t.void;
+        self.s.op(c, "barrier", Attr::NoDuplicate, void, 80, &[mode_v]);
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -16512,6 +16632,69 @@ impl<'a> Lower<'a> {
             };
             let width = if wide { 2 } else { 1 };
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
+            if op == "umax"
+                && wide
+                && host_typed_atomic64_fallback()
+                && !(cache.glc && !self.s.pixel)
+            {
+                let pixel = self.s.pixel;
+                if let [x, y, z] = cs[..] {
+                    self.s.flags |= flags::TYPED_UAV_LOADS | if pixel { flags::ROVS } else { 0 };
+                    let view = if pixel { 0x2000 } else { 0x4000 };
+                    let h = self.handle(site, src, false, (kind | 0x1000 | view, 0x205))?;
+                    let open = self.begin_guarded(guard);
+                    let (before, i32t, void) = (self.cur, self.s.t.i32, self.s.t.void);
+                    let iu = self.s.m.undef(i32t);
+                    let [look, write, done] = [(); 3].map(|()| self.s.m.new_block());
+                    self.s.m.terminate(before, Term::Br(look));
+                    let tries = (!pixel).then(|| self.s.m.phi(look, i32t));
+                    let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                    let texel = self.s.op(
+                        look,
+                        "textureLoad.i32",
+                        Attr::ReadOnly,
+                        ret,
+                        66,
+                        &[h, iu, x, y, z, iu, iu, iu],
+                    );
+                    let old_low = self.s.m.extract(look, texel, 0);
+                    let old_high = self.s.m.extract(look, texel, 1);
+                    let above = self.s.m.cmp(look, pred::IUGT, vals[1], old_high);
+                    let level = self.s.m.cmp(look, pred::EQ, vals[1], old_high);
+                    let over = self.s.m.cmp(look, pred::IUGT, vals[0], old_low);
+                    let tie = self.s.m.bin(look, Bin::And, level, over);
+                    let mut go = self.s.m.bin(look, Bin::Or, above, tie);
+                    if let Some(tries_phi) = tries {
+                        let most = self.s.m.i32(16);
+                        let left = self.s.m.cmp(look, pred::IULT, tries_phi, most);
+                        go = self.s.m.bin(look, Bin::And, go, left);
+                    }
+                    self.s.m.terminate(look, Term::CondBr(go, write, done));
+                    let all = self.s.m.i8(0xF);
+                    self.s.op(
+                        write,
+                        "textureStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        67,
+                        &[h, x, y, z, vals[0], vals[1], vals[0], vals[0], all],
+                    );
+                    if let Some(tries_phi) = tries {
+                        let zero = self.s.m.i32(0);
+                        let one = self.s.m.i32(1);
+                        let next = self.s.m.bin(write, Bin::Add, tries_phi, one);
+                        self.s.m.set_phi(tries_phi, vec![(zero, before), (next, write)]);
+                    }
+                    self.s.m.terminate(write, Term::Br(if pixel { done } else { look }));
+                    self.cur = done;
+                    let kept = [(old_low, vals[0]), (old_high, vals[1])];
+                    let out = self.end_guarded(open, if cache.glc { &kept } else { &[] });
+                    for (value, to) in out.into_iter().zip(reg..) {
+                        self.write(inst, Reg::V(to), value, None);
+                    }
+                    return Ok(());
+                }
+            }
             let (ty, component) = if wide {
                 self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
                 (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view
@@ -17720,7 +17903,7 @@ impl<'a> Lower<'a> {
                 // float store; through a view of an integer format the
                 // program picks from the heap, as the host's table of
                 // strides marks it ([`Self::integer_view`]), it is a 16-bit
-                // cool_fox 9a6c829d6: the face network keeps its tensors in
+                // The face network keeps its tensors in
                 // UINT views). The handle stays a float one, whose bits the
                 // drivers pass.
                 // shortcut: a view a table holds at a place not every access
@@ -18532,7 +18715,7 @@ impl<'a> Lower<'a> {
     /// its one exit, where the latch's own count would add a second one, a return from the
     /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
     /// made AMD's compiler keep the values of the whole program live through its loops
-    /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
+    /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144).
     fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
         // (Not where the other side is itself a back edge, "continue" of an outer loop: that
         // edge must keep its own count, `count_iteration`, which the fold would skip.)
@@ -18718,6 +18901,9 @@ impl<'a> Lower<'a> {
                     (taken, not_taken)
                 };
                 if self.rpo[out] <= self.rpo[e] || self.rpo[stay] <= self.rpo[e] {
+                    continue;
+                }
+                if loop_limit_nests_enabled() && self.counters.contains_key(&out) {
                     continue;
                 }
                 if self.folded_latch(e, taken, not_taken).is_some()
@@ -20418,4 +20604,81 @@ mod walked_tests {
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
     }
+
+    #[test]
+    fn phase2_flags_default_cleanly() {
+        assert!(super::store_waits_enabled());
+        assert!(super::halves_meet_enabled());
+        assert!(super::light_words_shared_enabled());
+        assert!(super::loop_limit_nests_enabled());
+        assert!(!super::intel_median_bits() || !super::host_is_amd());
+    }
+}
+
+fn kept_store_waits(p: &Program, st: &Structured) -> HashMap<(usize, usize), u32> {
+    if p.store_waits.is_empty() || !store_waits_enabled() {
+        return HashMap::new();
+    }
+    let writes_a_uav = |inst: &Inst| {
+        let name = inst.name();
+        (name.contains("store") || name.contains("atomic"))
+            && match inst.fields {
+                Fields::Image { .. } | Fields::Buffer { .. } => true,
+                Fields::Flat { .. } => name.starts_with("global_"),
+                _ => false,
+            }
+    };
+    let touches_a_view = |inst: &Inst| {
+        let loads = inst.name().contains("load")
+            && match inst.fields {
+                Fields::Image { .. } | Fields::Buffer { .. } => true,
+                Fields::Flat { .. } => inst.name().starts_with("global_"),
+                _ => false,
+            };
+        loads || writes_a_uav(inst)
+    };
+    let reachable = |from: usize, count: usize, step: &dyn Fn(usize) -> Vec<usize>| {
+        let mut met = vec![false; count];
+        let mut work = step(from);
+        while let Some(b) = work.pop() {
+            if !std::mem::replace(&mut met[b], true) {
+                work.extend(step(b));
+            }
+        }
+        met
+    };
+    let count = p.blocks.len();
+    let mut starts: Vec<usize> = p.blocks.iter().map(|b| b.offset).collect();
+    starts.sort_unstable();
+    let together = all_lane_blocks(st).zip(own_loop_tests(st));
+    let mut found = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        let end = starts
+            .get(starts.partition_point(|&at| at <= block.offset))
+            .copied()
+            .unwrap_or(usize::MAX);
+        for &at in p.store_waits.iter().filter(|&&at| (block.offset..end).contains(&at)) {
+            let i = block
+                .insts
+                .iter()
+                .position(|x| x.machine.offset > at)
+                .unwrap_or(block.insts.len());
+            let (before, after) = block.insts.split_at(i);
+            let written = before.iter().any(writes_a_uav)
+                || p.blocks
+                    .iter()
+                    .zip(reachable(b, count, &|x| p.blocks[x].preds.clone()))
+                    .any(|(blk, m)| m && blk.insts.iter().any(writes_a_uav));
+            let touched = after.iter().any(touches_a_view)
+                || p.blocks
+                    .iter()
+                    .zip(reachable(b, count, &|x| p.blocks[x].exit.successors().into_iter().collect()))
+                    .any(|(blk, m)| m && blk.insts.iter().any(touches_a_view));
+            if written && touched {
+                let every = together.as_ref().is_some_and(|(all, tests)| all[b] && !tests[b]);
+                found.insert((b, i), if every { 1 | 2 | 8 } else { 2 });
+            }
+        }
+    }
+    found
 }

@@ -784,7 +784,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 
 /// The least free physical RAM, in MiB, for making new host copies
 /// (`TEQUILA_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
-/// Ported from Kelvaroq's 0091 host RAM floor: a run there died
+/// Host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
 /// out.
@@ -804,7 +804,7 @@ fn host_ram_floor_from(value: Option<&str>) -> u64 {
 
 /// Whether new host copies may be made with `avail` bytes of free
 /// physical RAM: always when the floor is off or RAM could not be asked
-/// (an unanswerable host counts as room, as in Kelvaroq's gate).
+/// (an unanswerable host counts as room).
 fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
     floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
 }
@@ -2126,6 +2126,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
+            write_dred_stamp();
             text.push_str(&format!("; device removed: {e}"));
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
@@ -2428,6 +2429,32 @@ fn create() -> windows::core::Result<Host> {
         let is_intel_native = is_intel();
         tequila_shader::emit::set_host_amd(is_amd);
         tequila_shader::emit::set_host_nvidia(is_nvidia);
+        tequila_shader::emit::set_host_intel(is_intel_native);
+        let (rovs_ok, typed_uav_ok, atomic64_typed_ok) = {
+            let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            let o0_ok = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o0).cast(), size_of_val(&o0) as u32)
+                .is_ok();
+            let mut o9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+            let o9_ok = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, (&raw mut o9).cast(), size_of_val(&o9) as u32)
+                .is_ok();
+            (
+                o0_ok && o0.ROVsSupported.as_bool(),
+                o0_ok && o0.TypedUAVLoadAdditionalFormats.as_bool(),
+                o9_ok && o9.AtomicInt64OnTypedResourceSupported.as_bool(),
+            )
+        };
+        let typed_atomic64_fallback = is_intel_native && !atomic64_typed_ok && rovs_ok && typed_uav_ok;
+        tequila_shader::emit::set_host_typed_atomic64_fallback(typed_atomic64_fallback);
+        if is_intel_native && !atomic64_typed_ok {
+            tracing::info!(
+                rovs = rovs_ok,
+                typed_uav_loads = typed_uav_ok,
+                fallback = typed_atomic64_fallback,
+                "host device: Intel lacks AtomicInt64OnTypedResourceSupported (64-bit typed max fallback configured)"
+            );
+        }
         if is_nvidia {
             tracing::info!(
                 card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
@@ -2735,6 +2762,12 @@ pub(crate) struct HostList {
     /// Barrier entries carried over from earlier cut parts of the same title
     /// list so `layout_of_now` sees them without double-applying them on submit.
     prior_entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// Buffer ranges written on the GPU (`(owner_shadow_ptr, from, to)`) by
+    /// earlier unsubmitted cut parts of this same title list (`TEQUILA_PART_WRITES`).
+    prior_gpu_writes: Mutex<Vec<(usize, usize, usize)>>,
+    /// True when `prior_gpu_writes` may be non-empty, avoiding mutex overhead
+    /// on uncut command lists.
+    has_prior_gpu_writes: std::sync::atomic::AtomicBool,
     /// Whether a mesh pipeline is currently bound on this host list (Intel `mesh_rest`).
     mesh_bound: std::sync::atomic::AtomicBool,
     /// Raw pointer to the graphics root signature bound alongside the mesh pipeline.
@@ -3579,16 +3612,80 @@ fn record_twin_copy(
     }
 }
 
+/// Directory holding `dred-next-run.txt` (set from `<cache_dir>` at startup).
+static DRED_STAMP_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Sets the cache directory used to persist the one-session post-crash DRED
+/// auto-arm stamp (`dred-next-run.txt`). Call before device creation.
+pub fn set_dred_cache_dir(dir: std::path::PathBuf) {
+    let _ = DRED_STAMP_DIR.set(dir);
+}
+
+fn dred_stamp_path() -> Option<std::path::PathBuf> {
+    DRED_STAMP_DIR.get().map(|d| d.join("dred-next-run.txt"))
+}
+
+fn dred_stamp_matches(contents: &str, version: &str) -> bool {
+    let trimmed = contents.trim();
+    !trimmed.is_empty() && !version.is_empty() && trimmed == version
+}
+
+fn write_dred_stamp() {
+    if let Some(path) = dred_stamp_path() {
+        let _ = std::fs::write(&path, crate::build_version());
+    }
+}
+
+/// Removes `dred-next-run.txt` after a session exits cleanly without GPU removal.
+pub fn clear_dred_stamp() {
+    if let Some(path) = dred_stamp_path() {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Whether `TEQUILA_PART_WRITES` propagates GPU buffer writes across cut list parts.
+pub(crate) fn part_writes_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("TEQUILA_PART_WRITES")
+            .and_then(|v| v.to_str().map(str::to_owned))
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        if !on {
+            tracing::info!("command lists: TEQUILA_PART_WRITES=0 (cut parts do not carry GPU buffer writes)");
+        }
+        on
+    })
+}
+
+fn dred_decision(env_val: Option<&str>, stamp_matches: bool) -> (bool, bool) {
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "disabled") => (false, false),
+        Some(_) => (true, false),
+        None if stamp_matches => (true, true),
+        None => (false, false),
+    }
+}
+
 /// Whether device-removed data is on (`TEQUILA_D3D12_DRED`, in every
-/// build): the runtime keeps each list's commands by kind and how far the
-/// card came in it, and names what a faulting address lies in. A diagnostics
-/// build notes every command for it ([`HostList::note_op`]); a build
-/// without, the program of each of the title's draws and dispatches
-/// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
+/// build, or auto-armed for one session after a prior GPU removal/hang via
+/// `dred-next-run.txt`): the runtime keeps each list's commands by kind and
+/// how far the card came in it, and names what a faulting address lies in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("TEQUILA_D3D12_DRED").is_some())
+    *ON.get_or_init(|| {
+        let env_val = std::env::var("TEQUILA_D3D12_DRED").ok();
+        let stamp_ok = dred_stamp_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|text| dred_stamp_matches(&text, crate::build_version()));
+        let (on, auto) = dred_decision(env_val.as_deref(), stamp_ok);
+        if auto {
+            tracing::warn!(
+                version = crate::build_version(),
+                "DRED: auto-armed for this session after previous GPU device removal/hang"
+            );
+        }
+        on
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -7490,6 +7587,8 @@ impl Host {
                 named: Mutex::default(),
                 entries: Mutex::default(),
                 prior_entries: Mutex::default(),
+                prior_gpu_writes: Mutex::default(),
+                has_prior_gpu_writes: std::sync::atomic::AtomicBool::new(false),
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 mesh_root: std::sync::atomic::AtomicUsize::new(0),
                 away: Mutex::default(),
@@ -9920,8 +10019,13 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            let began = std::time::Instant::now();
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            let ms = began.elapsed().as_millis();
+            if ms >= 20 {
+                tracing::info!(queue, lists = lists.len(), ms, "d3d12 stall: ExecuteCommandLists took >= 20 ms");
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11359,6 +11463,14 @@ impl Host {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
+        // Snapshot in-flight lists when the caller (e.g. a side-list copy,
+        // view creation, or watchdog thread) didn't pass them, waiting briefly
+        // up to 250 ms if another thread is mutating `LINE`.
+        let inflight_snap: Vec<InflightNoteSnap> = if runs.is_empty() {
+            try_snapshot_inflight_notes(std::time::Duration::from_millis(250))
+        } else {
+            Vec::new()
+        };
         let mut text = String::new();
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
@@ -11409,7 +11521,10 @@ impl Host {
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let index = runs
+                    .iter()
+                    .position(|r| Some(r.list.as_raw()) == ours)
+                    .or_else(|| inflight_snap.iter().position(|s| Some(s.list_raw) == ours));
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -11426,25 +11541,27 @@ impl Host {
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let snap = if run.is_none() {
+                        inflight_snap.iter().find(|s| Some(s.list_raw) == list)
+                    } else {
+                        None
+                    };
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
+                    let markers: Vec<(u32, String)> = if let Some(r) = run {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                        resolve_breadcrumb_markers(history, &notes, fault_va)
+                    } else if let Some(s) = snap {
+                        resolve_breadcrumb_markers(history, &s.notes, fault_va)
+                    } else {
+                        Vec::new()
+                    };
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
                         let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
+                    } else if let Some(s) = snap {
+                        text.push_str(&format!(", its pipelines {:?}", s.pipelines));
                     }
                 }
                 plain = p.pNext;
@@ -11796,6 +11913,8 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.prior_entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.prior_gpu_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_prior_gpu_writes.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
         self.mesh_root.store(0, Ordering::Relaxed);
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11997,13 +12116,73 @@ impl HostList {
         replaced
     }
 
-    /// Carries this list's barrier entries (prior + own) into `next.prior_entries`
-    /// across a cut part boundary without mutating `next.entries`.
+    /// Carries this list's barrier entries (prior + own) and GPU-written
+    /// buffer ranges (`TEQUILA_PART_WRITES`) into `next` across a cut part
+    /// boundary without mutating `next.entries` or `next.deferred`.
     pub(crate) fn carry_entries_to(&self, next: &HostList) {
         let mut dst = next.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
         dst.clear();
         dst.extend(self.prior_entries.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
         dst.extend(self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+        drop(dst);
+        if part_writes_enabled() {
+            let mut writes = next.prior_gpu_writes.lock().unwrap_or_else(|e| e.into_inner());
+            writes.clear();
+            if self.has_prior_gpu_writes.load(Ordering::Relaxed) {
+                writes.extend(self.prior_gpu_writes.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+            }
+            for step in &self.deferred().copies {
+                if let Step::GpuWrite(shadow, addr, len) = step {
+                    if *len > 0 {
+                        writes.push((
+                            std::sync::Arc::as_ptr(shadow) as usize,
+                            *addr,
+                            addr.saturating_add(*len),
+                        ));
+                    }
+                }
+            }
+            for (shadow, addr, len) in self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if *len > 0 {
+                    writes.push((
+                        std::sync::Arc::as_ptr(shadow) as usize,
+                        *addr,
+                        addr.saturating_add(*len),
+                    ));
+                }
+            }
+            let non_empty = !writes.is_empty();
+            drop(writes);
+            next.has_prior_gpu_writes.store(non_empty, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether an earlier unsubmitted cut part of this title command list
+    /// declared a GPU write overlapping title range `[from, to)`.
+    pub(crate) fn part_writes_touch(&self, from: usize, to: usize) -> bool {
+        if !self.has_prior_gpu_writes.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.prior_gpu_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(_, a, b)| a < to && from < b)
+    }
+
+    /// Whether every GPU write recorded by earlier cut parts overlapping
+    /// `[from, to)` targets the host copy `copy`.
+    pub(crate) fn part_writes_only(&self, copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
+        if !self.has_prior_gpu_writes.load(Ordering::Relaxed) {
+            return true;
+        }
+        let owner = copy as *const crate::shadow::Shadow as usize;
+        self.prior_gpu_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(_, a, b)| a < to && from < b)
+            .all(|&(o, _, _)| o == owner)
     }
 
     /// The host layout of flattened subresource `subresource` of `copy` at
@@ -15385,7 +15564,7 @@ impl Host {
             // one. Copied whole, that is the game's picture; else it is the back buffer once the first plane is
             // drawn on it scaled, below, as Intel's swap chain takes no HUD-less picture of another size than its
             if whole {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height], None) {
                     copy.hold(Box::new(inputs));
                 }
             }
@@ -15406,7 +15585,8 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                     // Taken now (valid only now), before the interface planes go over it; left as a render target.
-                    if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
+                    let bars = crate::planes::aspect_viewport([width, height]);
+                    if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height], bars) {
                         copy.hold(Box::new(inputs));
                     }
                 }
@@ -17007,6 +17187,61 @@ fn in_flight_report(
     (text, pixels)
 }
 
+struct InflightNoteSnap {
+    list_raw: *mut core::ffi::c_void,
+    notes: Vec<Note>,
+    pipelines: std::collections::BTreeSet<String>,
+}
+
+fn try_snapshot_inflight_notes(wait: std::time::Duration) -> Vec<InflightNoteSnap> {
+    let deadline = std::time::Instant::now() + wait;
+    let guard = loop {
+        match LINE.try_lock() {
+            Ok(g) => break g,
+            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Vec::new();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for item in &guard.line {
+        if let Late::Run(flight) = item {
+            for &idx in &flight.order {
+                let r = flight.lists[idx].host();
+                let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                out.push(InflightNoteSnap {
+                    list_raw: r.list.as_raw(),
+                    notes,
+                    pipelines,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn resolve_breadcrumb_markers(
+    history: &[D3D12_AUTO_BREADCRUMB_OP],
+    notes: &[Note],
+    fault_va: Option<u64>,
+) -> Vec<(u32, String)> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .zip(notes.iter())
+        .map(|((at, _), (note, range))| {
+            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+            (at as u32, format!("{note}{}", place.unwrap_or_default()))
+        })
+        .collect()
+}
+
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), by kind, and what the markers just
@@ -17176,6 +17411,49 @@ mod in_flight_tests {
         assert!(after_text.starts_with(", commands 16..18 between its barriers:"), "{after_text}");
         assert!(!after_text.contains("3ded230430ee2590"), "leaked across barrier: {after_text}");
         assert_eq!(after_pixels, vec![0xd361_48c3_4da5_3e8c]);
+    }
+
+    #[test]
+    fn dred_stamp_and_decision_rules() {
+        assert!(dred_stamp_matches("v3.3.0\n", "v3.3.0"));
+        assert!(!dred_stamp_matches("v3.2.1", "v3.3.0"));
+        assert!(!dred_stamp_matches("", "v3.3.0"));
+        assert_eq!(dred_decision(None, false), (false, false));
+        assert_eq!(dred_decision(None, true), (true, true));
+        assert_eq!(dred_decision(Some("0"), true), (false, false));
+        assert_eq!(dred_decision(Some("off"), true), (false, false));
+        assert_eq!(dred_decision(Some("1"), false), (true, false));
+    }
+
+    #[test]
+    fn resolve_breadcrumb_markers_pairs_setmarkers_in_order() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+        ];
+        let notes = [
+            ("draw a".to_owned(), None),
+            ("dispatch b".to_owned(), None),
+        ];
+        let markers = resolve_breadcrumb_markers(&history, &notes, None);
+        assert_eq!(markers, vec![(0, "draw a".to_owned()), (2, "dispatch b".to_owned())]);
+        let (report, _) = in_flight_report(&history, &markers, 3);
+        assert!(report.contains("dispatch b"), "{report}");
+    }
+
+    #[test]
+    fn part_write_overlap_checks_owner_and_bounds() {
+        let writes = [(0x100usize, 0x1000usize, 0x1400usize), (0x200, 0x2000, 0x2100)];
+        let touches_fn = |from: usize, to: usize| writes.iter().any(|&(_, a, b)| a < to && from < b);
+        let only_fn = |owner: usize, from: usize, to: usize| {
+            writes.iter().filter(|&&(_, a, b)| a < to && from < b).all(|&(o, _, _)| o == owner)
+        };
+        assert!(touches_fn(0x1100, 0x1200));
+        assert!(only_fn(0x100, 0x1100, 0x1200));
+        assert!(!only_fn(0x200, 0x1100, 0x1200));
+        assert!(!touches_fn(0x1400, 0x1500));
     }
 }
 

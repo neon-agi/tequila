@@ -23,6 +23,8 @@ pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    title_bias: i32,
+    d16: bool,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -66,6 +68,8 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            title_bias: 0,
+            d16: false,
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -181,7 +185,26 @@ fn host_blend_for(
     host
 }
 
+fn d16_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("TEQUILA_D16_BIAS").is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+    })
+}
+
+fn d16_scaled_bias(bias: i32, d16: bool, enabled: bool) -> i32 {
+    if d16 && enabled {
+        bias.saturating_mul(256)
+    } else {
+        bias
+    }
+}
+
 impl GraphicsState {
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias = d16_scaled_bias(self.title_bias, self.d16, d16_bias_on());
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -194,7 +217,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -256,7 +283,9 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.d16 = f == 118;
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -1592,5 +1621,13 @@ mod intel_blend_tests {
         );
         assert!(!intel.RenderTarget[1].BlendEnable.as_bool());
         assert_eq!(intel.RenderTarget[1].RenderTargetWriteMask, 0);
+    }
+
+    #[test]
+    fn d16_depth_bias_scales_by_256_when_enabled() {
+        assert_eq!(d16_scaled_bias(4, true, true), 1024);
+        assert_eq!(d16_scaled_bias(-2, true, true), -512);
+        assert_eq!(d16_scaled_bias(4, false, true), 4);
+        assert_eq!(d16_scaled_bias(4, true, false), 4);
     }
 }

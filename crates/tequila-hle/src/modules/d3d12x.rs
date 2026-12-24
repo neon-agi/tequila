@@ -37,9 +37,14 @@ fn host_gpu_failed(what: &str) -> ! {
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
+    if let Some(root) = dir.parent() {
+        tequila_gpu::set_dred_cache_dir(root.to_path_buf());
+    }
     tequila_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
     tequila_gpu::shader_cache::use_shader_cache(dir);
 }
+
+pub use tequila_gpu::{clear_dred_stamp, set_dred_cache_dir};
 
 pub use tequila_gpu::hud_layout::{
     enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,

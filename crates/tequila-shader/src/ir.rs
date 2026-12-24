@@ -54,6 +54,9 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// Byte offsets of standalone `s_waitcnt_vscnt null, 0` instructions
+    /// not immediately adjacent to an `s_barrier`.
+    pub store_waits: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +188,7 @@ pub(crate) fn build_on(
     host_wave32: bool,
 ) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    let store_waits = lone_store_waits(&list);
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -281,7 +285,20 @@ pub(crate) fn build_on(
     }
     split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    Ok(Program {
+        store_waits,
+        ..rename(blocks, wave64, vgprs)
+    })
+}
+
+fn lone_store_waits(list: &[Instruction]) -> Vec<usize> {
+    let kept = |i: &&Instruction| i.name().is_some_and(|name| !DROPPED.contains(&name));
+    let meets = |i: Option<&Instruction>| i.and_then(Instruction::name) == Some("s_barrier");
+    (0..list.len())
+        .filter(|&n| list[n].words[0] == ALL_STORES_DONE)
+        .filter(|&n| !meets(list[..n].iter().rfind(kept)) && !meets(list[n + 1..].iter().find(kept)))
+        .map(|n| list[n].offset)
+        .collect()
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -958,6 +975,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         vgprs,
         blocks,
         inputs,
+        store_waits: Vec::new(),
     }
 }
 
@@ -976,7 +994,10 @@ pub(crate) fn rebuilt(
     edit(&mut blocks).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    Ok(Program {
+        store_waits: p.store_waits.clone(),
+        ..rename(blocks, p.wave64, p.vgprs)
+    })
 }
 
 /// The IR instruction of `machine`, as [`build`] makes it (values unset); `None` if the IR
@@ -1035,7 +1056,10 @@ pub(crate) fn thread_edges(
     }
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    Ok(Program {
+        store_waits: p.store_waits.clone(),
+        ..rename(blocks, p.wave64, p.vgprs)
+    })
 }
 
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
@@ -1083,7 +1107,10 @@ fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
         }
         link(&mut blocks);
         split_irreducible(&mut blocks).ok()?;
-        let stripped = rename(blocks, p.wave64, p.vgprs);
+        let stripped = Program {
+            store_waits: p.store_waits.clone(),
+            ..rename(blocks, p.wave64, p.vgprs)
+        };
         if !gone_on() {
             return Some(stripped);
         }
@@ -2219,6 +2246,9 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
         }
     }
 }
+
+/// Encoding of `s_waitcnt_vscnt null, 0` (wait for all prior vector stores).
+const ALL_STORES_DONE: u32 = 0xBBFD_0000;
 
 /// Scheduling hints, performance counters and tracing: no effect on results.
 const DROPPED: &[&str] = &[

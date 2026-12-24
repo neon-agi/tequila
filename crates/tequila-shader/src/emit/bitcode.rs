@@ -1963,7 +1963,6 @@ impl Module {
     /// where the block before already reaches the target (its two sides would be one block
     /// with two values), nor for the entry. Exact: no instruction moves. A block left out
     /// keeps no way in, so [`Self::write`] (blocks reached from the entry) leaves it out.
-    /// Ported from cool_fox 1e316adbe.
     pub fn skip_empty_edges(&mut self) {
         let n = self.blocks.len();
         let reached = {
@@ -2022,6 +2021,261 @@ impl Module {
             }
             self.blocks[t].term = Some(Term::Ret);
         }
+    }
+
+    /// Balances unequal fixed group-sync barrier counts across acyclic
+    /// conditional branches by inserting matching `dx.op.barrier` calls
+    /// (`mode = 1 | 8`) on the shorter edge.
+    pub(crate) fn even_syncs(&mut self) -> usize {
+        const SYNC_MODE: u32 = 1 | 8;
+        let Some(&barrier_fn) = self.func_ids.get("dx.op.barrier") else {
+            return 0;
+        };
+        let is_group_sync = |m: &Module, id: u32| -> bool {
+            if let Op::Call(f, args) = &m.insts[id as usize].op
+                && *f == barrier_fn
+                && let Some(&mode) = args.get(1)
+            {
+                return m.int_value(mode).is_some_and(|v| v & 1 != 0);
+            }
+            false
+        };
+        let mut added = 0usize;
+        let limit = self.blocks.len().min(256);
+        for _ in 0..limit {
+            let n = self.blocks.len();
+            let (rpo, _preds, _idom) = self.analyze();
+            if rpo.is_empty() {
+                break;
+            }
+            let mut syncs_in = vec![0usize; n];
+            let mut any_sync = false;
+            for &b in &rpo {
+                let c = self.blocks[b]
+                    .body
+                    .iter()
+                    .filter(|&&id| is_group_sync(self, id))
+                    .count();
+                syncs_in[b] = c;
+                any_sync |= c != 0;
+            }
+            if !any_sync {
+                break;
+            }
+            // Compute post-dominators via reverse dataflow on blocks that can reach Ret.
+            let mut succ_lists: Vec<Vec<usize>> = Vec::with_capacity(n);
+            let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for b in 0..n {
+                let s: Vec<usize> = self.successors(b).iter().copied().collect();
+                for &t in &s {
+                    rev_preds[t].push(b);
+                }
+                succ_lists.push(s);
+            }
+            let mut rpo_idx = vec![usize::MAX; n];
+            for (pos, &b) in rpo.iter().enumerate() {
+                rpo_idx[b] = pos;
+            }
+            let mut rets = Vec::new();
+            let mut can_ret = vec![false; n];
+            for &b in rpo.iter().rev() {
+                if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                    rets.push(b);
+                    can_ret[b] = true;
+                }
+            }
+            let mut work = rets.clone();
+            while let Some(u) = work.pop() {
+                for &p in &rev_preds[u] {
+                    if rpo_idx[p] != usize::MAX && !can_ret[p] {
+                        can_ret[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            // Simple bitset-free intersection only when every branch reaches Ret.
+            let mut ipdom = vec![usize::MAX; n];
+            let mut post_order: Vec<usize> = rpo.iter().rev().copied().filter(|&b| can_ret[b]).collect();
+            let mut p_idx = vec![usize::MAX; n];
+            for (i, &b) in post_order.iter().enumerate() {
+                p_idx[b] = i;
+            }
+            // Virtual exit is n.
+            for &b in &post_order {
+                if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                    ipdom[b] = n;
+                }
+            }
+            let intersect = |mut a: usize, mut b: usize, ipdom: &[usize], p_idx: &[usize]| -> usize {
+                while a != b {
+                    let pa = if a == n { usize::MAX } else { p_idx[a] };
+                    let pb = if b == n { usize::MAX } else { p_idx[b] };
+                    while pa < pb && a != n {
+                        let next = ipdom[a];
+                        if next == usize::MAX || next == a {
+                            return n;
+                        }
+                        a = next;
+                        let pa_next = if a == n { usize::MAX } else { p_idx[a] };
+                        if pa_next >= pb {
+                            break;
+                        }
+                    }
+                    let pa = if a == n { usize::MAX } else { p_idx[a] };
+                    while pb < pa && b != n {
+                        let next = ipdom[b];
+                        if next == usize::MAX || next == b {
+                            return n;
+                        }
+                        b = next;
+                        let pb_next = if b == n { usize::MAX } else { p_idx[b] };
+                        if pb_next >= pa {
+                            break;
+                        }
+                    }
+                    if a == n || b == n {
+                        return n;
+                    }
+                    let pa = p_idx[a];
+                    let pb = p_idx[b];
+                    if pa > pb {
+                        b = ipdom[b];
+                    } else if pb > pa {
+                        a = ipdom[a];
+                    }
+                }
+                a
+            };
+            post_order.retain(|&b| !matches!(self.blocks[b].term, Some(Term::Ret)));
+            let mut changed = true;
+            let mut iters = 0;
+            while changed && iters < 64 {
+                changed = false;
+                iters += 1;
+                for &b in &post_order {
+                    let mut new = usize::MAX;
+                    for &s in &succ_lists[b] {
+                        if !can_ret[s] || ipdom[s] == usize::MAX {
+                            continue;
+                        }
+                        new = if new == usize::MAX {
+                            s
+                        } else {
+                            intersect(s, new, &ipdom, &p_idx)
+                        };
+                    }
+                    if new != ipdom[b] {
+                        ipdom[b] = new;
+                        changed = true;
+                    }
+                }
+            }
+            // Count fixed syncs from `from` until `stop`; None if cyclic or path-dependent.
+            fn count_until(
+                from: usize,
+                stop: usize,
+                succ_lists: &[Vec<usize>],
+                syncs_in: &[usize],
+                memo: &mut [Option<Option<usize>>],
+                visiting: &mut [bool],
+            ) -> Option<usize> {
+                if from == stop {
+                    return Some(0);
+                }
+                if let Some(cached) = memo[from] {
+                    return cached;
+                }
+                if visiting[from] {
+                    return None;
+                }
+                visiting[from] = true;
+                let succs = &succ_lists[from];
+                let res = if succs.is_empty() {
+                    if stop == succ_lists.len() {
+                        Some(syncs_in[from])
+                    } else {
+                        None
+                    }
+                } else {
+                    let mut first = None;
+                    let mut ok = true;
+                    for &s in succs {
+                        match count_until(s, stop, succ_lists, syncs_in, memo, visiting) {
+                            Some(c) => match first {
+                                None => first = Some(c),
+                                Some(prev) if prev == c => {}
+                                Some(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        first.map(|c| c + syncs_in[from])
+                    } else {
+                        None
+                    }
+                };
+                visiting[from] = false;
+                memo[from] = Some(res);
+                res
+            }
+            let mut found = None;
+            for &b in &rpo {
+                let Some(Term::CondBr(_, x, y)) = self.blocks[b].term else {
+                    continue;
+                };
+                if x == y {
+                    continue;
+                }
+                let stop = ipdom[b];
+                if stop == usize::MAX || stop == n {
+                    continue;
+                }
+                let mut memo = vec![None; n];
+                let mut visiting = vec![false; n];
+                let mx = count_until(x, stop, &succ_lists, &syncs_in, &mut memo, &mut visiting);
+                let my = count_until(y, stop, &succ_lists, &syncs_in, &mut memo, &mut visiting);
+                if let (Some(cx), Some(cy)) = (mx, my)
+                    && cx != cy
+                {
+                    let (to, diff) = if cx < cy { (x, cy - cx) } else { (y, cx - cy) };
+                    found = Some((b, to, diff));
+                    break;
+                }
+            }
+            let Some((from, to, syncs)) = found else {
+                break;
+            };
+            let between = self.new_block();
+            let code = self.i32(80);
+            let mode = self.i32(SYNC_MODE);
+            for _ in 0..syncs {
+                self.call(between, V::Func(barrier_fn), vec![code, mode]);
+            }
+            self.terminate(between, Term::Br(to));
+            for p in self.blocks[to].phis.clone() {
+                if let Op::Phi(edges) = &mut self.insts[p as usize].op {
+                    for e in edges.iter_mut() {
+                        if e.1 == from {
+                            e.1 = between;
+                        }
+                    }
+                }
+            }
+            if let Some(Term::CondBr(c, x, y)) = self.blocks[from].term {
+                let nx = if x == to { between } else { x };
+                let ny = if y == to { between } else { y };
+                self.terminate(from, Term::CondBr(c, nx, ny));
+            }
+            added += syncs;
+        }
+        added
     }
 
     /// Gives every loop one latch ([`Self::split_shared_latches`],

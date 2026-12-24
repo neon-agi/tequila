@@ -244,6 +244,29 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("TEQUILA_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+const AWAY_MS: u64 = 5_000;
+
+fn away_counts() -> bool {
+    static COUNTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COUNTS.get_or_init(|| std::env::var("TEQUILA_STALL_AWAY").is_ok_and(|v| v.trim() == "0"))
+}
+
+struct Looks {
+    last_ms: u64,
+    away_counts: bool,
+}
+
+impl Looks {
+    const fn new(now_ms: u64, away_counts: bool) -> Self {
+        Self { last_ms: now_ms, away_counts }
+    }
+
+    fn away(&mut self, now_ms: u64) -> Option<u64> {
+        let gap = now_ms.saturating_sub(std::mem::replace(&mut self.last_ms, now_ms));
+        (gap >= AWAY_MS && !self.away_counts).then_some(gap)
+    }
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -251,23 +274,34 @@ pub(crate) fn start() {
         return;
     }
     ONCE.call_once(|| {
-        COARSE.store(now_ms(), Relaxed);
-        let _ = std::thread::Builder::new().name("tequila-stall".into()).spawn(|| {
+        let start_ms = now_ms();
+        COARSE.store(start_ms, Relaxed);
+        let _ = std::thread::Builder::new().name("tequila-stall".into()).spawn(move || {
             let mut frame = crate::frame::current();
-            let mut since = std::time::Instant::now();
+            let mut since_ms = start_ms;
+            let mut looks = Looks::new(start_ms, away_counts());
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                COARSE.store(now_ms(), Relaxed);
+                let clock = now_ms();
+                COARSE.store(clock, Relaxed);
                 crate::host::tick();
+                if let Some(gap) = looks.away(clock) {
+                    since_ms = clock;
+                    said = 0;
+                    tracing::warn!(
+                        gap_ms = gap,
+                        "stall watch: process paused for {gap} ms (sleep/suspend); resetting stall timer (TEQUILA_STALL_AWAY=0 disables)"
+                    );
+                }
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since_ms, said) = (now, clock, 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                let s = clock.saturating_sub(since_ms) / 1000;
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
@@ -278,6 +312,21 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod away_tests {
+    use super::*;
+
+    #[test]
+    fn sleep_gap_resets_only_when_enabled() {
+        let mut l = Looks::new(1_000, false);
+        assert_eq!(l.away(1_200), None);
+        assert_eq!(l.away(7_500), Some(6_300));
+        assert_eq!(l.away(7_600), None);
+        let mut disabled = Looks::new(1_000, true);
+        assert_eq!(disabled.away(10_000), None);
+    }
 }
 
 /// What prints every thread's stack (`tequila_loader::dump_stacks`,

@@ -57,6 +57,93 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+fn measure_nvidia_dxcache() -> Option<(PathBuf, u64)> {
+    let dir = DIR.get()?;
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let dx_dir = PathBuf::from(local).join("NVIDIA").join("DXCache");
+    let mut cur_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dx_dir) {
+        for ent in rd.flatten() {
+            if let Ok(meta) = ent.metadata()
+                && meta.is_file()
+            {
+                cur_bytes = cur_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    Some((dir.join("nvidia-dxcache-state.txt"), cur_bytes))
+}
+
+fn nvidia_dxcache_check_enabled() -> bool {
+    crate::host::is_nvidia()
+        && std::env::var_os("TEQUILA_CHECK_DRIVER_CACHE")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+}
+
+/// Evaluates lazily after the D3D12 device is created whether NVIDIA's Windows
+/// DXCache shrank below 50% of a previously recorded >= 64 MiB size (max 2 retries
+/// per driver; `TEQUILA_CHECK_DRIVER_CACHE=0` disables).
+fn nvidia_dxcache_rewarm_needed() -> bool {
+    static REWARM: OnceLock<bool> = OnceLock::new();
+    *REWARM.get_or_init(|| {
+        if !nvidia_dxcache_check_enabled() {
+            return false;
+        }
+        let Some((state_path, cur_bytes)) = measure_nvidia_dxcache() else {
+            return false;
+        };
+        let tag = format!("{:04x}:{:04x}", crate::host::host_vendor(), crate::host::host_device_id());
+        let (prev_bytes, prev_retries) = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|t| {
+                let mut it = t.split_whitespace();
+                if it.next()? != tag {
+                    return None;
+                }
+                Some((
+                    it.next()?.parse::<u64>().ok()?,
+                    it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                ))
+            })
+            .unwrap_or((0, 0));
+        if prev_bytes >= (64 << 20) && cur_bytes < prev_bytes / 2 && prev_retries < 2 {
+            let retries = prev_retries + 1;
+            tracing::warn!(
+                prev_mb = prev_bytes >> 20,
+                cur_mb = cur_bytes >> 20,
+                retries,
+                "pipeline cache: NVIDIA DXCache shrank sharply; re-warming cached PSO blobs (TEQUILA_CHECK_DRIVER_CACHE=0 disables)"
+            );
+            let _ = std::fs::write(&state_path, format!("{tag} {cur_bytes} {retries}\n"));
+            return true;
+        }
+        let _ = std::fs::write(&state_path, format!("{tag} {cur_bytes} {prev_retries}\n"));
+        false
+    })
+}
+
+fn update_nvidia_dxcache_state() {
+    if !nvidia_dxcache_check_enabled() {
+        return;
+    }
+    let Some((state_path, cur_bytes)) = measure_nvidia_dxcache() else {
+        return;
+    };
+    let tag = format!("{:04x}:{:04x}", crate::host::host_vendor(), crate::host::host_device_id());
+    let prev_retries = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|t| {
+            let mut it = t.split_whitespace();
+            if it.next()? != tag {
+                return None;
+            }
+            let _ = it.next()?;
+            it.next()?.parse::<u32>().ok()
+        })
+        .unwrap_or(0);
+    let _ = std::fs::write(&state_path, format!("{tag} {cur_bytes} {prev_retries}\n"));
+}
+
 /// The folder they are kept in, if any.
 pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
@@ -150,6 +237,7 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
+    update_nvidia_dxcache_state();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -267,7 +355,7 @@ fn compiler_guard_enabled() -> bool {
             {
                 false
             }
-            _ => crate::host::host().is_some_and(|h| h.is_amd()),
+            _ => !crate::host::on_wine(),
         };
         tracing::info!(
             on,
@@ -356,6 +444,73 @@ fn locate_fault_address(address: usize) -> String {
     format!("{name}+{:#x}", address.saturating_sub(module as usize))
 }
 
+const DRIVER_FAULTS_FILE: &str = "driver-faults.txt";
+
+fn quarantine_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("TEQUILA_PSO_QUARANTINE").is_none_or(|v| v.to_str().map(str::trim) != Some("0"))
+    })
+}
+
+fn driver_fault_tag() -> String {
+    format!("{:04x}:{:04x}", crate::host::host_vendor(), crate::host::host_device_id())
+}
+
+fn quarantined_keys() -> &'static Mutex<std::collections::HashSet<String>> {
+    static SET: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        if quarantine_enabled()
+            && let Some(dir) = DIR.get()
+            && let Ok(text) = std::fs::read_to_string(dir.join(DRIVER_FAULTS_FILE))
+        {
+            let tag = driver_fault_tag();
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(dev), Some(key)) = (parts.next(), parts.next())
+                    && dev == tag
+                {
+                    set.insert(key.to_owned());
+                }
+            }
+            if !set.is_empty() {
+                tracing::warn!(
+                    count = set.len(),
+                    driver = %tag,
+                    "pipelines: loaded quarantined driver-fault PSO keys from {DRIVER_FAULTS_FILE} (TEQUILA_PSO_QUARANTINE=0 disables)"
+                );
+            }
+        }
+        Mutex::new(set)
+    })
+}
+
+fn record_driver_fault(key: &str, name: &str, code: u32) {
+    use std::io::Write;
+    let id = if !key.is_empty() { key } else { name };
+    if id.is_empty() || !quarantine_enabled() {
+        return;
+    }
+    let tag = driver_fault_tag();
+    let inserted = quarantined_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_owned());
+    if !inserted {
+        return;
+    }
+    if let Some(dir) = DIR.get()
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(DRIVER_FAULTS_FILE))
+    {
+        let _ = writeln!(f, "{tag} {id} {code:#010x}");
+        let _ = f.flush();
+    }
+}
+
 fn invoke_create<F>(
     name: &str,
     kind: &str,
@@ -367,6 +522,18 @@ where
 {
     let tid = crate::host::thread_id();
     let key = pipeline_key_now();
+    let id = if !key.is_empty() { key.as_str() } else { name };
+    if quarantine_enabled()
+        && !id.is_empty()
+        && quarantined_keys().lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+    {
+        tracing::warn!(
+            pipeline = %key,
+            blob = name,
+            "host pipeline: skipped quarantined driver-fault PSO (TEQUILA_PSO_QUARANTINE=0 retries)"
+        );
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
     let shaders = label_now();
     if !matches!(compile_log(), CompileLog::Off) {
         flush_compile_line(&format!(
@@ -426,6 +593,7 @@ where
         "pipeline-compile-CRASH tid={tid} mode={mode} kind={kind} pipeline={key} blob={name} shaders={shaders} code={:#010x} at={at}{access_suffix}",
         fault.code
     ));
+    record_driver_fault(&key, name, fault.code);
     Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
@@ -662,7 +830,7 @@ static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 /// Whether a warming pass can skip creating `name` of `kind` (and creating its
 /// D3D12 root signature) because its cached blob is already on disk or queued.
 pub(crate) fn warming_pass_over(name: &str, kind: &str) -> bool {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    if WARMING.get().0 && kind != "compute" && !nvidia_dxcache_rewarm_needed() && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return true;

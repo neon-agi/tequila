@@ -1673,7 +1673,14 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS {
         return;
     }
-    let [low, high, left_trigger, right_trigger] = if params.is_null() {
+    let allow_on_mnk = std::env::var_os("TEQUILA_PAD_RUMBLE_ON_MNK")
+        .is_some_and(|v| v.to_str().map(str::trim) == Some("1"));
+    let [low, high, left_trigger, right_trigger] = if params.is_null()
+        || (!allow_on_mnk
+            && mouse::mnk_enabled()
+            && mouse::controls_mode() != mouse::ControlsMode::Pad
+            && maps_keys())
+    {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.

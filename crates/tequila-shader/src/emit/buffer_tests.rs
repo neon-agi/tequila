@@ -1,5 +1,5 @@
 //! Typed buffer accesses as the console's buffer unit makes them, after
-//! cool_fox 9a6c829d6 (whose `valu_tests` these follow):
+//! Typed buffer load/store tests:
 //!
 //! - Normalized buffer codes load as the float nearest their quotient
 //!   method itself is checked for every code of every width it takes, on
@@ -416,7 +416,7 @@ mod gpu {
     }
 
     /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
+    /// crashed the test process in earlier runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Serializes tests that temporarily modify global `VIEW_LIMIT` / `TITLE_LIMIT`

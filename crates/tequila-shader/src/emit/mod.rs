@@ -124,11 +124,15 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    amd_fast_lower, bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled,
-    heap_first_lane_enabled as heap_first_lane, heap_nonuniform_programs, host_float_bits,
-    host_is_amd_now, host_nvidia, host_uses_wave32, loop_tails_enabled, set_host_amd,
-    set_host_max_wave, set_host_nvidia, set_host_rdna2, uniform_first_lane_enabled,
+    amd_fast_lower, bvh_fences_enabled, coherent_views_enabled, halves_meet_enabled,
+    heap_first_lane_enabled, heap_first_lane_enabled as heap_first_lane,
+    heap_nonuniform_programs, host_float_bits, host_intel, host_is_amd_now, host_nvidia,
+    host_typed_atomic64_fallback, host_uses_wave32, intel_median_bits,
+    light_words_shared_enabled, loop_limit_nests_enabled, loop_tails_enabled, set_host_amd,
+    set_host_intel, set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    set_host_typed_atomic64_fallback, store_waits_enabled, uniform_first_lane_enabled,
 };
+pub use shader::even_waits_enabled;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -219,7 +223,7 @@ fn windows_switch(name: &str) -> bool {
 /// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
 /// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
 /// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
-/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
+/// ([`crate::SWITCHES`], and its value as this host takes it).
 pub fn loop_exit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("TEQUILA_LOOP_EXIT"))
@@ -232,7 +236,7 @@ pub fn loop_exit() -> bool {
 /// Exact: no instruction moves. On by default on Windows (measured on an RX 7900 XT), off
 /// under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise. Part of the
 /// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
-/// takes it). Ported from cool_fox 1e316adbe.
+/// takes it).
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("TEQUILA_JOIN_EDGES"))

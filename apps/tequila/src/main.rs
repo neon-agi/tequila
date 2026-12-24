@@ -10,11 +10,14 @@ mod copyback;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod job_contexts;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod phase_room;
 mod pieces;
+mod queue_put;
 mod run;
 mod shader;
 mod subrender;

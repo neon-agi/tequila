@@ -978,6 +978,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     let flags = read(desc, 0x10);
     let max_render = [read(desc, 0x14), read(desc, 0x18)];
     let max_upscale = [read(desc, 0x1C), read(desc, 0x20)];
+    crate::cardmem::trim_for_upscaler_switch();
     let (fsr, xess, code) = match upscaler {
         FSR => {
             let (fsr, code) = crate::fsr::create(desc);
