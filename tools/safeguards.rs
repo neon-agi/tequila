@@ -360,9 +360,14 @@ pub fn derive_plan(
         requested_res.min(max_res)
     };
 
+    let alias_6gb = if caps.is_amd && caps.is_uma && total_uma >= 24_000 {
+        "off"
+    } else {
+        "on"
+    };
     let (mut console, mut upscaler_mode, mut stream_budget_mb, mut kept_mips_mb, alias_share, mut drawn_cap, texture_drop, uma_mode) =
         match vram {
-            VramTier::Gb6 => ("series-s", "performance", 1_600, 128, "on", 6_000u32, 1u32, "off"),
+            VramTier::Gb6 => ("series-s", "performance", 1_800, 128, alias_6gb, 6_000u32, 1u32, "off"),
             VramTier::Gb8 => ("series-s", "balanced", 2_200, 256, "off", 12_000u32, 0u32, "off"),
             VramTier::Gb12 => ("series-x", "quality", 3_400, 512, "off", 12_000u32, 0u32, "off"),
             VramTier::Gb16Plus => ("series-x", "quality", 0, 1_024, "off", 32_000u32, 0u32, "off"),
@@ -403,7 +408,7 @@ pub fn derive_plan(
         console = "series-x";
         match vram {
             VramTier::Gb6 | VramTier::Gb8 => {
-                stream_budget_mb = 1_600;
+                stream_budget_mb = 1_800;
                 kept_mips_mb = kept_mips_mb.min(128);
             }
             VramTier::Gb12 => {
@@ -685,7 +690,7 @@ mod tests {
         assert!(!out.console_series_s);
         assert_eq!(out.max_resolution, None);
         assert_eq!(out.card_budget_mb, Some(5_600));
-        assert_eq!(out.stream_budget_mb, Some(1_600));
+        assert_eq!(out.stream_budget_mb, Some(1_800));
         assert_eq!(out.kept_mips_mb, Some(128));
     }
 
@@ -774,5 +779,31 @@ mod tests {
         assert_eq!(plan.card_budget_mb, 0);
         assert_eq!(plan.stream_budget_mb, 0);
         assert_eq!(plan.drawn_cap, 32_000);
+    }
+
+    #[test]
+    fn gb6_uses_1800_stream_floor_and_disables_alias_on_large_amd_uma() {
+        let discrete = HardwareCaps {
+            is_uma: false,
+            dedicated_mb: 6_144,
+            wddm_budget_mb: 5_800,
+            os_ram_mb: 16_384,
+            ..Default::default()
+        };
+        let p_disc = derive_plan(&discrete, RamTier::Gb8, VramTier::Gb6, ResolutionTier::P1080, false);
+        assert_eq!(p_disc.stream_budget_mb, 1_800);
+        assert_eq!(p_disc.alias_share, "on");
+
+        let large_amd_uma = HardwareCaps {
+            is_uma: true,
+            dedicated_mb: 16_206,
+            os_ram_mb: 16_384,
+            total_uma_mb: 32_590,
+            is_amd: true,
+            ..Default::default()
+        };
+        let p_uma = derive_plan(&large_amd_uma, RamTier::Gb8, VramTier::Gb6, ResolutionTier::P1080, false);
+        assert_eq!(p_uma.stream_budget_mb, 1_800);
+        assert_eq!(p_uma.alias_share, "off");
     }
 }

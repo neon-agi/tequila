@@ -2,6 +2,21 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.4.0 — TEQUILA] - 2026-12-25
+
+> **Note:** Zero shader-cache invalidation — existing compiled shader and pipeline caches from `v3.3.0` remain valid.
+
+### Added & Fixed
+- **GameSetup & Installer UI/UX Overhaul (`gamesetup/main.rs`, `installer/main.rs`):**
+  - Fixed dropdown index-mismatch resets when changing upscaler, Frame Gen, or other filtered controls via live `combo_items` tracking.
+  - Added top **RAM / VRAM / Resolution** (9 resolutions with display nicknames) preset auto-cascade, automatic first-launch preset application when `options.ini` is absent, `Texture Filtering` (`Default / 16x / 16x-sharp`) control, `"1 level down"` / `"2 levels down"` texture detail mapping, yellow dirty-field highlighting with **Apply / Cancel** buttons, bottom-left **Benchmark Mode (4K Output Test)** + **Disable safeguards (unlock all)** checkboxes, and unified **Save & Launch Game** action.
+- **Default 4K Output Test Benchmarks & Streamlined Scripts (`benchmark/main.rs`, `presets/bench-*.script`, `tools/package-release.ps1`, `tools/make-portable.ps1`):**
+  - Clicking `benchmark.exe` (default invocation without `--current-res`, `--custom-settings`, `--settings`, or `--series-s`) now defaults to full **4K Output Test submission mode** (`3840x2160` Quality, Series X, RT on, FG off, `TEQUILA_4K_OUTPUT_TEST=1`, WDDM memory safeguards ON) and derives memory/preset budgets directly from the host hardware's `safeguards::derive_plan` instead of inheriting stale low-VRAM presets from `runner\options.ini`.
+  - Streamlined benchmark templates to two `<= 6 min` scripts (`bench-fresh-boot.script` and `bench-golden-save.script`), removing the legacy quick scripts; spaced fresh-boot intro skip holds with clean right-turn movement, added frequent gamepad `A` jumps and obstacle back-out to golden-save, fixed fresh-boot proof screenshot matching on `(BENCH_START)`, and raised the fresh-boot post-ready watchdog to `780 s`.
+- **6 GB VRAM Safeguards & Input Script Polish (`tools/safeguards.rs`, `crates/tequila-hle/src/modules/gameinput/script.rs`):**
+  - Raised `VramTier::Gb6` `stream_budget_mb` (`1600 -> 1800 MB`, including 4K Output Test on 6/8 GB tiers) and disabled `alias_share` on 24–32 GB AMD UMA hosts simulating 6 GB VRAM.
+  - Cleared `dred-next-run.txt` on clean scripted `quit` in `script.rs` and added `BACKSPACE` / `BACK` key support with unit tests.
+
 ## [v3.3.0 — TEQUILA] - 2026-12-25
 
 > **Note:** First launch after upgrading from `v3.2.1` or earlier performs a one-time cold shader/PSO cache rebuild for the new Wave32/Intel lowering passes.

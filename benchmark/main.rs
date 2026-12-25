@@ -12,9 +12,7 @@ mod hw_detect;
 mod safeguards;
 
 const TPL_GOLDEN_FULL: &str = include_str!("../presets/bench-golden-save.script");
-const TPL_GOLDEN_QUICK: &str = include_str!("../presets/bench-golden-save-quick.script");
 const TPL_FRESH_FULL: &str = include_str!("../presets/bench-fresh-boot.script");
-const TPL_FRESH_QUICK: &str = include_str!("../presets/bench-fresh-boot-quick.script");
 
 fn caps_from_hw(hw: &hw_detect::HardwareReport) -> safeguards::HardwareCaps {
     safeguards::HardwareCaps {
@@ -58,7 +56,6 @@ struct Config {
     custom_settings: bool,
     strict_4k: bool,
     current_res: bool,
-    duration_mode: Option<bool>,
     repeat: usize,
     script: Option<PathBuf>,
     settings: Option<PathBuf>,
@@ -176,11 +173,11 @@ USAGE:
   benchmark.exe [OPTIONS]
 
 MODES:
-  (default) / --single       Run 1 benchmark (300s full loop; 4K Quality default on >=8 GB GPUs)
-  --4k                       4K Output Test (3840x2160 Quality, Series X, WDDM memory safeguards ON; 300s full default)
-  --ab-ace                   Compare 8T-SQ (default) vs 5T-ACE (recording_threads=5) (70s quick default)
-  --ab-fence                 Compare fence_wait=on vs fence_wait=off (70s quick default)
-  --suite <path>             Run custom [run:<label>] suite INI layered over options.ini (70s quick default)
+  (default) / --single       4K Output Test submission mode (3840x2160 Quality, Series X, WDDM safeguards ON, <= 6 min)
+  --4k                       Force 4K Output Test submission mode (default when clicking benchmark.exe)
+  --ab-ace                   Compare 8T-SQ (default) vs 5T-ACE (recording_threads=5)
+  --ab-fence                 Compare fence_wait=on vs fence_wait=off
+  --suite <path>             Run custom [run:<label>] suite INI layered over options.ini
   --history                  Print autonomous progress ledger (runner\\bench\\history.jsonl)
   --compare <runA> <runB>    Side-by-side comparison of two run IDs (from history or logs)
   --compare-latest           Compare the last two runs in history.jsonl
@@ -188,17 +185,16 @@ MODES:
   --list-golden              List saved golden snapshots
 
 OPTIONS:
-  --full                     Force full 5-minute (300s measured) looped benchmark route
-  --quick                    Force quick 70s looped benchmark route
+  --full                     Force full 5-minute (300s measured) looped benchmark route (default)
   --golden <name>            Run against a fresh copy of golden snapshot <name>
   --fresh-boot               Force no-save fresh boot (skip auto-selected golden save)
   --current-res              Benchmark your currently saved GameSetup resolution instead of defaulting to 4K
   --custom-settings          Disable default benchmark sanitization (allow FG 2x, custom presets, etc.)
   --label <name>             Custom label for --single (default: current or golden name)
   --repeat <N>               Repeat each config N times (default: 1)
-  --script <path>            Input script (default: golden-save[-quick].script or fresh-boot[-quick].script)
+  --script <path>            Input script (default: golden-save.script or fresh-boot.script)
   --settings <path>          Override settings.ini preset for isolated bench runs
-  --timeout <secs>           Post-ready (r0s) benchmark watchdog timeout (default: 600s full / 240s quick)
+  --timeout <secs>           Post-ready (r0s) benchmark watchdog timeout (default: 600s golden / 780s fresh-boot)
   --compile-timeout <secs>   First-run shader & pipeline compile timeout before r0s (default: 3600)
   --cooldown <secs>          Sleep between suite runs in seconds (default: 10)
   --no-warmup                Skip automatic one-time cold-cache warmup pass on fresh installs
@@ -223,7 +219,6 @@ fn parse_args() -> Result<Option<Config>, String> {
         custom_settings: false,
         strict_4k: false,
         current_res: false,
-        duration_mode: None,
         repeat: 1,
         script: None,
         settings: None,
@@ -294,8 +289,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--current-res" => {
                 cfg.current_res = true;
             }
-            "--full" => cfg.duration_mode = Some(true),
-            "--quick" => cfg.duration_mode = Some(false),
+            "--full" => {}
             "--label" => {
                 cfg.label = sanitize_label(&next_val(&mut i, "--label")?);
                 cfg.label_explicit = true;
@@ -719,7 +713,6 @@ fn print_missing_golden_guide(has_live_saves: bool) {
     println!("|                                                                        |");
     println!("| HOW TO USE IT:                                                         |");
     println!("|   .\\benchmark.exe                 Auto-uses golden save (300s full)    |");
-    println!("|   .\\benchmark.exe --quick         Fast 70s looped run                  |");
     println!("|   .\\benchmark.exe --4k            4K Output Test (WDDM safeguards ON)  |");
     println!("|   .\\benchmark.exe --golden <name> Pick a specific named snapshot       |");
     println!("|   .\\benchmark.exe --fresh-boot    Skip golden save (full intro boot)   |");
@@ -983,17 +976,44 @@ fn configure_command(
     cmd.env("TEQUILA_COPY_MEMO", "1");
     cmd.env("TEQUILA_TEXTURE_AT_CACHE", "1");
 
-    match opt(opts, "alias_share", "default") {
+    let caps = caps_from_hw(hw);
+    let ram = safeguards::RamTier::detect(caps.os_ram_mb);
+    let vram = safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb);
+    let total_uma = if caps.total_uma_mb > 0 { caps.total_uma_mb } else { caps.os_ram_mb };
+    let target_res = if is_4k_output_test {
+        safeguards::ResolutionTier::P2160
+    } else {
+        safeguards::max_resolution_for(vram, total_uma)
+    };
+    let safe_plan = safeguards_on.then(|| safeguards::derive_plan(&caps, ram, vram, target_res, is_4k_output_test));
+    let submission_clean_mem = is_4k_output_test && !custom_settings;
+
+    let eff_alias_share = if submission_clean_mem {
+        safe_plan.as_ref().map_or("default", |p| p.alias_share)
+    } else {
+        opt(opts, "alias_share", "default")
+    };
+    match eff_alias_share {
         "on" | "1" | "true" => { cmd.env("TEQUILA_ALIAS_SHARE", "1"); }
         "off" | "0" | "false" => { cmd.env("TEQUILA_ALIAS_SHARE", "0"); }
         _ => {}
     }
-    match opt(opts, "uma_mode", "default") {
+    let eff_uma_mode = if submission_clean_mem {
+        safe_plan.as_ref().map_or("default", |p| p.uma_mode)
+    } else {
+        opt(opts, "uma_mode", "default")
+    };
+    match eff_uma_mode {
         "on" | "1" | "true" | "auto" => { cmd.env("TEQUILA_UMA_MODE", "1"); }
         "off" | "0" | "false" => { cmd.env("TEQUILA_UMA_MODE", "0"); }
         _ => {}
     }
-    match opt(opts, "purge_dxil", "default") {
+    let eff_purge_dxil = if submission_clean_mem {
+        safe_plan.as_ref().map_or("default", |p| p.purge_dxil)
+    } else {
+        opt(opts, "purge_dxil", "default")
+    };
+    match eff_purge_dxil {
         "on" | "1" | "true" => { cmd.env("TEQUILA_PURGE_DXIL", "1"); }
         "off" | "0" | "false" => { cmd.env("TEQUILA_PURGE_DXIL", "0"); }
         _ => {}
@@ -1031,18 +1051,10 @@ fn configure_command(
     if custom_settings {
         set_if_not_default(cmd, "xess_fg", "TEQUILA_XESS_FG", "off");
     }
-    let caps = caps_from_hw(hw);
-    let ram = safeguards::RamTier::detect(caps.os_ram_mb);
-    let vram = safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb);
-    let total_uma = if caps.total_uma_mb > 0 { caps.total_uma_mb } else { caps.os_ram_mb };
-    let target_res = if is_4k_output_test {
-        safeguards::ResolutionTier::P2160
-    } else {
-        safeguards::max_resolution_for(vram, total_uma)
-    };
-    let safe_plan = safeguards_on.then(|| safeguards::derive_plan(&caps, ram, vram, target_res, is_4k_output_test));
-
     let clamp_opt_mb = |key: &str, cap: u64| -> Option<String> {
+        if submission_clean_mem {
+            return (cap > 0).then(|| cap.to_string());
+        }
         let cur = opt(opts, key, "default");
         if cap == 0 {
             return (cur != "default").then(|| cur.to_owned());
@@ -1080,7 +1092,15 @@ fn configure_command(
     {
         cmd.env("TEQUILA_PURGE_DXIL", "1");
     }
-    set_if_not_default(cmd, "drawn_cap", "TEQUILA_DRAWN_CAP", "default");
+    if submission_clean_mem {
+        if let Some(ref p) = safe_plan
+            && p.drawn_cap > 0
+        {
+            cmd.env("TEQUILA_DRAWN_CAP", p.drawn_cap.to_string());
+        }
+    } else {
+        set_if_not_default(cmd, "drawn_cap", "TEQUILA_DRAWN_CAP", "default");
+    }
     set_if_not_default(cmd, "compile_threads", "TEQUILA_PRELOAD_THREADS", "default");
     set_if_not_default(cmd, "heap_nonuniform", "TEQUILA_HEAP_NONUNIFORM", "default");
     set_if_not_default(cmd, "amd_leave_out", "TEQUILA_AMD_LEAVE_OUT", "default");
@@ -2430,33 +2450,31 @@ fn execute() -> Result<(), String> {
         }
     };
 
-    let use_full = cfg
-        .duration_mode
-        .unwrap_or_else(|| cfg.strict_4k || matches!(cfg.mode, Mode::Single));
     let effective_timeout_secs = if cfg.timeout_explicit {
         cfg.timeout_secs
-    } else if use_full {
-        600
+    } else if active_golden.is_none() {
+        780
     } else {
-        240
+        600
     };
-    let (default_script_name, embedded_tpl) = match (active_golden.is_some(), use_full) {
-        (true, true) => ("golden-save.script", TPL_GOLDEN_FULL),
-        (true, false) => ("golden-save-quick.script", TPL_GOLDEN_QUICK),
-        (false, true) => ("fresh-boot.script", TPL_FRESH_FULL),
-        (false, false) => ("fresh-boot-quick.script", TPL_FRESH_QUICK),
+    let (default_script_name, embedded_tpl) = if active_golden.is_some() {
+        ("golden-save.script", TPL_GOLDEN_FULL)
+    } else {
+        ("fresh-boot.script", TPL_FRESH_FULL)
     };
     let script_path = match cfg.script {
         Some(p) => p,
         None => {
             let p = bench_dir.join(default_script_name);
-            // Auto-migrate untouched legacy 50s or 70s default full scripts to the 300s looped template.
-            let is_legacy = use_full
-                && p.is_file()
+            // Auto-migrate untouched legacy 50s/70s golden scripts or old fresh-boot scripts.
+            let is_legacy = p.is_file()
                 && fs::read_to_string(&p).is_ok_and(|s| {
                     s.contains("w55.0s mark BENCH_END")
                         || (s.contains("w75.0s mark BENCH_END")
                             && s.contains("w5.0s  stick r 0.35 0.0"))
+                        || (active_golden.is_none()
+                            && (s.contains("r53.0s key press ENTER 5500")
+                                || s.contains("r222.0s mark SKIP_INTRO_VIDEO")))
                 });
             if !p.is_file() || is_legacy {
                 let _ = fs::create_dir_all(&bench_dir);
@@ -2536,7 +2554,12 @@ fn execute() -> Result<(), String> {
     let pm_cli = (!cfg.no_presentmon).then(|| find_presentmon_cli(&runner_dir)).flatten();
     let (mut is_warm, cache_desc) = cache_warm_status(&runner_dir);
 
-    let banner_series_s = if cfg.strict_4k && cfg.cli_console.is_none() {
+    let is_4k_submission = cfg.strict_4k
+        || (!cfg.current_res
+            && !cfg.custom_settings
+            && cfg.settings.is_none()
+            && cfg.cli_console != Some(true));
+    let banner_series_s = if is_4k_submission && cfg.cli_console.is_none() {
         false
     } else {
         cfg.cli_console.unwrap_or_else(|| match opt(&base_opts, "console", "default") {
@@ -2545,28 +2568,19 @@ fn execute() -> Result<(), String> {
             _ => hw.prefer_series_s(),
         })
     };
-    let banner_safeguards_on = if cfg.strict_4k {
+    let banner_safeguards_on = if is_4k_submission {
         !(cfg.custom_settings && matches!(opt(&base_opts, "safeguards", "on"), "off" | "0" | "false"))
     } else {
         !matches!(opt(&base_opts, "safeguards", "on"), "off" | "0" | "false")
     };
-    let banner_use_4k = cfg.strict_4k
-        || (!cfg.custom_settings && cfg.settings.is_none() && !cfg.current_res && !banner_series_s);
     println!("================================================================");
     println!("  TEQUILA Automated Benchmark Runner");
     println!("  Runs planned : {} | Version: {}", expanded.len(), version);
     println!("  Hardware     : {} | {}", hw.gpu.vendor.arch_label(), hw.cpu.topology_label());
-    println!(
-        "  Run Duration : {}",
-        if use_full {
-            "FULL (5 min / 300s measured loop)"
-        } else {
-            "QUICK (70s measured loop)"
-        }
-    );
+    println!("  Run Duration : FULL (<= 6 min total automated benchmark)");
     println!(
         "  Compliance   : {}",
-        if cfg.strict_4k {
+        if is_4k_submission {
             if banner_safeguards_on {
                 "4K OUTPUT TEST (3840x2160 Quality, RT=on, FG=off, Series X, WDDM memory safeguards ON)"
             } else {
@@ -2574,7 +2588,7 @@ fn execute() -> Result<(), String> {
             }
         } else if cfg.custom_settings {
             "CUSTOM (sanitization disabled via --custom-settings)"
-        } else if banner_use_4k {
+        } else if !banner_series_s && !cfg.current_res && cfg.settings.is_none() {
             "4K STRICT (3840x2160 Quality, RT=on, FG=off, Lossless Series X)"
         } else {
             "STANDARD (RT=on, FG=off, Lossless Series X)"
@@ -2644,8 +2658,8 @@ fn execute() -> Result<(), String> {
                 last_ready_poll = Instant::now();
                 let r_hit = file_contains_marker(log_path, "post-preload ready anchor locked (r0s)")
                     || file_contains_marker(err_path, "post-preload ready anchor locked (r0s)")
-                    || file_contains_marker(log_path, "BENCHMARK MARKER #1 (BENCH_START)")
-                    || file_contains_marker(err_path, "BENCHMARK MARKER #1 (BENCH_START)");
+                    || file_contains_marker(log_path, "(BENCH_START)")
+                    || file_contains_marker(err_path, "(BENCH_START)");
                 if r_hit {
                     ready_seen = Some(Instant::now());
                     println!(
@@ -2670,8 +2684,8 @@ fn execute() -> Result<(), String> {
             if !shot_taken && last_shot_poll.elapsed() >= Duration::from_secs(1) {
                 last_shot_poll = Instant::now();
                 let start_hit = bench_start_seen.is_some()
-                    || file_contains_marker(log_path, "BENCHMARK MARKER #1 (BENCH_START)")
-                    || file_contains_marker(err_path, "BENCHMARK MARKER #1 (BENCH_START)");
+                    || file_contains_marker(log_path, "(BENCH_START)")
+                    || file_contains_marker(err_path, "(BENCH_START)");
                 if start_hit && bench_start_seen.is_none() {
                     bench_start_seen = Some(Instant::now());
                     if !bench_focused {
@@ -2756,7 +2770,7 @@ fn execute() -> Result<(), String> {
         println!(">>> then automatically running the clean warm benchmark.\n");
         let _ = io::stdout().flush();
 
-        let series_s = if cfg.strict_4k && cfg.cli_console.is_none() {
+        let series_s = if is_4k_submission && cfg.cli_console.is_none() {
             false
         } else {
             cfg.cli_console.unwrap_or_else(|| match opt(&base_opts, "console", "default") {
@@ -2765,13 +2779,12 @@ fn execute() -> Result<(), String> {
                 _ => hw.prefer_series_s(),
             })
         };
-        let safeguards_on = if cfg.strict_4k {
+        let safeguards_on = if is_4k_submission {
             !(cfg.custom_settings && matches!(opt(&base_opts, "safeguards", "on"), "off" | "0" | "false"))
         } else {
             !matches!(opt(&base_opts, "safeguards", "on"), "off" | "0" | "false")
         };
-        let use_4k = cfg.strict_4k
-            || (!cfg.custom_settings && cfg.settings.is_none() && !cfg.current_res && !series_s);
+        let use_4k = is_4k_submission;
         let active_data = prepare_run_data(
             root,
             &runner_dir,
@@ -2811,7 +2824,7 @@ fn execute() -> Result<(), String> {
             cfg.custom_settings,
             series_s,
             safeguards_on,
-            cfg.strict_4k,
+            is_4k_submission,
             false,
             w_run_id,
             &w_tag,
@@ -2875,7 +2888,7 @@ fn execute() -> Result<(), String> {
                 .find(|(k, _)| k == "profile")
                 .map_or(default_profile_for_mode, |(_, v)| matches!(v.as_str(), "on" | "1" | "true"))
         };
-        let series_s = if cfg.strict_4k && cfg.cli_console.is_none() {
+        let series_s = if is_4k_submission && cfg.cli_console.is_none() {
             false
         } else {
             cfg.cli_console.unwrap_or_else(|| match opt(&opts, "console", "default") {
@@ -2884,13 +2897,12 @@ fn execute() -> Result<(), String> {
                 _ => hw.prefer_series_s(),
             })
         };
-        let safeguards_on = if cfg.strict_4k {
+        let safeguards_on = if is_4k_submission {
             !(cfg.custom_settings && matches!(opt(&opts, "safeguards", "on"), "off" | "0" | "false"))
         } else {
             !matches!(opt(&opts, "safeguards", "on"), "off" | "0" | "false")
         };
-        let use_4k = cfg.strict_4k
-            || (!cfg.custom_settings && cfg.settings.is_none() && !cfg.current_res && !series_s);
+        let use_4k = is_4k_submission;
 
         let active_data = prepare_run_data(
             root,
@@ -2935,7 +2947,7 @@ fn execute() -> Result<(), String> {
             cfg.custom_settings,
             series_s,
             safeguards_on,
-            cfg.strict_4k,
+            is_4k_submission,
             profile,
             run_id,
             &run_tag,
@@ -2998,7 +3010,7 @@ fn execute() -> Result<(), String> {
         if !is_warm {
             issues.push("cold-cache");
         }
-        let compliance = if cfg.strict_4k {
+        let compliance = if is_4k_submission {
             if safeguards_on {
                 "4K OUTPUT TEST (3840x2160 Quality, RT=on, FG=off, Series X, WDDM memory safeguards ON)".to_owned()
             } else {
@@ -3026,7 +3038,7 @@ fn execute() -> Result<(), String> {
             status,
             elapsed_secs,
             compliance,
-            cfg.strict_4k,
+            is_4k_submission,
         );
 
         let report_pack_path = reports_dir.join(format!("report-run{:03}.md", summary.run_id));

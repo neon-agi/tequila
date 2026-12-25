@@ -13,77 +13,83 @@
 r2.0s  key press ENTER 200
 
 # Step 2: Navigation Experience Screen -> Right Arrow, Enter
-r10.0s key press RIGHT 180
-r11.0s key press ENTER 200
+r4.0s key press RIGHT 180
+r5.0s key press ENTER 200
 
 # Step 3: UI Text Size Screen -> Enter
-r13.0s key press ENTER 200
+r7.0s key press ENTER 200
 
 # Step 4: Subtitle Screen -> Right Arrow, Enter
-r15.0s key press RIGHT 180
-r16.0s key press ENTER 200
+r9.0s key press RIGHT 180
+r10.0s key press ENTER 200
 
 # Step 5: Brightness Screen -> Right Arrow 10 times, Enter
-r18.00s key press RIGHT 120
-r18.35s key press RIGHT 120
-r18.70s key press RIGHT 120
-r19.05s key press RIGHT 120
-r19.40s key press RIGHT 120
-r19.75s key press RIGHT 120
-r20.10s key press RIGHT 120
-r20.45s key press RIGHT 120
-r20.80s key press RIGHT 120
-r21.15s key press RIGHT 120
-r22.20s key press ENTER 200
+r12.00s key press RIGHT 120
+r12.35s key press RIGHT 120
+r12.70s key press RIGHT 120
+r13.05s key press RIGHT 120
+r13.40s key press RIGHT 120
+r13.75s key press RIGHT 120
+r14.10s key press RIGHT 120
+r14.45s key press RIGHT 120
+r14.80s key press RIGHT 120
+r15.15s key press RIGHT 120
+r16.20s key press ENTER 200
 
 # Step 6: Finish Setup Screen -> Enter
-r24.2s key press ENTER 200
+r18.2s key press ENTER 200
 
 # Step 7: Legal Notice Screen -> Down, wait >5s countdown, Down again (focus resets to top), Enter
-r26.5s key press DOWN 180
-r33.5s key press DOWN 180
-r34.5s key press ENTER 200
+r20.5s key press DOWN 180
+r27.5s key press DOWN 180
+r28.5s key press ENTER 200
 
 # Step 8: Legal Terms & Policies Screen -> Enter, Down, Enter, Down, Enter
-r37.0s key press ENTER 200
-r38.5s key press DOWN 180
-r39.5s key press ENTER 200
-r41.0s key press DOWN 180
-r42.0s key press ENTER 200
+r31.0s key press ENTER 200
+r32.5s key press DOWN 180
+r33.5s key press ENTER 200
+r35.0s key press DOWN 180
+r36.0s key press ENTER 200
 
-# Step 9-10: Opening sequence -> Long press Enter for 5.5s to skip into active world
-r47.0s mark CREDITS_START
-r53.0s key press ENTER 5500
+# Step 9-10: Opening sequence -> Long press Enter for 5.5s (1s gap between holds) to skip into active world
+r41.0s mark CREDITS_START
+r47.0s key press ENTER 5500
+r53.5s key press ENTER 5500
+r60.0s key press ENTER 5500
 
-# Wait 15 s after entering active world (draws/frame >= 500) for load/opening cinematic to finish
-w15.0s mark BENCH_START
+# Start measured run after intro skip finishes (~w15s) so total benchmark stays <= 6 min
+w20.0s mark BENCH_START
 
-# 300 s on-foot figure-8 / square movement loop (NO LT/aim) to stay inside the active scene area.
-# Uses left stick forward + sprint (A) plus keyboard W + SHIFT fallback.
-w15.0s loop 300s every 60s {
-    0.0s  stick l 0.0 1.0
-    0.0s  down A
-    0.0s  key down W
-    0.0s  key down SHIFT
-    0.0s  stick r 0.0 0.0
-    6.0s  stick r 0.42 0.0
+# 250 s on-foot movement loop (NO LT/aim): clean right turn at cycle start (releasing W/forward)
+# followed by forward + sprint (A / W + SHIFT) and figure-8 camera sweeps.
+w20.0s loop 250s every 50s {
+    0.0s  key up W
+    0.0s  stick l 1.0 0.0
+    0.0s  stick r 0.55 0.0
+    0.0s  key press D 2000
+    2.0s  stick l 0.0 1.0
+    2.0s  down A
+    2.0s  key down W
+    2.0s  key down SHIFT
+    2.0s  stick r 0.0 0.0
+    7.0s  stick r 0.42 0.0
     12.0s stick r 0.0 0.0
-    18.0s stick r 0.42 0.0
-    24.0s stick r 0.0 0.0
-    30.0s stick r -0.42 0.0
-    36.0s stick r 0.0 0.0
-    42.0s stick r -0.42 0.0
-    48.0s stick r 0.25 0.0
-    54.0s stick r -0.25 0.0
+    17.0s stick r 0.42 0.0
+    22.0s stick r 0.0 0.0
+    27.0s stick r -0.42 0.0
+    32.0s stick r 0.0 0.0
+    37.0s stick r -0.42 0.0
+    42.0s stick r 0.25 0.0
+    46.0s stick r -0.25 0.0
 }
 
-w315.0s stick l 0.0 0.0
-w315.0s stick r 0.0 0.0
-w315.0s up A
-w315.0s key up W
-w315.0s key up SHIFT
-w316.0s mark BENCH_END
-w318.0s quit
+w270.0s stick l 0.0 0.0
+w270.0s stick r 0.0 0.0
+w270.0s up A
+w270.0s key up W
+w270.0s key up SHIFT
+w271.0s mark BENCH_END
+w273.0s quit
 
 # Fallback exit if intro never crosses 500 draws/frame
 r580.0s mark BENCH_TIMEOUT_END

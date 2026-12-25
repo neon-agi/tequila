@@ -36,7 +36,7 @@
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case).
-//! Keys: ENTER/RETURN, RIGHT, DOWN, UP, LEFT, ESC/ESCAPE, SPACE, SHIFT, W, A, S, D.
+//! Keys: ENTER/RETURN, BACKSPACE/BACK, RIGHT, DOWN, UP, LEFT, ESC/ESCAPE, SPACE, SHIFT, W, A, S, D.
 //! Each step happens once, at the first poll at or after its moment; steps due
 //! at the same poll happen in file order. A bad line refuses the whole script.
 
@@ -74,9 +74,11 @@ struct KeyDef {
     code_point: u32,
 }
 
-const KEYS: [(&str, KeyDef); 14] = [
+const KEYS: [(&str, KeyDef); 16] = [
     ("ENTER", KeyDef { name: "ENTER", virtual_key: 0x0D, scan_code: 0x1C, code_point: 0x0D }),
     ("RETURN", KeyDef { name: "ENTER", virtual_key: 0x0D, scan_code: 0x1C, code_point: 0x0D }),
+    ("BACKSPACE", KeyDef { name: "BACKSPACE", virtual_key: 0x08, scan_code: 0x0E, code_point: 0x08 }),
+    ("BACK", KeyDef { name: "BACKSPACE", virtual_key: 0x08, scan_code: 0x0E, code_point: 0x08 }),
     ("RIGHT", KeyDef { name: "RIGHT", virtual_key: 0x27, scan_code: 0xE04D, code_point: 0 }),
     ("DOWN", KeyDef { name: "DOWN", virtual_key: 0x28, scan_code: 0xE050, code_point: 0 }),
     ("UP", KeyDef { name: "UP", virtual_key: 0x26, scan_code: 0xE048, code_point: 0 }),
@@ -622,6 +624,7 @@ impl Scripted {
                     let _ = std::io::stdout().flush();
                     let _ = std::io::stderr().flush();
                     tracing::info!("benchmark: clean script exit");
+                    tequila_gpu::clear_dred_stamp();
                     tequila_gpu::presentmon::shutdown();
                     super::shutdown();
                     std::process::exit(0);
@@ -900,6 +903,22 @@ w35s key up SHIFT
         assert_eq!(s.sticks[0], None);
         assert_eq!(s.sticks[1], None);
         assert_eq!(s.buttons & A, 0);
+        assert!(s.keys().is_empty());
+    }
+
+    #[test]
+    fn backspace_long_press_parses_and_holds_vk_back() {
+        let t0 = Instant::now();
+        let mut s = scripted("r1s press B 5000\nr1s key press BACKSPACE 5000\n");
+        s.advance_at(t0, 20, false, 0);
+        s.advance_at(t0 + Duration::from_secs(1), 80, false, 0);
+        assert_eq!(s.buttons & B, B);
+        assert!(s.keys().iter().any(|k| k.virtual_key == 0x08 && k.scan_code == 0x0E));
+        s.advance_at(t0 + Duration::from_millis(5500), 350, false, 0);
+        assert_eq!(s.buttons & B, B);
+        assert!(s.keys().iter().any(|k| k.virtual_key == 0x08));
+        s.advance_at(t0 + Duration::from_secs(7), 440, false, 0);
+        assert_eq!(s.buttons & B, 0);
         assert!(s.keys().is_empty());
     }
 }

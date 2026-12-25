@@ -1,14 +1,13 @@
 #![windows_subsystem = "windows"]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 
 //! GameSetup.exe — Native zero-dependency pre-launch game & runtime options configurator
-//! for TEQUILA v3.3.0 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
+//! for TEQUILA v3.4.0 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
 #[path = "../tools/safeguards.rs"]
 mod safeguards;
-
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::collections::HashMap;
 use std::env;
@@ -18,7 +17,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
@@ -57,28 +57,61 @@ const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
 const ES_AUTOHSCROLL: u32 = 0x0080;
+const EN_CHANGE: u32 = 0x0300;
 const SS_NOPREFIX: u32 = 0x0080;
+
 const CBS_DROPDOWNLIST: u32 = 0x0003;
+const CBS_OWNERDRAWFIXED: u32 = 0x0010;
+const CBS_HASSTRINGS: u32 = 0x0200;
 const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_GETLBTEXTLEN: u32 = 0x0149;
 const CB_RESETCONTENT: u32 = 0x014B;
 const CB_SETCURSEL: u32 = 0x014E;
-const CB_GETCURSEL: u32 = 0x0147;
 const CBN_SELCHANGE: u32 = 1;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
+const WM_DRAWITEM: u32 = 0x002B;
+const WM_MEASUREITEM: u32 = 0x002C;
 const WM_SETFONT: u32 = 0x0030;
 const WM_COMMAND: u32 = 0x0111;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORBTN: u32 = 0x0135;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 
+const ODT_COMBOBOX: u32 = 3;
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_DISABLED: u32 = 0x0004;
+const ODS_FOCUS: u32 = 0x0010;
+const ODS_COMBOBOXEDIT: u32 = 0x1000;
+
+const DT_LEFT: u32 = 0x0000;
+const DT_VCENTER: u32 = 0x0004;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_NOPREFIX: u32 = 0x0800;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+
+const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
-const COLOR_BTNFACE: isize = 15;
+const COLOR_WINDOW: i32 = 5;
+const COLOR_WINDOWTEXT: i32 = 8;
+const COLOR_HIGHLIGHT: i32 = 13;
+const COLOR_HIGHLIGHTTEXT: i32 = 14;
+const COLOR_BTNFACE: i32 = 15;
+const COLOR_GRAYTEXT: i32 = 17;
 const TRANSPARENT: i32 = 1;
+const OPAQUE: i32 = 2;
+
+/// Soft yellow highlight (`RGB(255, 243, 176)` in Win32 `0x00BBGGRR` COLORREF order).
+const COLOR_DIRTY_BG: u32 = 0x00B0_F3FF;
+const COLOR_DIRTY_TEXT: u32 = 0x001E_1E1E;
+const COLOR_DIRTY_DISABLED_TEXT: u32 = 0x0032_6473;
 
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONERROR: u32 = 0x0000_0010;
-const MB_ICONINFORMATION: u32 = 0x0000_0040;
 
 const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
 const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
@@ -86,7 +119,7 @@ const MAX_PATH: usize = 260;
 const SPI_GETWORKAREA: u32 = 0x0030;
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Rect {
     left: i32,
     top: i32,
@@ -108,6 +141,29 @@ struct Msg {
     l_param: Lparam,
     time: u32,
     pt: Point,
+}
+
+#[repr(C)]
+struct MeasureItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: Hwnd,
+    hdc: *mut c_void,
+    rc_item: Rect,
+    item_data: usize,
 }
 
 type WndProc = unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult;
@@ -173,6 +229,7 @@ unsafe extern "system" {
     fn PostQuitMessage(n_exit_code: i32);
     fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult;
     fn GetDlgItem(h_dlg: Hwnd, n_id_dlg_item: i32) -> Hwnd;
+    fn GetDlgCtrlID(hwnd: Hwnd) -> i32;
     fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
     fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn SetWindowTextW(hwnd: Hwnd, lp_string: *const u16) -> i32;
@@ -184,6 +241,11 @@ unsafe extern "system" {
     fn MessageBoxW(hwnd: Hwnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
     fn EnableWindow(hwnd: Hwnd, b_enable: i32) -> i32;
+    fn InvalidateRect(hwnd: Hwnd, lp_rect: *const Rect, b_erase: i32) -> i32;
+    fn FillRect(hdc: *mut c_void, lprc: *const Rect, hbr: Hbrush) -> i32;
+    fn DrawTextW(hdc: *mut c_void, lpch_text: *const u16, cch_text: i32, lprc: *mut Rect, format: u32) -> i32;
+    fn DrawFocusRect(hdc: *mut c_void, lprc: *const Rect) -> i32;
+    fn GetSysColor(n_index: i32) -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -204,7 +266,11 @@ unsafe extern "system" {
         i_pitch_and_family: u32,
         psz_face_name: *const u16,
     ) -> Hfont;
+    fn CreateSolidBrush(color: u32) -> Hbrush;
+    fn DeleteObject(ho: *mut c_void) -> i32;
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn GetSysColorBrush(n_index: i32) -> Hbrush;
 }
 
@@ -239,7 +305,7 @@ fn from_wide_nul(buf: &[u16]) -> String {
 }
 
 // ============================================================================
-// Hardware & GPU Memory Tier Detection (4 GB / 6 GB / 8 GB / 12 GB / 16 GB or more)
+// Hardware & CLI Preset Support
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,16 +321,6 @@ enum PresetId {
 
 #[allow(dead_code)]
 impl PresetId {
-    const ALL: [PresetId; 7] = [
-        PresetId::Entry6Gb,
-        PresetId::Balanced8Gb,
-        PresetId::Quality8Gb,
-        PresetId::Performance12Gb,
-        PresetId::Quality16Gb,
-        PresetId::Quality4K,
-        PresetId::UmaAuto,
-    ];
-
     fn label(self) -> &'static str {
         match self {
             PresetId::Entry6Gb => "6 GB VRAM / 12 GB RAM — 1080p FSR Performance, Series S (-1 Mip)",
@@ -392,10 +448,6 @@ impl PresetId {
             _ => None,
         }
     }
-
-    fn index(self) -> usize {
-        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
-    }
 }
 
 fn preset_from_tier(tier: hw_detect::MemoryTier) -> PresetId {
@@ -499,7 +551,6 @@ fn upsert_ini_keys(path: &Path, fallback_template: Option<&Path>, updates: &[(&s
                 .iter()
                 .any(|(uk, _)| uk.eq_ignore_ascii_case(key_clean))
             {
-                // Drop duplicate occurrences of updated keys so trailing duplicates never override.
                 continue;
             }
         }
@@ -538,7 +589,6 @@ fn enable_dpi_awareness() -> u32 {
             let p_ctx = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
             if !p_ctx.is_null() {
                 let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_ctx);
-                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
                 if f(-4) == 0 {
                     let _ = SetProcessDPIAware();
                 }
@@ -637,12 +687,15 @@ struct ChoiceMap {
 }
 
 const CHOICES_RESOLUTION: &[ChoiceMap] = &[
-    ChoiceMap { value: "3840x2160", label: "3840 x 2160 (4K UHD)" },
-    ChoiceMap { value: "3440x1440", label: "3440 x 1440 (Ultrawide QHD)" },
-    ChoiceMap { value: "2560x1440", label: "2560 x 1440 (1440p QHD)" },
-    ChoiceMap { value: "1920x1080", label: "1920 x 1080 (1080p FHD)" },
-    ChoiceMap { value: "1664x936", label: "1664 x 936 (936p Series S)" },
-    ChoiceMap { value: "1280x720", label: "1280 x 720 (720p HD)" },
+    ChoiceMap { value: "1280x720", label: "1280x720 (HD Ready)" },
+    ChoiceMap { value: "1664x936", label: "1664x936 (Series S)" },
+    ChoiceMap { value: "1920x1080", label: "1920x1080 (Full HD)" },
+    ChoiceMap { value: "2560x1080", label: "2560x1080 (Ultrawide FHD)" },
+    ChoiceMap { value: "2560x1440", label: "2560x1440 (2K)" },
+    ChoiceMap { value: "3440x1440", label: "3440x1440 (Ultrawide 2K)" },
+    ChoiceMap { value: "3840x1600", label: "3840x1600 (Ultrawide 4K)" },
+    ChoiceMap { value: "5120x1440", label: "5120x1440 (Super Ultrawide)" },
+    ChoiceMap { value: "3840x2160", label: "3840x2160 (4K)" },
 ];
 
 const CHOICES_UPSCALER: &[ChoiceMap] = &[
@@ -675,17 +728,23 @@ const CHOICES_FRAME_GEN: &[ChoiceMap] = &[
     ChoiceMap { value: "4x", label: "4x Multi-Frame Gen (RTX 50 / XeSS)" },
 ];
 
-const CHOICES_FRAME_GENERATOR: &[ChoiceMap] = &[
-    ChoiceMap { value: "auto", label: "Auto (DLSS-G RTX 40/50, else FSR)" },
-    ChoiceMap { value: "dlss", label: "NVIDIA DLSS-G (RTX 40 / 50)" },
-    ChoiceMap { value: "fsr", label: "AMD FSR 3.1 FG (All GPUs)" },
-    ChoiceMap { value: "xess", label: "Intel XeSS FG (runner\\bin\\xess)" },
+const CHOICES_FRAME_RATE: &[ChoiceMap] = &[
+    ChoiceMap { value: "60", label: "60 FPS" },
+    ChoiceMap { value: "40", label: "40 FPS" },
+    ChoiceMap { value: "30", label: "30 FPS (Console Lock)" },
+    ChoiceMap { value: "default", label: "Default" },
 ];
 
-const CHOICES_LOW_LATENCY: &[ChoiceMap] = &[
-    ChoiceMap { value: "off", label: "Off (Default)" },
-    ChoiceMap { value: "on", label: "NVIDIA Reflex On" },
-    ChoiceMap { value: "boost", label: "NVIDIA Reflex + Boost" },
+const CHOICES_MOTION_BLUR: &[ChoiceMap] = &[
+    ChoiceMap { value: "default", label: "Default (Native Series X On)" },
+    ChoiceMap { value: "off", label: "Off (Crisp)" },
+    ChoiceMap { value: "on", label: "On" },
+];
+
+const CHOICES_TEXTURE_FILTERING: &[ChoiceMap] = &[
+    ChoiceMap { value: "default", label: "Default (Native Series X)" },
+    ChoiceMap { value: "16x", label: "16x Anisotropic (Clean)" },
+    ChoiceMap { value: "16x-sharp", label: "16x Anisotropic + Sharp (-0.5 Bias)" },
 ];
 
 const CHOICES_HUD_POS: &[ChoiceMap] = &[
@@ -722,19 +781,6 @@ const CHOICES_REC_THREADS: &[ChoiceMap] = &[
     ChoiceMap { value: "6", label: "6 Threads" },
     ChoiceMap { value: "7", label: "7 Threads" },
     ChoiceMap { value: "8", label: "8 Threads" },
-];
-
-const CHOICES_FRAME_RATE: &[ChoiceMap] = &[
-    ChoiceMap { value: "60", label: "60 FPS" },
-    ChoiceMap { value: "40", label: "40 FPS" },
-    ChoiceMap { value: "30", label: "30 FPS (Console Lock)" },
-    ChoiceMap { value: "default", label: "Default" },
-];
-
-const CHOICES_MOTION_BLUR: &[ChoiceMap] = &[
-    ChoiceMap { value: "default", label: "Default (Native Series X On)" },
-    ChoiceMap { value: "off", label: "Off (Crisp)" },
-    ChoiceMap { value: "on", label: "On" },
 ];
 
 const CHOICES_CONSOLE: &[ChoiceMap] = &[
@@ -800,8 +846,28 @@ const CHOICES_PIPELINE_HOLD: &[ChoiceMap] = &[
     ChoiceMap { value: "drawn", label: "Preload Drawn Only (Faster Boot)" },
 ];
 
+fn static_items(choices: &[ChoiceMap]) -> Vec<(String, String)> {
+    choices.iter().map(|c| (c.value.to_owned(), c.label.to_owned())).collect()
+}
+
+fn texture_detail_from_drop(drop: u32) -> &'static str {
+    match drop {
+        0 => "full",
+        1 => "1 level down",
+        _ => "2 levels down",
+    }
+}
+
+fn normalize_texture_detail(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1 level down" | "-1" | "1" => "1 level down",
+        "2 levels down" | "-2" | "2" => "2 levels down",
+        _ => "full",
+    }
+}
+
 // ============================================================================
-// Native Win32 GUI
+// Control IDs & Dirty Bitmask
 // ============================================================================
 
 const ID_CB_RAM_TIER: i32 = 203;
@@ -819,6 +885,7 @@ const ID_CB_FGGEN: i32 = 217;
 const ID_CB_LATENCY: i32 = 218;
 const ID_CB_FPS: i32 = 215;
 const ID_CB_MBLUR: i32 = 216;
+const ID_CB_TEXFILTER: i32 = 236;
 
 const ID_CB_CONSOLE: i32 = 220;
 const ID_CB_TEXDETAIL: i32 = 221;
@@ -839,24 +906,190 @@ const ID_BTN_BROWSE_GAME: i32 = 231;
 const ID_LBL_STATUS: i32 = 232;
 
 const ID_BTN_NVHEAP: i32 = 239;
-const ID_BTN_SAVE_LAUNCH: i32 = 240;
-const ID_BTN_SAVE: i32 = 241;
+const ID_BTN_LAUNCH: i32 = 240;
+const ID_BTN_APPLY: i32 = 241;
 const ID_BTN_CLOSE: i32 = 242;
+const ID_BTN_CANCEL: i32 = 243;
 
-struct UiState {
-    hw: hw_detect::HardwareReport,
-    recommended: PresetId,
-    root: PathBuf,
-    font_regular: Hfont,
-    font_bold: Hfont,
-    font_title: Hfont,
-    scale: f32,
+fn dirty_bit(id: i32) -> Option<u32> {
+    match id {
+        ID_CB_RAM_TIER => Some(0),
+        ID_CB_VRAM_TIER => Some(1),
+        ID_CB_RES => Some(2),
+        ID_CB_UPSCALER => Some(3),
+        ID_CB_UPMODE => Some(4),
+        ID_CB_FSRVER => Some(5),
+        ID_CB_FG => Some(6),
+        ID_CB_FGGEN => Some(7),
+        ID_CB_LATENCY => Some(8),
+        ID_CB_FPS => Some(9),
+        ID_CB_MBLUR => Some(10),
+        ID_CB_TEXFILTER => Some(11),
+        ID_CB_HUDPOS => Some(12),
+        ID_CB_HUDOPACITY => Some(13),
+        ID_CB_CARDBUDGET => Some(14),
+        ID_CB_CONSOLE => Some(15),
+        ID_CB_TEXDETAIL => Some(16),
+        ID_CB_STREAM => Some(17),
+        ID_CB_MIPS => Some(18),
+        ID_CB_SHADOWS => Some(19),
+        ID_CB_GI => Some(20),
+        ID_CB_CONTROLS => Some(21),
+        ID_CB_HOLD => Some(22),
+        ID_CB_CPUCORES => Some(23),
+        ID_CB_RECTHREADS => Some(24),
+        ID_EDIT_GAMEDIR => Some(25),
+        ID_CHK_4K_TEST => Some(26),
+        ID_CHK_UNSAFE => Some(27),
+        _ => None,
+    }
 }
 
-static UI: OnceLock<UiState> = OnceLock::new();
-static SYNCING: AtomicBool = AtomicBool::new(false);
-unsafe impl Sync for UiState {}
-unsafe impl Send for UiState {}
+const ALL_TRACKED_IDS: [i32; 28] = [
+    ID_CB_RAM_TIER,
+    ID_CB_VRAM_TIER,
+    ID_CB_RES,
+    ID_CB_UPSCALER,
+    ID_CB_UPMODE,
+    ID_CB_FSRVER,
+    ID_CB_FG,
+    ID_CB_FGGEN,
+    ID_CB_LATENCY,
+    ID_CB_FPS,
+    ID_CB_MBLUR,
+    ID_CB_TEXFILTER,
+    ID_CB_HUDPOS,
+    ID_CB_HUDOPACITY,
+    ID_CB_CARDBUDGET,
+    ID_CB_CONSOLE,
+    ID_CB_TEXDETAIL,
+    ID_CB_STREAM,
+    ID_CB_MIPS,
+    ID_CB_SHADOWS,
+    ID_CB_GI,
+    ID_CB_CONTROLS,
+    ID_CB_HOLD,
+    ID_CB_CPUCORES,
+    ID_CB_RECTHREADS,
+    ID_EDIT_GAMEDIR,
+    ID_CHK_4K_TEST,
+    ID_CHK_UNSAFE,
+];
+
+// ============================================================================
+// Pure State Model (FormValues, Cascade, Benchmark Mode, Dirty Mask)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FormValues {
+    ram_tier: String,
+    vram_tier: String,
+    resolution: String,
+    upscaler: String,
+    upscaler_mode: String,
+    fsr_version: String,
+    frame_generation: String,
+    frame_generator: String,
+    low_latency: String,
+    fps_cap: String,
+    motion_blur: String,
+    texture_filtering: String,
+    hud_pos: String,
+    hud_opacity: String,
+    card_budget: String,
+    console: String,
+    texture_detail: String,
+    stream_budget: String,
+    kept_mips: String,
+    shadows: String,
+    gi: String,
+    controls: String,
+    pipeline_hold: String,
+    cpu_cores: String,
+    rec_threads: String,
+    game_dir: String,
+    benchmark_mode: bool,
+    disable_safeguards: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BenchmarkRestore {
+    resolution: String,
+    upscaler_mode: String,
+    frame_generation: String,
+    console: String,
+    shadows: String,
+    gi: String,
+    texture_detail: String,
+    motion_blur: String,
+    fps_cap: String,
+}
+
+impl BenchmarkRestore {
+    fn from_values(v: &FormValues) -> Self {
+        Self {
+            resolution: v.resolution.clone(),
+            upscaler_mode: v.upscaler_mode.clone(),
+            frame_generation: v.frame_generation.clone(),
+            console: v.console.clone(),
+            shadows: v.shadows.clone(),
+            gi: v.gi.clone(),
+            texture_detail: v.texture_detail.clone(),
+            motion_blur: v.motion_blur.clone(),
+            fps_cap: v.fps_cap.clone(),
+        }
+    }
+
+    fn apply_to(self, v: &mut FormValues) {
+        v.resolution = self.resolution;
+        v.upscaler_mode = self.upscaler_mode;
+        v.frame_generation = self.frame_generation;
+        v.console = self.console;
+        v.shadows = self.shadows;
+        v.gi = self.gi;
+        v.texture_detail = self.texture_detail;
+        v.motion_blur = self.motion_blur;
+        v.fps_cap = self.fps_cap;
+    }
+}
+
+fn compute_dirty_mask(committed: &FormValues, current: &FormValues) -> u64 {
+    let mut mask = 0u64;
+    let mut mark = |id: i32, changed: bool| {
+        if changed && let Some(bit) = dirty_bit(id) {
+            mask |= 1u64 << bit;
+        }
+    };
+    mark(ID_CB_RAM_TIER, committed.ram_tier != current.ram_tier);
+    mark(ID_CB_VRAM_TIER, committed.vram_tier != current.vram_tier);
+    mark(ID_CB_RES, committed.resolution != current.resolution);
+    mark(ID_CB_UPSCALER, committed.upscaler != current.upscaler);
+    mark(ID_CB_UPMODE, committed.upscaler_mode != current.upscaler_mode);
+    mark(ID_CB_FSRVER, committed.fsr_version != current.fsr_version);
+    mark(ID_CB_FG, committed.frame_generation != current.frame_generation);
+    mark(ID_CB_FGGEN, committed.frame_generator != current.frame_generator);
+    mark(ID_CB_LATENCY, committed.low_latency != current.low_latency);
+    mark(ID_CB_FPS, committed.fps_cap != current.fps_cap);
+    mark(ID_CB_MBLUR, committed.motion_blur != current.motion_blur);
+    mark(ID_CB_TEXFILTER, committed.texture_filtering != current.texture_filtering);
+    mark(ID_CB_HUDPOS, committed.hud_pos != current.hud_pos);
+    mark(ID_CB_HUDOPACITY, committed.hud_opacity != current.hud_opacity);
+    mark(ID_CB_CARDBUDGET, committed.card_budget != current.card_budget);
+    mark(ID_CB_CONSOLE, committed.console != current.console);
+    mark(ID_CB_TEXDETAIL, committed.texture_detail != current.texture_detail);
+    mark(ID_CB_STREAM, committed.stream_budget != current.stream_budget);
+    mark(ID_CB_MIPS, committed.kept_mips != current.kept_mips);
+    mark(ID_CB_SHADOWS, committed.shadows != current.shadows);
+    mark(ID_CB_GI, committed.gi != current.gi);
+    mark(ID_CB_CONTROLS, committed.controls != current.controls);
+    mark(ID_CB_HOLD, committed.pipeline_hold != current.pipeline_hold);
+    mark(ID_CB_CPUCORES, committed.cpu_cores != current.cpu_cores);
+    mark(ID_CB_RECTHREADS, committed.rec_threads != current.rec_threads);
+    mark(ID_EDIT_GAMEDIR, committed.game_dir.trim() != current.game_dir.trim());
+    mark(ID_CHK_4K_TEST, committed.benchmark_mode != current.benchmark_mode);
+    mark(ID_CHK_UNSAFE, committed.disable_safeguards != current.disable_safeguards);
+    mask
+}
 
 fn caps_from_hw(hw: &hw_detect::HardwareReport) -> safeguards::HardwareCaps {
     safeguards::HardwareCaps {
@@ -870,63 +1103,6 @@ fn caps_from_hw(hw: &hw_detect::HardwareReport) -> safeguards::HardwareCaps {
         is_rdna4: hw.gpu.vendor.is_rdna4(),
         is_intel: hw.gpu.vendor.is_intel(),
     }
-}
-
-fn is_checked(hwnd: Hwnd, id: i32) -> bool {
-    unsafe {
-        let h = GetDlgItem(hwnd, id);
-        !h.is_null() && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
-    }
-}
-
-fn set_checked(hwnd: Hwnd, id: i32, on: bool) {
-    unsafe {
-        let h = GetDlgItem(hwnd, id);
-        if !h.is_null() {
-            SendMessageW(h, BM_SETCHECK, if on { BST_CHECKED } else { BST_UNCHECKED }, 0);
-        }
-    }
-}
-
-fn set_enabled(hwnd: Hwnd, id: i32, on: bool) {
-    unsafe {
-        let h = GetDlgItem(hwnd, id);
-        if !h.is_null() {
-            EnableWindow(h, if on { 1 } else { 0 });
-        }
-    }
-}
-
-fn repopulate_combo(hwnd: Hwnd, id: i32, items: &[(String, String)], preferred: &str) -> String {
-    unsafe {
-        let cb = GetDlgItem(hwnd, id);
-        if cb.is_null() {
-            return preferred.to_owned();
-        }
-        SendMessageW(cb, CB_RESETCONTENT, 0, 0);
-        let mut sel = 0usize;
-        for (i, (val, label)) in items.iter().enumerate() {
-            let w = to_wide(label);
-            SendMessageW(cb, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
-            if val.eq_ignore_ascii_case(preferred) {
-                sel = i;
-            }
-        }
-        if !items.is_empty() {
-            SendMessageW(cb, CB_SETCURSEL, sel, 0);
-            items[sel].0.clone()
-        } else {
-            String::new()
-        }
-    }
-}
-
-fn read_combo_val_from(hwnd: Hwnd, id: i32, items: &[(String, String)]) -> String {
-    let sel = unsafe {
-        let cb = GetDlgItem(hwnd, id);
-        if cb.is_null() { 0 } else { SendMessageW(cb, CB_GETCURSEL, 0, 0).max(0) as usize }
-    };
-    items.get(sel).or_else(|| items.first()).map(|(v, _)| v.clone()).unwrap_or_default()
 }
 
 fn allowed_ram_items(caps: &safeguards::HardwareCaps, safeguards_on: bool) -> Vec<(String, String)> {
@@ -959,16 +1135,19 @@ fn allowed_res_items(
     caps: &safeguards::HardwareCaps,
     vram: safeguards::VramTier,
     safeguards_on: bool,
-    four_k_test: bool,
+    benchmark_mode: bool,
 ) -> Vec<(String, String)> {
-    if four_k_test {
-        return vec![("3840x2160".to_owned(), "3840 x 2160 (4K Output Test)".to_owned())];
+    if benchmark_mode {
+        return vec![("3840x2160".to_owned(), "3840x2160 (4K — Benchmark Mode)".to_owned())];
     }
-    safeguards::ResolutionTier::ALL
+    CHOICES_RESOLUTION
         .iter()
-        .copied()
-        .filter(|r| safeguards::is_resolution_allowed(caps, vram, *r, safeguards_on, false))
-        .map(|r| (r.resolution_str().to_owned(), r.label().to_owned()))
+        .filter(|c| {
+            let tier = safeguards::ResolutionTier::parse_resolution(c.value)
+                .unwrap_or(safeguards::ResolutionTier::P1080);
+            safeguards::is_resolution_allowed(caps, vram, tier, safeguards_on, false)
+        })
+        .map(|c| (c.value.to_owned(), c.label.to_owned()))
         .collect()
 }
 
@@ -1017,138 +1196,838 @@ fn allowed_fggen_items(caps: &safeguards::HardwareCaps) -> Vec<(String, String)>
     out
 }
 
-fn sync_ui_constraints(hwnd: Hwnd, ui: &UiState, pref_ram: Option<&str>, pref_vram: Option<&str>, pref_res: Option<&str>) {
+fn card_budget_items(plan: &safeguards::SafePlan) -> Vec<(String, String)> {
+    let mut items = static_items(CHOICES_CARD_BUDGET);
+    if plan.card_budget_mb > 0 {
+        let key = plan.card_budget_mb.to_string();
+        if !items.iter().any(|(v, _)| v == &key) {
+            items.push((key, format!("{} MB (Auto WDDM)", plan.card_budget_mb)));
+        }
+    }
+    items
+}
+
+fn stream_budget_items(plan: &safeguards::SafePlan) -> Vec<(String, String)> {
+    let mut items = static_items(CHOICES_STREAM_BUDGET);
+    if plan.stream_budget_mb > 0 {
+        let key = plan.stream_budget_mb.to_string();
+        if !items.iter().any(|(v, _)| v == &key) {
+            items.push((key, format!("{} MB (Auto Safe)", plan.stream_budget_mb)));
+        }
+    }
+    items
+}
+
+fn first_or_keep(items: &[(String, String)], current: &str) -> String {
+    if let Some((v, _)) = items.iter().find(|(v, _)| v.eq_ignore_ascii_case(current)) {
+        v.clone()
+    } else {
+        items.first().map(|(v, _)| v.clone()).unwrap_or_default()
+    }
+}
+
+fn clamp_resolution_for_vram(
+    caps: &safeguards::HardwareCaps,
+    vram: safeguards::VramTier,
+    requested: &str,
+    safeguards_on: bool,
+) -> String {
+    let items = allowed_res_items(caps, vram, safeguards_on, false);
+    if let Some((v, _)) = items.iter().find(|(v, _)| v.eq_ignore_ascii_case(requested)) {
+        return v.clone();
+    }
+    let total_uma = if caps.total_uma_mb > 0 { caps.total_uma_mb } else { caps.os_ram_mb };
+    let max_res = safeguards::max_resolution_for(vram, total_uma).resolution_str();
+    first_or_keep(&items, max_res)
+}
+
+fn plan_card_budget_choice(plan: &safeguards::SafePlan) -> String {
+    if plan.uma_mode == "on" {
+        "uma-auto".to_owned()
+    } else if plan.card_budget_mb == 0 {
+        "default".to_owned()
+    } else {
+        plan.card_budget_mb.to_string()
+    }
+}
+
+fn plan_stream_budget_choice(plan: &safeguards::SafePlan) -> String {
+    if plan.stream_budget_mb == 0 {
+        "default".to_owned()
+    } else {
+        plan.stream_budget_mb.to_string()
+    }
+}
+
+fn plan_kept_mips_choice(plan: &safeguards::SafePlan) -> String {
+    if plan.kept_mips_mb == 0 {
+        "default".to_owned()
+    } else {
+        plan.kept_mips_mb.to_string()
+    }
+}
+
+fn recommended_default_resolution(
+    caps: &safeguards::HardwareCaps,
+    vram: safeguards::VramTier,
+    screen_h: i32,
+) -> String {
+    let total_uma = if caps.total_uma_mb > 0 { caps.total_uma_mb } else { caps.os_ram_mb };
+    let candidate = match vram {
+        safeguards::VramTier::Gb6 | safeguards::VramTier::Gb8 => "1920x1080",
+        safeguards::VramTier::Gb12 | safeguards::VramTier::Gb16Plus => {
+            if screen_h > 0 && screen_h < 1440 { "1920x1080" } else { "2560x1440" }
+        }
+        safeguards::VramTier::UmaAuto => {
+            if total_uma < 20_000 || (screen_h > 0 && screen_h < 1440) {
+                "1920x1080"
+            } else {
+                "2560x1440"
+            }
+        }
+    };
+    clamp_resolution_for_vram(caps, vram, candidate, true)
+}
+
+fn preset_defaults_for(
+    hw: &hw_detect::HardwareReport,
+    caps: &safeguards::HardwareCaps,
+    ram: safeguards::RamTier,
+    vram: safeguards::VramTier,
+    requested_res: &str,
+    disable_safeguards: bool,
+    benchmark_mode: bool,
+    game_dir: String,
+) -> FormValues {
+    let safeguards_on = !disable_safeguards;
+    let resolution = if benchmark_mode {
+        "3840x2160".to_owned()
+    } else {
+        clamp_resolution_for_vram(caps, vram, requested_res, safeguards_on)
+    };
+    let res_tier = safeguards::ResolutionTier::parse_resolution(&resolution)
+        .unwrap_or(safeguards::ResolutionTier::P1080);
+    let plan = safeguards::derive_plan(caps, ram, vram, res_tier, benchmark_mode);
+    let (vendor_opts, _) = hw_detect::vendor_and_cpu_overrides(&hw.gpu, hw.cpu_tuning);
+
+    let upscaler = if caps.is_nvidia_rtx {
+        "dlss"
+    } else if caps.is_intel {
+        "xess"
+    } else {
+        "fsr"
+    }
+    .to_owned();
+    let fsr_version = if caps.is_rdna4 { "default" } else { "3.1.6" }.to_owned();
+    let low_latency = if caps.is_nvidia_rtx { "on" } else { "off" }.to_owned();
+    let cpu_cores = vendor_opts
+        .iter()
+        .find(|(k, _)| *k == "cpu_cores")
+        .map_or("fast", |(_, v)| *v)
+        .to_owned();
+    let total_uma = if caps.total_uma_mb > 0 { caps.total_uma_mb } else { caps.os_ram_mb };
+    let shadows = if benchmark_mode {
+        "default"
+    } else {
+        match vram {
+            safeguards::VramTier::Gb6 => "low",
+            safeguards::VramTier::Gb8 | safeguards::VramTier::Gb12 => "medium",
+            safeguards::VramTier::Gb16Plus => "default",
+            safeguards::VramTier::UmaAuto if total_uma < 28_000 => "medium",
+            safeguards::VramTier::UmaAuto => "default",
+        }
+    }
+    .to_owned();
+
+    let mut v = FormValues {
+        ram_tier: ram.key().to_owned(),
+        vram_tier: vram.key().to_owned(),
+        resolution,
+        upscaler,
+        upscaler_mode: plan.upscaler_mode.to_owned(),
+        fsr_version,
+        frame_generation: "off".to_owned(),
+        frame_generator: "auto".to_owned(),
+        low_latency,
+        fps_cap: "60".to_owned(),
+        motion_blur: "default".to_owned(),
+        texture_filtering: "default".to_owned(),
+        hud_pos: "top-left".to_owned(),
+        hud_opacity: "75".to_owned(),
+        card_budget: plan_card_budget_choice(&plan),
+        console: plan.console.to_owned(),
+        texture_detail: texture_detail_from_drop(plan.texture_drop).to_owned(),
+        stream_budget: plan_stream_budget_choice(&plan),
+        kept_mips: plan_kept_mips_choice(&plan),
+        shadows,
+        gi: "medium".to_owned(),
+        controls: "default".to_owned(),
+        pipeline_hold: "all".to_owned(),
+        cpu_cores,
+        rec_threads: "default".to_owned(),
+        game_dir,
+        benchmark_mode,
+        disable_safeguards,
+    };
+    reconcile_constraints(caps, &mut v);
+    v
+}
+
+/// Validates active selections against allowed lists without clobbering unrelated fields.
+fn reconcile_constraints(caps: &safeguards::HardwareCaps, current: &mut FormValues) -> safeguards::SafePlan {
+    let safeguards_on = !current.disable_safeguards;
+
+    let ram_items = allowed_ram_items(caps, safeguards_on);
+    current.ram_tier = first_or_keep(&ram_items, &current.ram_tier);
+    let ram = safeguards::RamTier::from_key(&current.ram_tier)
+        .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
+
+    let vram_items = allowed_vram_items(caps, safeguards_on);
+    current.vram_tier = first_or_keep(&vram_items, &current.vram_tier);
+    let vram = safeguards::VramTier::from_key(&current.vram_tier)
+        .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
+
+    if current.benchmark_mode {
+        current.resolution = "3840x2160".to_owned();
+        current.upscaler_mode = "quality".to_owned();
+        current.frame_generation = "off".to_owned();
+        current.console = "series-x".to_owned();
+        current.shadows = "default".to_owned();
+        current.gi = "medium".to_owned();
+        current.texture_detail = "full".to_owned();
+        current.motion_blur = "default".to_owned();
+        current.fps_cap = "60".to_owned();
+    } else {
+        current.resolution = clamp_resolution_for_vram(caps, vram, &current.resolution, safeguards_on);
+    }
+
+    let res_tier = safeguards::ResolutionTier::parse_resolution(&current.resolution)
+        .unwrap_or(safeguards::ResolutionTier::P1080);
+    let plan = safeguards::derive_plan(caps, ram, vram, res_tier, current.benchmark_mode);
+
+    let up_items = allowed_upscaler_items(caps);
+    current.upscaler = first_or_keep(&up_items, &current.upscaler);
+
+    let fsr_items = allowed_fsr_items(caps);
+    current.fsr_version = first_or_keep(&fsr_items, &current.fsr_version);
+
+    let lat_items = allowed_latency_items(caps);
+    current.low_latency = first_or_keep(&lat_items, &current.low_latency);
+
+    let fggen_items = allowed_fggen_items(caps);
+    current.frame_generator = first_or_keep(&fggen_items, &current.frame_generator);
+
+    if current.benchmark_mode || !safeguards::fg_supported(caps, &current.upscaler) {
+        current.frame_generation = "off".to_owned();
+    }
+
+    if safeguards_on {
+        current.card_budget = plan_card_budget_choice(&plan);
+        current.console = if current.benchmark_mode {
+            "series-x".to_owned()
+        } else {
+            plan.console.to_owned()
+        };
+        current.texture_detail = if current.benchmark_mode {
+            "full".to_owned()
+        } else {
+            texture_detail_from_drop(plan.texture_drop).to_owned()
+        };
+        current.stream_budget = plan_stream_budget_choice(&plan);
+        current.kept_mips = plan_kept_mips_choice(&plan);
+    } else {
+        current.card_budget = first_or_keep(&card_budget_items(&plan), &current.card_budget);
+        current.stream_budget = first_or_keep(&stream_budget_items(&plan), &current.stream_budget);
+        current.kept_mips = first_or_keep(&static_items(CHOICES_KEPT_MIPS), &current.kept_mips);
+        current.texture_detail = normalize_texture_detail(&current.texture_detail).to_owned();
+    }
+
+    plan
+}
+
+fn current_game_dir_string(root: &Path) -> String {
+    let saved = root.join("runner").join("game_dir.txt");
+    if let Ok(s) = fs::read_to_string(&saved) {
+        let t = s.trim().trim_matches('"');
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    let local = root.join("game");
+    if local.join("game_scarlett_master.exe").is_file() {
+        return local.to_string_lossy().into_owned();
+    }
+    String::new()
+}
+
+fn save_values_to_disk(
+    root: &Path,
+    hw: &hw_detect::HardwareReport,
+    recommended: PresetId,
+    vals: &FormValues,
+) -> Result<(), String> {
+    let caps = caps_from_hw(hw);
+    let safeguards_on = !vals.disable_safeguards;
+    let ram = safeguards::RamTier::from_key(&vals.ram_tier)
+        .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
+    let vram = safeguards::VramTier::from_key(&vals.vram_tier)
+        .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
+    let res_str = if vals.benchmark_mode {
+        "3840x2160"
+    } else {
+        vals.resolution.as_str()
+    };
+    let res_tier = safeguards::ResolutionTier::parse_resolution(res_str)
+        .unwrap_or(safeguards::ResolutionTier::P1080);
+    let plan = safeguards::derive_plan(&caps, ram, vram, res_tier, vals.benchmark_mode);
+
+    let (
+        console,
+        tex_detail,
+        stream_budget_owned,
+        kept_mips_owned,
+        uma_mode,
+        card_budget_owned,
+        ram_budget_owned,
+        alias_share,
+        drawn_cap_owned,
+        purge_dxil,
+    ) = if safeguards_on {
+        (
+            if vals.benchmark_mode { "series-x" } else { plan.console },
+            if vals.benchmark_mode {
+                "full"
+            } else {
+                texture_detail_from_drop(plan.texture_drop)
+            },
+            plan_stream_budget_choice(&plan),
+            plan_kept_mips_choice(&plan),
+            plan.uma_mode,
+            if plan.card_budget_mb == 0 {
+                "default".to_owned()
+            } else {
+                plan.card_budget_mb.to_string()
+            },
+            if plan.ram_budget_mb == 0 {
+                "default".to_owned()
+            } else {
+                plan.ram_budget_mb.to_string()
+            },
+            plan.alias_share,
+            plan.drawn_cap.to_string(),
+            plan.purge_dxil,
+        )
+    } else {
+        let (um, cb, rb, al, dc, pd) = match vals.card_budget.as_str() {
+            "uma-auto" => ("on", "default", "default", "default", "default", "default"),
+            "6144" => ("off", "6144", "12288", "on", "2048", "on"),
+            "8192" => ("off", "8192", "16384", "off", "4096", "on"),
+            "12288" => ("off", "12288", "16384", "off", "8192", "on"),
+            "16384" => ("off", "16384", "32768", "off", "16384", "default"),
+            _ => ("default", "default", "default", "default", "default", "default"),
+        };
+        (
+            vals.console.as_str(),
+            normalize_texture_detail(&vals.texture_detail),
+            vals.stream_budget.clone(),
+            vals.kept_mips.clone(),
+            um,
+            cb.to_owned(),
+            rb.to_owned(),
+            al,
+            dc.to_owned(),
+            pd,
+        )
+    };
+
+    let (settings_fg_gen, xess_fg_opt) = match vals.frame_generator.as_str() {
+        "xess" => (
+            "fsr",
+            match vals.frame_generation.as_str() {
+                "2x" => "2",
+                "3x" => "3",
+                "4x" => "4",
+                _ => "off",
+            },
+        ),
+        "dlss" => ("dlss", "off"),
+        "fsr" => ("fsr", "off"),
+        _ => ("default", "off"),
+    };
+
+    let settings_path = root.join("runner").join("data").join("7952987A").join("settings.ini");
+    let settings_tpl = find_preset_file(root, recommended.filename_for_uma(hw.total_uma_mb));
+    let mut s_updates = vec![
+        ("resolution", res_str),
+        ("upscaler", vals.upscaler.as_str()),
+        ("upscaler_mode", vals.upscaler_mode.as_str()),
+        ("frame_generation", vals.frame_generation.as_str()),
+        ("reflex", vals.low_latency.as_str()),
+        ("frame_rate", vals.fps_cap.as_str()),
+        ("motion_blur", vals.motion_blur.as_str()),
+        ("texture_detail", tex_detail),
+        ("directional_shadow_quality", vals.shadows.as_str()),
+        ("local_shadow_quality", vals.shadows.as_str()),
+        ("global_illumination_quality", vals.gi.as_str()),
+        ("antilag2", "off"),
+    ];
+    if settings_fg_gen != "default" {
+        s_updates.push(("frame_generator", settings_fg_gen));
+    }
+    upsert_ini_keys(&settings_path, settings_tpl.as_deref(), &s_updates)?;
+
+    let opts_path = root.join("runner").join("options.ini");
+    let opts_tpl = find_preset_file(root, "options.ini");
+    upsert_ini_keys(
+        &opts_path,
+        opts_tpl.as_deref(),
+        &[
+            ("configured", "1"),
+            ("safeguards", if safeguards_on { "on" } else { "off" }),
+            ("four_k_output_test", if vals.benchmark_mode { "on" } else { "off" }),
+            ("ram_tier", ram.key()),
+            ("vram_tier", vram.key()),
+            ("console", console),
+            ("uma_mode", uma_mode),
+            ("card_budget", card_budget_owned.as_str()),
+            ("ram_budget", ram_budget_owned.as_str()),
+            ("fsr_version", vals.fsr_version.as_str()),
+            ("xess_fg", xess_fg_opt),
+            ("texture_filtering", vals.texture_filtering.as_str()),
+            ("stream_budget", stream_budget_owned.as_str()),
+            ("kept_mips_mb", kept_mips_owned.as_str()),
+            ("alias_share", alias_share),
+            ("drawn_cap", drawn_cap_owned.as_str()),
+            ("purge_dxil", purge_dxil),
+            ("controls", vals.controls.as_str()),
+            ("pipeline_hold", vals.pipeline_hold.as_str()),
+            ("panel_corner", vals.hud_pos.as_str()),
+            ("panel_opacity", vals.hud_opacity.as_str()),
+            ("cpu_cores", vals.cpu_cores.as_str()),
+            ("recording_threads", vals.rec_threads.as_str()),
+            ("fg_proxy", "off"),
+            ("antilag2", "off"),
+        ],
+    )?;
+
+    let cleaned = vals.game_dir.trim().trim_matches('"');
+    let game_dir_file = root.join("runner").join("game_dir.txt");
+    if !cleaned.is_empty() {
+        let gpath = PathBuf::from(cleaned);
+        let resolved = if gpath.is_file() {
+            gpath.parent().unwrap_or(&gpath).to_path_buf()
+        } else {
+            gpath
+        };
+        let local_game = root.join("game");
+        if resolved.to_string_lossy().eq_ignore_ascii_case(&local_game.to_string_lossy()) {
+            let _ = fs::remove_file(&game_dir_file);
+        } else {
+            if let Some(parent) = game_dir_file.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create runner folder: {e}"))?;
+            }
+            fs::write(&game_dir_file, format!("{}\r\n", resolved.display()))
+                .map_err(|e| format!("Failed to save runner\\game_dir.txt: {e}"))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn load_or_init_from_disk(
+    root: &Path,
+    hw: &hw_detect::HardwareReport,
+    recommended: PresetId,
+) -> (FormValues, bool, Option<String>) {
+    let opts_path = root.join("runner").join("options.ini");
+    let opts = parse_ini(&opts_path);
+    let configured = opts_path.is_file() && opts.get("configured").map(String::as_str) == Some("1");
+    let caps = caps_from_hw(hw);
+    let game_dir = current_game_dir_string(root);
+
+    if !configured {
+        let ram = safeguards::RamTier::detect(caps.os_ram_mb);
+        let vram = safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb);
+        let screen_h = unsafe { GetSystemMetrics(1) };
+        let res = recommended_default_resolution(&caps, vram, screen_h);
+        let vals = preset_defaults_for(hw, &caps, ram, vram, &res, false, false, game_dir);
+        let err = save_values_to_disk(root, hw, recommended, &vals).err();
+        return (vals, true, err);
+    }
+
+    let settings_path = root.join("runner").join("data").join("7952987A").join("settings.ini");
+    let settings = if settings_path.is_file() {
+        parse_ini(&settings_path)
+    } else if let Some(tpl) = find_preset_file(root, recommended.filename_for_uma(hw.total_uma_mb)) {
+        parse_ini(&tpl)
+    } else {
+        HashMap::new()
+    };
+
+    let ini_val = |m: &HashMap<String, String>, k: &str, def: &str| -> String {
+        m.get(k).cloned().unwrap_or_else(|| def.to_owned())
+    };
+
+    let safeguards_on = !matches!(ini_val(&opts, "safeguards", "on").as_str(), "0" | "off" | "false" | "disabled");
+    let benchmark_mode = matches!(ini_val(&opts, "four_k_output_test", "off").as_str(), "1" | "on" | "true");
+    let ram_tier = ini_val(&opts, "ram_tier", safeguards::RamTier::detect(caps.os_ram_mb).key());
+    let vram_tier = ini_val(
+        &opts,
+        "vram_tier",
+        safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb).key(),
+    );
+    let fg_gen_cur = if !matches!(ini_val(&opts, "xess_fg", "off").as_str(), "off" | "0" | "") {
+        "xess".to_owned()
+    } else {
+        ini_val(&settings, "frame_generator", "auto")
+    };
+    let card_mode = match (
+        ini_val(&opts, "uma_mode", "default").as_str(),
+        ini_val(&opts, "card_budget", "default").as_str(),
+    ) {
+        ("on" | "1" | "true" | "auto", "default") => "uma-auto".to_owned(),
+        (_, cb) => cb.to_owned(),
+    };
+    let shadow_val = match ini_val(&settings, "directional_shadow_quality", "default").as_str() {
+        "high" | "ultra" | "default" => "default",
+        "low" => "low",
+        _ => "medium",
+    }
+    .to_owned();
+
+    let mut vals = FormValues {
+        ram_tier,
+        vram_tier,
+        resolution: ini_val(&settings, "resolution", "1920x1080"),
+        upscaler: ini_val(&settings, "upscaler", "fsr"),
+        upscaler_mode: ini_val(&settings, "upscaler_mode", "quality"),
+        fsr_version: ini_val(&opts, "fsr_version", "default"),
+        frame_generation: ini_val(&settings, "frame_generation", "off"),
+        frame_generator: fg_gen_cur,
+        low_latency: ini_val(&settings, "reflex", "off"),
+        fps_cap: ini_val(&settings, "frame_rate", "60"),
+        motion_blur: ini_val(&settings, "motion_blur", "default"),
+        texture_filtering: ini_val(&opts, "texture_filtering", "default"),
+        hud_pos: ini_val(&opts, "panel_corner", "top-left"),
+        hud_opacity: ini_val(&opts, "panel_opacity", "75"),
+        card_budget: card_mode,
+        console: ini_val(&opts, "console", "default"),
+        texture_detail: normalize_texture_detail(&ini_val(&settings, "texture_detail", "full")).to_owned(),
+        stream_budget: ini_val(&opts, "stream_budget", "default"),
+        kept_mips: ini_val(&opts, "kept_mips_mb", "default"),
+        shadows: shadow_val,
+        gi: ini_val(&settings, "global_illumination_quality", "medium"),
+        controls: ini_val(&opts, "controls", "default"),
+        pipeline_hold: ini_val(&opts, "pipeline_hold", "all"),
+        cpu_cores: ini_val(&opts, "cpu_cores", "fast"),
+        rec_threads: ini_val(&opts, "recording_threads", "default"),
+        game_dir,
+        benchmark_mode,
+        disable_safeguards: !safeguards_on,
+    };
+    reconcile_constraints(&caps, &mut vals);
+    (vals, false, None)
+}
+
+// ============================================================================
+// Native Win32 GUI
+// ============================================================================
+
+struct AppState {
+    committed: FormValues,
+    current: FormValues,
+    combo_items: HashMap<i32, Vec<(String, String)>>,
+    pre_benchmark: Option<BenchmarkRestore>,
+    status_override: Option<String>,
+}
+
+struct UiState {
+    hw: hw_detect::HardwareReport,
+    recommended: PresetId,
+    root: PathBuf,
+    font_regular: Hfont,
+    font_bold: Hfont,
+    font_title: Hfont,
+    brush_dirty: Hbrush,
+    dirty_mask: AtomicU64,
+    scale: f32,
+    state: Mutex<AppState>,
+}
+
+static UI: OnceLock<UiState> = OnceLock::new();
+static SYNCING: AtomicBool = AtomicBool::new(false);
+unsafe impl Sync for UiState {}
+unsafe impl Send for UiState {}
+
+fn set_enabled(hwnd: Hwnd, id: i32, on: bool) {
+    unsafe {
+        let h = GetDlgItem(hwnd, id);
+        if !h.is_null() {
+            EnableWindow(h, if on { 1 } else { 0 });
+        }
+    }
+}
+
+fn set_visible(hwnd: Hwnd, id: i32, visible: bool) {
+    unsafe {
+        let h = GetDlgItem(hwnd, id);
+        if !h.is_null() {
+            ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
+fn set_checked(hwnd: Hwnd, id: i32, on: bool) {
+    unsafe {
+        let h = GetDlgItem(hwnd, id);
+        if !h.is_null() {
+            SendMessageW(h, BM_SETCHECK, if on { BST_CHECKED } else { BST_UNCHECKED }, 0);
+        }
+    }
+}
+
+fn is_checked(hwnd: Hwnd, id: i32) -> bool {
+    unsafe {
+        let h = GetDlgItem(hwnd, id);
+        !h.is_null() && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+    }
+}
+
+fn get_control_text(parent: Hwnd, id: i32) -> String {
+    unsafe {
+        let ctrl = GetDlgItem(parent, id);
+        if ctrl.is_null() {
+            return String::new();
+        }
+        let len = GetWindowTextLengthW(ctrl);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
+        from_wide_nul(&buf)
+    }
+}
+
+fn set_control_text(parent: Hwnd, id: i32, text: &str) {
+    unsafe {
+        let ctrl = GetDlgItem(parent, id);
+        if !ctrl.is_null() {
+            let cur = get_control_text(parent, id);
+            if cur != text {
+                let w = to_wide(text);
+                SetWindowTextW(ctrl, w.as_ptr());
+            }
+        }
+    }
+}
+
+fn sync_combo(
+    hwnd: Hwnd,
+    combo_items: &mut HashMap<i32, Vec<(String, String)>>,
+    id: i32,
+    items: Vec<(String, String)>,
+    preferred: &str,
+) {
+    unsafe {
+        let cb = GetDlgItem(hwnd, id);
+        if cb.is_null() {
+            return;
+        }
+        let list_changed = combo_items.get(&id).is_none_or(|prev| prev != &items);
+        if list_changed {
+            SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+            for (_, label) in &items {
+                let w = to_wide(label);
+                SendMessageW(cb, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
+            }
+            combo_items.insert(id, items);
+        }
+        let stored = combo_items.get(&id).unwrap();
+        let target = stored
+            .iter()
+            .position(|(val, _)| val.eq_ignore_ascii_case(preferred))
+            .unwrap_or(0);
+        let cur_sel = SendMessageW(cb, CB_GETCURSEL, 0, 0);
+        if list_changed || cur_sel != target as isize {
+            SendMessageW(cb, CB_SETCURSEL, target, 0);
+        }
+    }
+}
+
+fn read_combo_from_state(hwnd: Hwnd, combo_items: &HashMap<i32, Vec<(String, String)>>, id: i32) -> Option<String> {
+    let items = combo_items.get(&id)?;
+    let sel = unsafe {
+        let cb = GetDlgItem(hwnd, id);
+        if cb.is_null() {
+            return None;
+        }
+        let r = SendMessageW(cb, CB_GETCURSEL, 0, 0);
+        if r < 0 { return None; }
+        r as usize
+    };
+    items.get(sel).map(|(v, _)| v.clone())
+}
+
+fn apply_field_change(v: &mut FormValues, id: i32, val: String) {
+    match id {
+        ID_CB_UPSCALER => v.upscaler = val,
+        ID_CB_UPMODE => v.upscaler_mode = val,
+        ID_CB_FSRVER => v.fsr_version = val,
+        ID_CB_FG => v.frame_generation = val,
+        ID_CB_FGGEN => v.frame_generator = val,
+        ID_CB_LATENCY => v.low_latency = val,
+        ID_CB_FPS => v.fps_cap = val,
+        ID_CB_MBLUR => v.motion_blur = val,
+        ID_CB_TEXFILTER => v.texture_filtering = val,
+        ID_CB_HUDPOS => v.hud_pos = val,
+        ID_CB_HUDOPACITY => v.hud_opacity = val,
+        ID_CB_CARDBUDGET => v.card_budget = val,
+        ID_CB_CONSOLE => v.console = val,
+        ID_CB_TEXDETAIL => v.texture_detail = val,
+        ID_CB_STREAM => v.stream_budget = val,
+        ID_CB_MIPS => v.kept_mips = val,
+        ID_CB_SHADOWS => v.shadows = val,
+        ID_CB_GI => v.gi = val,
+        ID_CB_CONTROLS => v.controls = val,
+        ID_CB_HOLD => v.pipeline_hold = val,
+        ID_CB_CPUCORES => v.cpu_cores = val,
+        ID_CB_RECTHREADS => v.rec_threads = val,
+        _ => {}
+    }
+}
+
+fn render_ui_from_state(hwnd: Hwnd, ui: &UiState) {
     if SYNCING.swap(true, Ordering::SeqCst) {
         return;
     }
     let caps = caps_from_hw(&ui.hw);
-    let safeguards_on = !is_checked(hwnd, ID_CHK_UNSAFE);
-    let four_k_test = is_checked(hwnd, ID_CHK_4K_TEST);
+    let (dirty_mask, dirty_changed, status_text, mem_editable, bm_mode, fg_ok, fsr_ok, up_mode_ok, lat_ok) = {
+        let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = reconcile_constraints(&caps, &mut st.current);
+        let safeguards_on = !st.current.disable_safeguards;
+        let bm = st.current.benchmark_mode;
 
-    let ram_items = allowed_ram_items(&caps, safeguards_on);
-    let cur_ram = pref_ram.map(str::to_owned).unwrap_or_else(|| {
-        read_combo_val_from(hwnd, ID_CB_RAM_TIER, &allowed_ram_items(&caps, false))
-    });
-    let chosen_ram_key = repopulate_combo(hwnd, ID_CB_RAM_TIER, &ram_items, &cur_ram);
-    let ram_tier = safeguards::RamTier::from_key(&chosen_ram_key)
-        .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
+        let ram_items = allowed_ram_items(&caps, safeguards_on);
+        let ram_tier = safeguards::RamTier::from_key(&st.current.ram_tier)
+            .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
+        let vram_items = allowed_vram_items(&caps, safeguards_on);
+        let vram_tier = safeguards::VramTier::from_key(&st.current.vram_tier)
+            .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
+        let res_items = allowed_res_items(&caps, vram_tier, safeguards_on, bm);
+        let up_items = allowed_upscaler_items(&caps);
+        let fsr_items = allowed_fsr_items(&caps);
+        let lat_items = allowed_latency_items(&caps);
+        let fggen_items = allowed_fggen_items(&caps);
+        let cb_items = card_budget_items(&plan);
+        let sb_items = stream_budget_items(&plan);
 
-    let vram_items = allowed_vram_items(&caps, safeguards_on);
-    let cur_vram = pref_vram.map(str::to_owned).unwrap_or_else(|| {
-        read_combo_val_from(hwnd, ID_CB_VRAM_TIER, &allowed_vram_items(&caps, false))
-    });
-    let chosen_vram_key = repopulate_combo(hwnd, ID_CB_VRAM_TIER, &vram_items, &cur_vram);
-    let vram_tier = safeguards::VramTier::from_key(&chosen_vram_key)
-        .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
+        let cur = st.current.clone();
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_RAM_TIER, ram_items, &cur.ram_tier);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_VRAM_TIER, vram_items, &cur.vram_tier);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_RES, res_items, &cur.resolution);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_UPSCALER, up_items, &cur.upscaler);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_UPMODE, static_items(CHOICES_UPSCALER_MODE), &cur.upscaler_mode);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_FSRVER, fsr_items, &cur.fsr_version);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_FG, static_items(CHOICES_FRAME_GEN), &cur.frame_generation);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_FGGEN, fggen_items, &cur.frame_generator);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_LATENCY, lat_items, &cur.low_latency);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_FPS, static_items(CHOICES_FRAME_RATE), &cur.fps_cap);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_MBLUR, static_items(CHOICES_MOTION_BLUR), &cur.motion_blur);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_TEXFILTER, static_items(CHOICES_TEXTURE_FILTERING), &cur.texture_filtering);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_HUDPOS, static_items(CHOICES_HUD_POS), &cur.hud_pos);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_HUDOPACITY, static_items(CHOICES_HUD_OPACITY), &cur.hud_opacity);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_CARDBUDGET, cb_items, &cur.card_budget);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_CONSOLE, static_items(CHOICES_CONSOLE), &cur.console);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_TEXDETAIL, static_items(CHOICES_TEXTURE_DETAIL), &cur.texture_detail);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_STREAM, sb_items, &cur.stream_budget);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_MIPS, static_items(CHOICES_KEPT_MIPS), &cur.kept_mips);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_SHADOWS, static_items(CHOICES_SHADOWS), &cur.shadows);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_GI, static_items(CHOICES_GI), &cur.gi);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_CONTROLS, static_items(CHOICES_CONTROLS), &cur.controls);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_HOLD, static_items(CHOICES_PIPELINE_HOLD), &cur.pipeline_hold);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_CPUCORES, static_items(CHOICES_CPU_CORES), &cur.cpu_cores);
+        sync_combo(hwnd, &mut st.combo_items, ID_CB_RECTHREADS, static_items(CHOICES_REC_THREADS), &cur.rec_threads);
 
-    let res_items = allowed_res_items(&caps, vram_tier, safeguards_on, four_k_test);
-    let cur_res = pref_res.map(str::to_owned).unwrap_or_else(|| {
-        read_choice(hwnd, ID_CB_RES, CHOICES_RESOLUTION).to_owned()
-    });
-    let chosen_res_str = repopulate_combo(hwnd, ID_CB_RES, &res_items, &cur_res);
-    set_enabled(hwnd, ID_CB_RES, !four_k_test);
-    let res_tier = safeguards::ResolutionTier::parse_resolution(&chosen_res_str)
-        .unwrap_or(safeguards::ResolutionTier::P1080);
+        let _ = ram_tier;
+        set_checked(hwnd, ID_CHK_4K_TEST, cur.benchmark_mode);
+        set_checked(hwnd, ID_CHK_UNSAFE, cur.disable_safeguards);
+        set_control_text(hwnd, ID_EDIT_GAMEDIR, &cur.game_dir);
 
-    let plan = safeguards::derive_plan(&caps, ram_tier, vram_tier, res_tier, four_k_test);
+        let new_mask = compute_dirty_mask(&st.committed, &st.current);
+        let old_mask = ui.dirty_mask.swap(new_mask, Ordering::Relaxed);
+        let changed = old_mask ^ new_mask;
 
-    // Filter vendor-compatible upscaler/FSR/FG/latency options.
-    let up_items = allowed_upscaler_items(&caps);
-    let cur_up = read_combo_val_from(hwnd, ID_CB_UPSCALER, &up_items);
-    let chosen_up = repopulate_combo(hwnd, ID_CB_UPSCALER, &up_items, &cur_up);
+        let budget_lbl = if plan.card_budget_mb == 0 { "auto".to_owned() } else { format!("{} MB", plan.card_budget_mb) };
+        let stream_lbl = if plan.stream_budget_mb == 0 { "default".to_owned() } else { format!("{} MB", plan.stream_budget_mb) };
+        let status = if new_mask != 0 {
+            let count = new_mask.count_ones();
+            let prefix = if bm { "Benchmark Mode (4K)" } else if cur.disable_safeguards { "Safeguards OFF" } else { "Safeguards ON" };
+            format!("{count} unsaved change(s) highlighted in yellow — click Apply to save or Cancel to discard.  [{prefix} • {} • VRAM {budget_lbl}]", cur.resolution)
+        } else if let Some(msg) = st.status_override.take() {
+            msg
+        } else if cur.disable_safeguards {
+            "Safeguards DISABLED — manual override active (you may exceed VRAM/RAM limits).".to_owned()
+        } else if bm {
+            format!("Benchmark Mode (4K): 3840x2160 Quality (FG off, Series X) • WDDM VRAM {budget_lbl} • Stream {stream_lbl}")
+        } else {
+            format!("Safeguards ON: {} • {} • WDDM VRAM {budget_lbl} • Stream {stream_lbl}", plan.console, cur.resolution)
+        };
 
-    let fsr_items = allowed_fsr_items(&caps);
-    let cur_fsr = read_combo_val_from(hwnd, ID_CB_FSRVER, &fsr_items);
-    let _ = repopulate_combo(hwnd, ID_CB_FSRVER, &fsr_items, &cur_fsr);
-    set_enabled(hwnd, ID_CB_FSRVER, chosen_up == "fsr" || chosen_up == "default");
+        let fg_ok = !bm && safeguards::fg_supported(&caps, &cur.upscaler);
+        let fsr_ok = cur.upscaler == "fsr" || cur.upscaler == "default";
+        let up_mode_ok = !bm && cur.upscaler != "off";
+        let lat_ok = safeguards::reflex_supported(&caps);
+        (new_mask, changed, status, !safeguards_on, bm, fg_ok, fsr_ok, up_mode_ok, lat_ok)
+    };
 
-    let lat_items = allowed_latency_items(&caps);
-    let cur_lat = read_combo_val_from(hwnd, ID_CB_LATENCY, &lat_items);
-    let _ = repopulate_combo(hwnd, ID_CB_LATENCY, &lat_items, &cur_lat);
-    set_enabled(hwnd, ID_CB_LATENCY, safeguards::reflex_supported(&caps));
-
-    let fggen_items = allowed_fggen_items(&caps);
-    let cur_fggen = read_combo_val_from(hwnd, ID_CB_FGGEN, &fggen_items);
-    let _ = repopulate_combo(hwnd, ID_CB_FGGEN, &fggen_items, &cur_fggen);
-
-    let fg_ok = !four_k_test && safeguards::fg_supported(&caps, &chosen_up);
-    if !fg_ok {
-        select_choice(hwnd, ID_CB_FG, CHOICES_FRAME_GEN, "off", 0);
-    }
+    // Enable/disable controls outside the mutex.
+    set_enabled(hwnd, ID_CB_RES, !bm_mode);
+    set_enabled(hwnd, ID_CB_UPMODE, up_mode_ok);
+    set_enabled(hwnd, ID_CB_FSRVER, fsr_ok);
     set_enabled(hwnd, ID_CB_FG, fg_ok);
     set_enabled(hwnd, ID_CB_FGGEN, fg_ok);
+    set_enabled(hwnd, ID_CB_LATENCY, lat_ok);
+    set_enabled(hwnd, ID_CB_FPS, !bm_mode);
+    set_enabled(hwnd, ID_CB_MBLUR, !bm_mode);
+    set_enabled(hwnd, ID_CB_SHADOWS, !bm_mode);
+    set_enabled(hwnd, ID_CB_GI, !bm_mode);
 
-    if four_k_test {
-        select_choice(hwnd, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, "quality", 2);
-        set_enabled(hwnd, ID_CB_UPMODE, false);
-    } else {
-        set_enabled(hwnd, ID_CB_UPMODE, chosen_up != "off");
-    }
+    set_enabled(hwnd, ID_CB_CARDBUDGET, mem_editable);
+    set_enabled(hwnd, ID_CB_STREAM, mem_editable);
+    set_enabled(hwnd, ID_CB_MIPS, mem_editable);
+    set_enabled(hwnd, ID_CB_CONSOLE, mem_editable && !bm_mode);
+    set_enabled(hwnd, ID_CB_TEXDETAIL, mem_editable && !bm_mode);
 
-    // Advanced memory controls are auto-derived and read-only when safeguards are ON.
-    if safeguards_on {
-        let cb_val = if plan.uma_mode == "on" {
-            "uma-auto".to_owned()
-        } else if plan.card_budget_mb == 0 {
-            "default".to_owned()
-        } else {
-            plan.card_budget_mb.to_string()
-        };
-        let mut cb_items: Vec<(String, String)> = CHOICES_CARD_BUDGET
-            .iter()
-            .map(|c| (c.value.to_owned(), c.label.to_owned()))
-            .collect();
-        if !cb_items.iter().any(|(v, _)| v == &cb_val) && plan.card_budget_mb > 0 {
-            cb_items.push((cb_val.clone(), format!("{} MB (Auto WDDM)", plan.card_budget_mb)));
-        }
-        let _ = repopulate_combo(hwnd, ID_CB_CARDBUDGET, &cb_items, &cb_val);
-        select_choice(hwnd, ID_CB_CONSOLE, CHOICES_CONSOLE, plan.console, 0);
-        let sb_val = if plan.stream_budget_mb == 0 {
-            "default".to_owned()
-        } else {
-            plan.stream_budget_mb.to_string()
-        };
-        let mut sb_items: Vec<(String, String)> = CHOICES_STREAM_BUDGET
-            .iter()
-            .map(|c| (c.value.to_owned(), c.label.to_owned()))
-            .collect();
-        if !sb_items.iter().any(|(v, _)| v == &sb_val) && plan.stream_budget_mb > 0 {
-            sb_items.push((sb_val.clone(), format!("{} MB (Auto Safe)", plan.stream_budget_mb)));
-        }
-        let _ = repopulate_combo(hwnd, ID_CB_STREAM, &sb_items, &sb_val);
-        let mip_val = if plan.kept_mips_mb == 0 {
-            "default".to_owned()
-        } else {
-            plan.kept_mips_mb.to_string()
-        };
-        select_choice(hwnd, ID_CB_MIPS, CHOICES_KEPT_MIPS, &mip_val, 0);
-        let td_val = match plan.texture_drop { 0 => "full", 1 => "-1", _ => "-2" };
-        select_choice(hwnd, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL, td_val, 0);
-    }
-    let mem_editable = !safeguards_on;
-    for id in [ID_CB_CARDBUDGET, ID_CB_CONSOLE, ID_CB_STREAM, ID_CB_MIPS, ID_CB_TEXDETAIL] {
-        set_enabled(hwnd, id, mem_editable);
-    }
     set_control_text(
         hwnd,
         ID_GRP_MEMORY,
-        if safeguards_on {
-            "Advanced Memory Limits (Auto — Safeguards Active)"
-        } else {
+        if mem_editable {
             "Advanced Memory Limits (Manual Override Active)"
+        } else {
+            "Advanced Memory Limits (Auto — Safeguards Active)"
         },
     );
+    set_control_text(hwnd, ID_LBL_STATUS, &status_text);
 
-    let budget_lbl = if plan.card_budget_mb == 0 { "auto".to_owned() } else { format!("{} MB", plan.card_budget_mb) };
-    let stream_lbl = if plan.stream_budget_mb == 0 { "default".to_owned() } else { format!("{} MB", plan.stream_budget_mb) };
-    let status = if !safeguards_on {
-        "Safeguards DISABLED — manual override active (you may exceed VRAM/RAM limits).".to_owned()
-    } else if four_k_test {
-        format!("4K OUTPUT TEST: 3840x2160 Quality (FG off) • WDDM VRAM {budget_lbl} • Stream {stream_lbl}")
-    } else {
-        format!("Safeguards ON: {} • {} • WDDM VRAM {} • Stream {}", plan.console, plan.resolution.resolution_str(), budget_lbl, stream_lbl)
-    };
-    set_control_text(hwnd, ID_LBL_STATUS, &status);
+    let is_dirty = dirty_mask != 0;
+    set_visible(hwnd, ID_BTN_APPLY, is_dirty);
+    set_visible(hwnd, ID_BTN_CANCEL, is_dirty);
+    set_enabled(hwnd, ID_BTN_LAUNCH, !is_dirty);
+
+    // Repaint tracked controls whenever dirty bits changed or on any state refresh.
+    unsafe {
+        for id in ALL_TRACKED_IDS {
+            let bit_mask = dirty_bit(id).map_or(0, |b| 1u64 << b);
+            if (dirty_changed & bit_mask) != 0 || (dirty_mask & bit_mask) != 0 {
+                let h = GetDlgItem(hwnd, id);
+                if !h.is_null() {
+                    InvalidateRect(h, null(), 1);
+                }
+            }
+        }
+    }
 
     SYNCING.store(false, Ordering::SeqCst);
 }
@@ -1182,32 +2061,6 @@ fn browse_folder(owner: Hwnd, title: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn get_control_text(parent: Hwnd, id: i32) -> String {
-    unsafe {
-        let ctrl = GetDlgItem(parent, id);
-        if ctrl.is_null() {
-            return String::new();
-        }
-        let len = GetWindowTextLengthW(ctrl);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; (len as usize) + 1];
-        GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
-        from_wide_nul(&buf)
-    }
-}
-
-fn set_control_text(parent: Hwnd, id: i32, text: &str) {
-    unsafe {
-        let ctrl = GetDlgItem(parent, id);
-        if !ctrl.is_null() {
-            let w = to_wide(text);
-            SetWindowTextW(ctrl, w.as_ptr());
-        }
-    }
 }
 
 unsafe fn make_child(
@@ -1251,6 +2104,33 @@ unsafe fn make_child(
     ctrl
 }
 
+unsafe fn make_ownerdraw_combo(
+    parent: Hwnd,
+    hinst: Hinstance,
+    x: i32,
+    y: i32,
+    w: i32,
+    id: i32,
+    font: Hfont,
+) -> Hwnd {
+    unsafe {
+        make_child(
+            parent,
+            hinst,
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+            0,
+            x,
+            y,
+            w,
+            240,
+            id,
+            font,
+        )
+    }
+}
+
 unsafe fn make_labeled_combo(
     parent: Hwnd,
     hinst: Hinstance,
@@ -1260,320 +2140,71 @@ unsafe fn make_labeled_combo(
     label_w: i32,
     combo_w: i32,
     id: i32,
-    choices: &[ChoiceMap],
     font: Hfont,
 ) {
     unsafe {
         make_child(parent, hinst, "STATIC", label, SS_NOPREFIX, 0, x, y + 4, label_w, 20, 0, font);
-        let cb = make_child(
-            parent,
-            hinst,
-            "COMBOBOX",
-            "",
-            WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-            0,
-            x + label_w + 4,
-            y,
-            combo_w,
-            220,
-            id,
-            font,
-        );
-        for item in choices {
-            let w = to_wide(item.label);
-            SendMessageW(cb, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
-        }
+        make_ownerdraw_combo(parent, hinst, x + label_w + 4, y, combo_w, id, font);
     }
 }
 
-fn select_choice(hwnd: Hwnd, id: i32, choices: &[ChoiceMap], current: &str, fallback_idx: usize) {
-    let idx = choices
-        .iter()
-        .position(|c| c.value.eq_ignore_ascii_case(current))
-        .unwrap_or(fallback_idx);
+unsafe fn draw_combo_item(dis: &DrawItemStruct, ui: &UiState) -> Lresult {
+    let hdc = dis.hdc;
+    let is_dirty = dirty_bit(dis.ctl_id as i32)
+        .is_some_and(|b| (ui.dirty_mask.load(Ordering::Relaxed) & (1u64 << b)) != 0);
+    let in_edit = (dis.item_state & ODS_COMBOBOXEDIT) != 0;
+    let selected = (dis.item_state & ODS_SELECTED) != 0;
+    let disabled = (dis.item_state & ODS_DISABLED) != 0;
+    let focused = (dis.item_state & ODS_FOCUS) != 0;
+
+    let (bg_brush, text_color) = unsafe {
+        if selected && !in_edit {
+            (GetSysColorBrush(COLOR_HIGHLIGHT), GetSysColor(COLOR_HIGHLIGHTTEXT))
+        } else if is_dirty {
+            (
+                ui.brush_dirty,
+                if disabled { COLOR_DIRTY_DISABLED_TEXT } else { COLOR_DIRTY_TEXT },
+            )
+        } else if disabled {
+            (GetSysColorBrush(COLOR_BTNFACE), GetSysColor(COLOR_GRAYTEXT))
+        } else {
+            (GetSysColorBrush(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT))
+        }
+    };
+
     unsafe {
-        let cb = GetDlgItem(hwnd, id);
-        if !cb.is_null() {
-            SendMessageW(cb, CB_SETCURSEL, idx, 0);
+        FillRect(hdc, &dis.rc_item, bg_brush);
+        if dis.item_id != u32::MAX {
+            let len = SendMessageW(dis.hwnd_item, CB_GETLBTEXTLEN, dis.item_id as Wparam, 0);
+            if len > 0 {
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let copied = SendMessageW(
+                    dis.hwnd_item,
+                    CB_GETLBTEXT,
+                    dis.item_id as Wparam,
+                    buf.as_mut_ptr() as Lparam,
+                );
+                if copied > 0 {
+                    let mut rc = dis.rc_item;
+                    rc.left += sc(4, ui.scale);
+                    rc.right -= sc(2, ui.scale);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, text_color);
+                    DrawTextW(
+                        hdc,
+                        buf.as_ptr(),
+                        copied as i32,
+                        &raw mut rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+        }
+        if focused && in_edit {
+            DrawFocusRect(hdc, &dis.rc_item);
         }
     }
-}
-
-fn read_choice(hwnd: Hwnd, id: i32, choices: &[ChoiceMap]) -> &'static str {
-    let sel = unsafe {
-        let cb = GetDlgItem(hwnd, id);
-        if cb.is_null() {
-            0
-        } else {
-            let r = SendMessageW(cb, CB_GETCURSEL, 0, 0);
-            if r < 0 { 0 } else { r as usize }
-        }
-    };
-    choices.get(sel).map_or(choices[0].value, |c| c.value)
-}
-
-fn current_game_dir_string(root: &Path) -> String {
-    let saved = root.join("runner").join("game_dir.txt");
-    if let Ok(s) = fs::read_to_string(&saved) {
-        let t = s.trim().trim_matches('"');
-        if !t.is_empty() {
-            return t.to_owned();
-        }
-    }
-    let local = root.join("game");
-    if local.join("game_scarlett_master.exe").is_file() {
-        return local.to_string_lossy().into_owned();
-    }
-    String::new()
-}
-
-fn populate_controls_from_disk(hwnd: Hwnd, root: &Path) {
-    let opts = parse_ini(&root.join("runner").join("options.ini"));
-    let settings_path = root.join("runner").join("data").join("7952987A").join("settings.ini");
-    let settings = if settings_path.is_file() {
-        parse_ini(&settings_path)
-    } else if let Some(ui) = UI.get()
-        && let Some(tpl) = find_preset_file(root, ui.recommended.filename_for_uma(ui.hw.total_uma_mb))
-    {
-        parse_ini(&tpl)
-    } else {
-        HashMap::new()
-    };
-
-    fn ini_val<'a>(m: &'a HashMap<String, String>, k: &str, def: &'a str) -> &'a str {
-        m.get(k).map(String::as_str).unwrap_or(def)
-    }
-
-    select_choice(hwnd, ID_CB_RES, CHOICES_RESOLUTION, ini_val(&settings, "resolution", "1920x1080"), 3);
-    select_choice(hwnd, ID_CB_UPSCALER, CHOICES_UPSCALER, ini_val(&settings, "upscaler", "fsr"), 1);
-    select_choice(hwnd, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, ini_val(&settings, "upscaler_mode", "quality"), 2);
-    select_choice(hwnd, ID_CB_FSRVER, CHOICES_FSR_VERSION, ini_val(&opts, "fsr_version", "default"), 0);
-    select_choice(hwnd, ID_CB_FG, CHOICES_FRAME_GEN, ini_val(&settings, "frame_generation", "off"), 0);
-    let fg_gen_cur = if !matches!(ini_val(&opts, "xess_fg", "off"), "off" | "0" | "") {
-        "xess"
-    } else {
-        ini_val(&settings, "frame_generator", "auto")
-    };
-    select_choice(hwnd, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR, fg_gen_cur, 0);
-    select_choice(hwnd, ID_CB_LATENCY, CHOICES_LOW_LATENCY, ini_val(&settings, "reflex", "off"), 0);
-    select_choice(hwnd, ID_CB_FPS, CHOICES_FRAME_RATE, ini_val(&settings, "frame_rate", "60"), 0);
-    select_choice(hwnd, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ini_val(&settings, "motion_blur", "default"), 0);
-
-    let card_mode = match (ini_val(&opts, "uma_mode", "default"), ini_val(&opts, "card_budget", "default")) {
-        ("on" | "1" | "true" | "auto", "default") => "uma-auto",
-        (_, cb) => cb,
-    };
-    select_choice(hwnd, ID_CB_CARDBUDGET, CHOICES_CARD_BUDGET, card_mode, 1);
-    select_choice(hwnd, ID_CB_CONSOLE, CHOICES_CONSOLE, ini_val(&opts, "console", "default"), 0);
-    select_choice(hwnd, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL, ini_val(&settings, "texture_detail", "full"), 0);
-    select_choice(hwnd, ID_CB_STREAM, CHOICES_STREAM_BUDGET, ini_val(&opts, "stream_budget", "default"), 0);
-    select_choice(hwnd, ID_CB_MIPS, CHOICES_KEPT_MIPS, ini_val(&opts, "kept_mips_mb", "default"), 0);
-
-    let shadow_val = match ini_val(&settings, "directional_shadow_quality", "default") {
-        "high" | "ultra" | "default" => "default",
-        "low" => "low",
-        _ => "medium",
-    };
-    select_choice(hwnd, ID_CB_SHADOWS, CHOICES_SHADOWS, shadow_val, 2);
-    select_choice(hwnd, ID_CB_GI, CHOICES_GI, ini_val(&settings, "global_illumination_quality", "medium"), 0);
-    select_choice(hwnd, ID_CB_CONTROLS, CHOICES_CONTROLS, ini_val(&opts, "controls", "default"), 0);
-    select_choice(hwnd, ID_CB_HOLD, CHOICES_PIPELINE_HOLD, ini_val(&opts, "pipeline_hold", "all"), 0);
-    select_choice(hwnd, ID_CB_HUDPOS, CHOICES_HUD_POS, ini_val(&opts, "panel_corner", "top-left"), 0);
-    select_choice(hwnd, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY, ini_val(&opts, "panel_opacity", "75"), 0);
-    select_choice(hwnd, ID_CB_CPUCORES, CHOICES_CPU_CORES, ini_val(&opts, "cpu_cores", "fast"), 0);
-    select_choice(hwnd, ID_CB_RECTHREADS, CHOICES_REC_THREADS, ini_val(&opts, "recording_threads", "default"), 0);
-
-    set_control_text(hwnd, ID_EDIT_GAMEDIR, &current_game_dir_string(root));
-    if let Some(ui) = UI.get() {
-        let safeguards_on = !matches!(ini_val(&opts, "safeguards", "on"), "0" | "off" | "false" | "disabled");
-        let four_k_test = matches!(ini_val(&opts, "four_k_output_test", "off"), "1" | "on" | "true");
-        set_checked(hwnd, ID_CHK_UNSAFE, !safeguards_on);
-        set_checked(hwnd, ID_CHK_4K_TEST, four_k_test);
-        let caps = caps_from_hw(&ui.hw);
-        let ram_pref = opts.get("ram_tier").map(String::as_str)
-            .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb).key());
-        let vram_pref = opts.get("vram_tier").map(String::as_str)
-            .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb).key());
-        let res_pref = ini_val(&settings, "resolution", "1920x1080");
-        sync_ui_constraints(hwnd, ui, Some(ram_pref), Some(vram_pref), Some(res_pref));
-    }
-}
-
-fn save_controls_to_disk(hwnd: Hwnd, root: &Path, recommended: PresetId, total_uma_mb: u64) -> Result<(), String> {
-    let ui = UI.get().ok_or_else(|| "UI state missing".to_owned())?;
-    let caps = caps_from_hw(&ui.hw);
-    let safeguards_on = !is_checked(hwnd, ID_CHK_UNSAFE);
-    let four_k_test = is_checked(hwnd, ID_CHK_4K_TEST);
-    let ram_key = read_combo_val_from(hwnd, ID_CB_RAM_TIER, &allowed_ram_items(&caps, safeguards_on));
-    let vram_key = read_combo_val_from(hwnd, ID_CB_VRAM_TIER, &allowed_vram_items(&caps, safeguards_on));
-    let ram_tier = safeguards::RamTier::from_key(&ram_key)
-        .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
-    let vram_tier = safeguards::VramTier::from_key(&vram_key)
-        .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
-    let res_items = allowed_res_items(&caps, vram_tier, safeguards_on, four_k_test);
-    let res_selected = read_combo_val_from(hwnd, ID_CB_RES, &res_items);
-    let res_tier = safeguards::ResolutionTier::parse_resolution(&res_selected)
-        .unwrap_or(safeguards::ResolutionTier::P1080);
-    let plan = safeguards::derive_plan(&caps, ram_tier, vram_tier, res_tier, four_k_test);
-
-    let res = if four_k_test { "3840x2160" } else { res_tier.resolution_str() };
-    let up_items = allowed_upscaler_items(&caps);
-    let upscaler_owned = read_combo_val_from(hwnd, ID_CB_UPSCALER, &up_items);
-    let upscaler = upscaler_owned.as_str();
-    let upmode = if four_k_test { "quality" } else { read_choice(hwnd, ID_CB_UPMODE, CHOICES_UPSCALER_MODE) };
-    let fsr_items = allowed_fsr_items(&caps);
-    let fsr_ver_owned = read_combo_val_from(hwnd, ID_CB_FSRVER, &fsr_items);
-    let fsr_ver = fsr_ver_owned.as_str();
-    let fg = if four_k_test { "off" } else { read_choice(hwnd, ID_CB_FG, CHOICES_FRAME_GEN) };
-    let fggen_items = allowed_fggen_items(&caps);
-    let fg_gen_owned = read_combo_val_from(hwnd, ID_CB_FGGEN, &fggen_items);
-    let fg_gen = fg_gen_owned.as_str();
-    let lat_items = allowed_latency_items(&caps);
-    let latency_owned = read_combo_val_from(hwnd, ID_CB_LATENCY, &lat_items);
-    let latency = latency_owned.as_str();
-    let fps = read_choice(hwnd, ID_CB_FPS, CHOICES_FRAME_RATE);
-    let mblur = read_choice(hwnd, ID_CB_MBLUR, CHOICES_MOTION_BLUR);
-
-    let (console, tex_detail, stream_budget_owned, kept_mips_owned, uma_mode, card_budget_owned, ram_budget_owned, alias_share, drawn_cap_owned, purge_dxil) =
-        if safeguards_on {
-            (
-                plan.console,
-                match plan.texture_drop { 0 => "full", 1 => "-1", _ => "-2" },
-                if plan.stream_budget_mb == 0 { "default".to_owned() } else { plan.stream_budget_mb.to_string() },
-                if plan.kept_mips_mb == 0 { "default".to_owned() } else { plan.kept_mips_mb.to_string() },
-                plan.uma_mode,
-                if plan.card_budget_mb == 0 { "default".to_owned() } else { plan.card_budget_mb.to_string() },
-                if plan.ram_budget_mb == 0 { "default".to_owned() } else { plan.ram_budget_mb.to_string() },
-                plan.alias_share,
-                plan.drawn_cap.to_string(),
-                plan.purge_dxil,
-            )
-        } else {
-            let card_choice = read_choice(hwnd, ID_CB_CARDBUDGET, CHOICES_CARD_BUDGET);
-            let (um, cb, rb, al, dc, pd) = match card_choice {
-                "uma-auto" => ("on", "default", "default", "default", "default", "default"),
-                "6144" => ("off", "6144", "12288", "on", "2048", "on"),
-                "8192" => ("off", "8192", "16384", "off", "4096", "on"),
-                "12288" => ("off", "12288", "16384", "off", "8192", "on"),
-                "16384" => ("off", "16384", "32768", "off", "16384", "default"),
-                _ => ("default", "default", "default", "default", "default", "default"),
-            };
-            (
-                read_choice(hwnd, ID_CB_CONSOLE, CHOICES_CONSOLE),
-                read_choice(hwnd, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL),
-                read_choice(hwnd, ID_CB_STREAM, CHOICES_STREAM_BUDGET).to_owned(),
-                read_choice(hwnd, ID_CB_MIPS, CHOICES_KEPT_MIPS).to_owned(),
-                um,
-                cb.to_owned(),
-                rb.to_owned(),
-                al,
-                dc.to_owned(),
-                pd,
-            )
-        };
-    let stream_budget = stream_budget_owned.as_str();
-    let kept_mips = kept_mips_owned.as_str();
-    let card_budget = card_budget_owned.as_str();
-    let ram_budget = ram_budget_owned.as_str();
-    let drawn_cap = drawn_cap_owned.as_str();
-    let shadows = read_choice(hwnd, ID_CB_SHADOWS, CHOICES_SHADOWS);
-    let gi = read_choice(hwnd, ID_CB_GI, CHOICES_GI);
-    let controls = read_choice(hwnd, ID_CB_CONTROLS, CHOICES_CONTROLS);
-    let hold = read_choice(hwnd, ID_CB_HOLD, CHOICES_PIPELINE_HOLD);
-    let hud_pos = read_choice(hwnd, ID_CB_HUDPOS, CHOICES_HUD_POS);
-    let hud_opacity = read_choice(hwnd, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY);
-    let cpu_cores = read_choice(hwnd, ID_CB_CPUCORES, CHOICES_CPU_CORES);
-    let rec_threads = read_choice(hwnd, ID_CB_RECTHREADS, CHOICES_REC_THREADS);
-
-    let (settings_fg_gen, xess_fg_opt) = match fg_gen {
-        "xess" => (
-            "fsr",
-            match fg {
-                "2x" => "2",
-                "3x" => "3",
-                "4x" => "4",
-                _ => "off",
-            },
-        ),
-        "dlss" => ("dlss", "off"),
-        "fsr" => ("fsr", "off"),
-        _ => ("default", "off"),
-    };
-
-    let settings_path = root.join("runner").join("data").join("7952987A").join("settings.ini");
-    let settings_tpl = find_preset_file(root, recommended.filename_for_uma(total_uma_mb));
-    let mut s_updates = vec![
-        ("resolution", res),
-        ("upscaler", upscaler),
-        ("upscaler_mode", upmode),
-        ("frame_generation", fg),
-        ("reflex", latency),
-        ("frame_rate", fps),
-        ("motion_blur", mblur),
-        ("texture_detail", tex_detail),
-        ("directional_shadow_quality", shadows),
-        ("local_shadow_quality", shadows),
-        ("global_illumination_quality", gi),
-        ("antilag2", "off"),
-    ];
-    if settings_fg_gen != "default" {
-        s_updates.push(("frame_generator", settings_fg_gen));
-    }
-    upsert_ini_keys(&settings_path, settings_tpl.as_deref(), &s_updates)?;
-
-    let opts_path = root.join("runner").join("options.ini");
-    let opts_tpl = find_preset_file(root, "options.ini");
-    upsert_ini_keys(
-        &opts_path,
-        opts_tpl.as_deref(),
-        &[
-            ("configured", "1"),
-            ("safeguards", if safeguards_on { "on" } else { "off" }),
-            ("four_k_output_test", if four_k_test { "on" } else { "off" }),
-            ("ram_tier", ram_tier.key()),
-            ("vram_tier", vram_tier.key()),
-            ("console", console),
-            ("uma_mode", uma_mode),
-            ("card_budget", card_budget),
-            ("ram_budget", ram_budget),
-            ("fsr_version", fsr_ver),
-            ("xess_fg", xess_fg_opt),
-            ("stream_budget", stream_budget),
-            ("kept_mips_mb", kept_mips),
-            ("alias_share", alias_share),
-            ("drawn_cap", drawn_cap),
-            ("purge_dxil", purge_dxil),
-            ("controls", controls),
-            ("pipeline_hold", hold),
-            ("panel_corner", hud_pos),
-            ("panel_opacity", hud_opacity),
-            ("cpu_cores", cpu_cores),
-            ("recording_threads", rec_threads),
-            ("fg_proxy", "off"),
-            ("antilag2", "off"),
-        ],
-    )?;
-
-    let game_text = get_control_text(hwnd, ID_EDIT_GAMEDIR);
-    let cleaned = game_text.trim().trim_matches('"');
-    let game_dir_file = root.join("runner").join("game_dir.txt");
-    if !cleaned.is_empty() {
-        let gpath = PathBuf::from(cleaned);
-        let resolved = if gpath.is_file() {
-            gpath.parent().unwrap_or(&gpath).to_path_buf()
-        } else {
-            gpath
-        };
-        let local_game = root.join("game");
-        if resolved.to_string_lossy().eq_ignore_ascii_case(&local_game.to_string_lossy()) {
-            let _ = fs::remove_file(&game_dir_file);
-        } else {
-            fs::write(&game_dir_file, format!("{}\r\n", resolved.display()))
-                .map_err(|e| format!("Failed to save runner\\game_dir.txt: {e}"))?;
-        }
-    }
-
-    Ok(())
+    1
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
@@ -1583,71 +2214,60 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let hinst = unsafe { GetModuleHandleW(null()) };
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.3.0 — Game Setup",
-                    SS_NOPREFIX, 0, 16, 10, 828, 24, 0, ui.font_title,
+                    hwnd, hinst, "STATIC", "TEQUILA v3.4.0 — Game Setup",
+                    SS_NOPREFIX, 0, 16, 10, 848, 24, 0, ui.font_title,
                 );
 
                 // Hardware info box
-                make_child(hwnd, hinst, "BUTTON", "Detected GPU, CPU && Memory Tier", BS_GROUPBOX, 0, 14, 36, 832, 76, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 26, 54, 808, 18, 0, ui.font_bold);
-                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 26, 72, 808, 18, 0, ui.font_regular);
+                make_child(hwnd, hinst, "BUTTON", "Detected GPU, CPU && Memory Tier", BS_GROUPBOX, 0, 14, 36, 852, 76, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.summary_line, SS_NOPREFIX, 0, 26, 54, 828, 18, 0, ui.font_bold);
+                make_child(hwnd, hinst, "STATIC", &ui.hw.cpu_line, SS_NOPREFIX, 0, 26, 72, 828, 18, 0, ui.font_regular);
                 let hw_note = ui.hw.warning_line.as_deref().unwrap_or(&ui.hw.advice_line);
-                make_child(hwnd, hinst, "STATIC", hw_note, SS_NOPREFIX, 0, 26, 90, 808, 18, 0, ui.font_regular);
+                make_child(hwnd, hinst, "STATIC", hw_note, SS_NOPREFIX, 0, 26, 90, 828, 18, 0, ui.font_regular);
 
-                // Preset Combo Bar: RAM + VRAM + 4K Output Test
-                make_child(hwnd, hinst, "STATIC", "RAM:", SS_NOPREFIX, 0, 16, 124, 38, 20, 0, ui.font_bold);
-                make_child(
-                    hwnd, hinst, "COMBOBOX", "",
-                    WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
-                    56, 120, 180, 220, ID_CB_RAM_TIER, ui.font_regular,
-                );
-                make_child(hwnd, hinst, "STATIC", "VRAM:", SS_NOPREFIX, 0, 248, 124, 44, 20, 0, ui.font_bold);
-                make_child(
-                    hwnd, hinst, "COMBOBOX", "",
-                    WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
-                    294, 120, 204, 220, ID_CB_VRAM_TIER, ui.font_regular,
-                );
-                make_child(
-                    hwnd, hinst, "BUTTON", "4K Output Test (fixed 4K, memory caps kept)",
-                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    514, 120, 330, 24, ID_CHK_4K_TEST, ui.font_bold,
-                );
+                // Top 3-Dropdown Preset Bar: RAM + VRAM + Resolution
+                make_child(hwnd, hinst, "STATIC", "RAM:", SS_NOPREFIX, 0, 16, 124, 36, 20, 0, ui.font_bold);
+                make_ownerdraw_combo(hwnd, hinst, 54, 120, 196, ID_CB_RAM_TIER, ui.font_regular);
+                make_child(hwnd, hinst, "STATIC", "VRAM:", SS_NOPREFIX, 0, 266, 124, 44, 20, 0, ui.font_bold);
+                make_ownerdraw_combo(hwnd, hinst, 312, 120, 206, ID_CB_VRAM_TIER, ui.font_regular);
+                make_child(hwnd, hinst, "STATIC", "Resolution:", SS_NOPREFIX, 0, 534, 124, 74, 20, 0, ui.font_bold);
+                make_ownerdraw_combo(hwnd, hinst, 610, 120, 256, ID_CB_RES, ui.font_regular);
 
-                // Left Group: Display, Upscaling & Overlay
-                make_child(hwnd, hinst, "BUTTON", "Display, Upscaling && HUD Overlay", BS_GROUPBOX, 0, 14, 152, 410, 334, 0, ui.font_bold);
+                // Left Group: Upscaling, Frame Gen, Texture Filtering & HUD Overlay
+                make_child(hwnd, hinst, "BUTTON", "Upscaling, Display && HUD Overlay", BS_GROUPBOX, 0, 14, 152, 420, 334, 0, ui.font_bold);
                 let lx = 26;
                 let lw = 118;
-                let cw = 264;
+                let cw = 274;
                 let p = 28;
                 let y0 = 172;
-                make_labeled_combo(hwnd, hinst, "Resolution:", lx, y0, lw, cw, ID_CB_RES, CHOICES_RESOLUTION, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Upscaler:", lx, y0 + p, lw, cw, ID_CB_UPSCALER, CHOICES_UPSCALER, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Upscaler Mode:", lx, y0 + p * 2, lw, cw, ID_CB_UPMODE, CHOICES_UPSCALER_MODE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "FSR Version:", lx, y0 + p * 3, lw, cw, ID_CB_FSRVER, CHOICES_FSR_VERSION, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Frame Gen:", lx, y0 + p * 4, lw, cw, ID_CB_FG, CHOICES_FRAME_GEN, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Frame Generator:", lx, y0 + p * 5, lw, cw, ID_CB_FGGEN, CHOICES_FRAME_GENERATOR, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Low Latency:", lx, y0 + p * 6, lw, cw, ID_CB_LATENCY, CHOICES_LOW_LATENCY, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "FPS Cap:", lx, y0 + p * 7, lw, cw, ID_CB_FPS, CHOICES_FRAME_RATE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Motion Blur:", lx, y0 + p * 8, lw, cw, ID_CB_MBLUR, CHOICES_MOTION_BLUR, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "HUD Position:", lx, y0 + p * 9, lw, cw, ID_CB_HUDPOS, CHOICES_HUD_POS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "HUD Opacity:", lx, y0 + p * 10, lw, cw, ID_CB_HUDOPACITY, CHOICES_HUD_OPACITY, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Upscaler:", lx, y0, lw, cw, ID_CB_UPSCALER, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Upscaler Mode:", lx, y0 + p, lw, cw, ID_CB_UPMODE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "FSR Version:", lx, y0 + p * 2, lw, cw, ID_CB_FSRVER, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Frame Gen:", lx, y0 + p * 3, lw, cw, ID_CB_FG, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Frame Generator:", lx, y0 + p * 4, lw, cw, ID_CB_FGGEN, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Low Latency:", lx, y0 + p * 5, lw, cw, ID_CB_LATENCY, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "FPS Cap:", lx, y0 + p * 6, lw, cw, ID_CB_FPS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Motion Blur:", lx, y0 + p * 7, lw, cw, ID_CB_MBLUR, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Texture Filtering:", lx, y0 + p * 8, lw, cw, ID_CB_TEXFILTER, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "HUD Position:", lx, y0 + p * 9, lw, cw, ID_CB_HUDPOS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "HUD Opacity:", lx, y0 + p * 10, lw, cw, ID_CB_HUDOPACITY, ui.font_regular);
 
                 // Right Group: Memory, Visuals, CPU & Startup
-                make_child(hwnd, hinst, "BUTTON", "Advanced Memory Limits (Auto — Safeguards Active)", BS_GROUPBOX, 0, 436, 152, 410, 334, ID_GRP_MEMORY, ui.font_bold);
-                let rx = 448;
+                make_child(hwnd, hinst, "BUTTON", "Advanced Memory Limits (Auto — Safeguards Active)", BS_GROUPBOX, 0, 446, 152, 420, 334, ID_GRP_MEMORY, ui.font_bold);
+                let rx = 458;
                 let rlw = 118;
-                let rcw = 264;
-                make_labeled_combo(hwnd, hinst, "VRAM / UMA Limit:", rx, y0, rlw, rcw, ID_CB_CARDBUDGET, CHOICES_CARD_BUDGET, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Console Mode:", rx, y0 + p, rlw, rcw, ID_CB_CONSOLE, CHOICES_CONSOLE, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Texture Detail:", rx, y0 + p * 2, rlw, rcw, ID_CB_TEXDETAIL, CHOICES_TEXTURE_DETAIL, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Stream Budget:", rx, y0 + p * 3, rlw, rcw, ID_CB_STREAM, CHOICES_STREAM_BUDGET, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Kept Mip Cache:", rx, y0 + p * 4, rlw, rcw, ID_CB_MIPS, CHOICES_KEPT_MIPS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Shadow Quality:", rx, y0 + p * 5, rlw, rcw, ID_CB_SHADOWS, CHOICES_SHADOWS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Global Illum.:", rx, y0 + p * 6, rlw, rcw, ID_CB_GI, CHOICES_GI, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Input Mode:", rx, y0 + p * 7, rlw, rcw, ID_CB_CONTROLS, CHOICES_CONTROLS, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Shader Startup:", rx, y0 + p * 8, rlw, rcw, ID_CB_HOLD, CHOICES_PIPELINE_HOLD, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "CPU Affinity:", rx, y0 + p * 9, rlw, rcw, ID_CB_CPUCORES, CHOICES_CPU_CORES, ui.font_regular);
-                make_labeled_combo(hwnd, hinst, "Rec. Threads:", rx, y0 + p * 10, rlw, rcw, ID_CB_RECTHREADS, CHOICES_REC_THREADS, ui.font_regular);
+                let rcw = 274;
+                make_labeled_combo(hwnd, hinst, "VRAM / UMA Limit:", rx, y0, rlw, rcw, ID_CB_CARDBUDGET, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Console Mode:", rx, y0 + p, rlw, rcw, ID_CB_CONSOLE, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Texture Detail:", rx, y0 + p * 2, rlw, rcw, ID_CB_TEXDETAIL, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Stream Budget:", rx, y0 + p * 3, rlw, rcw, ID_CB_STREAM, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Kept Mip Cache:", rx, y0 + p * 4, rlw, rcw, ID_CB_MIPS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Shadow Quality:", rx, y0 + p * 5, rlw, rcw, ID_CB_SHADOWS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Global Illum.:", rx, y0 + p * 6, rlw, rcw, ID_CB_GI, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Input Mode:", rx, y0 + p * 7, rlw, rcw, ID_CB_CONTROLS, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Shader Startup:", rx, y0 + p * 8, rlw, rcw, ID_CB_HOLD, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "CPU Affinity:", rx, y0 + p * 9, rlw, rcw, ID_CB_CPUCORES, ui.font_regular);
+                make_labeled_combo(hwnd, hinst, "Rec. Threads:", rx, y0 + p * 10, rlw, rcw, ID_CB_RECTHREADS, ui.font_regular);
 
                 // Game folder path
                 make_child(
@@ -1657,102 +2277,263 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                 make_child(
                     hwnd, hinst, "EDIT", "",
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE,
-                    16, 514, 722, 25, ID_EDIT_GAMEDIR, ui.font_regular,
+                    16, 514, 742, 25, ID_EDIT_GAMEDIR, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Browse...",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    746, 513, 100, 27, ID_BTN_BROWSE_GAME, ui.font_regular,
+                    766, 513, 100, 27, ID_BTN_BROWSE_GAME, ui.font_regular,
                 );
 
-                // Status & bottom buttons
+                // Status bar
                 make_child(
-                    hwnd, hinst, "STATIC",
-                    "Current options loaded from runner\\options.ini and runner\\data\\7952987A\\settings.ini.",
-                    SS_NOPREFIX, 0, 16, 548, 828, 18, ID_LBL_STATUS, ui.font_regular,
+                    hwnd, hinst, "STATIC", "",
+                    SS_NOPREFIX, 0, 16, 548, 850, 18, ID_LBL_STATUS, ui.font_regular,
+                );
+
+                // Bottom bar left: Benchmark Mode + Disable safeguards
+                make_child(
+                    hwnd, hinst, "BUTTON", "Benchmark Mode (4K Output Test)",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                    16, 579, 238, 24, ID_CHK_4K_TEST, ui.font_bold,
+                );
+                make_child(
+                    hwnd, hinst, "BUTTON", "Disable safeguards (unlock all)",
+                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                    260, 579, 212, 24, ID_CHK_UNSAFE, ui.font_regular,
                 );
 
                 if ui.hw.gpu.vendor.is_nvidia() {
                     make_child(
                         hwnd, hinst, "BUTTON", "Set NVIDIA 2 GB Heap",
                         WS_TABSTOP | BS_PUSHBUTTON, 0,
-                        16, 576, 184, 34, ID_BTN_NVHEAP, ui.font_bold,
+                        16, 606, 184, 26, ID_BTN_NVHEAP, ui.font_bold,
                     );
                 }
 
-                make_child(
-                    hwnd, hinst, "BUTTON", "Disable safeguards (unlock all)",
-                    WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    212, 581, 236, 24, ID_CHK_UNSAFE, ui.font_regular,
+                // Bottom bar right: Apply / Cancel (hidden when clean) + Launch Game + Close
+                let h_apply = make_child(
+                    hwnd, hinst, "BUTTON", "Apply",
+                    WS_TABSTOP | BS_PUSHBUTTON, 0,
+                    486, 574, 84, 34, ID_BTN_APPLY, ui.font_bold,
                 );
+                let h_cancel = make_child(
+                    hwnd, hinst, "BUTTON", "Cancel",
+                    WS_TABSTOP | BS_PUSHBUTTON, 0,
+                    576, 574, 84, 34, ID_BTN_CANCEL, ui.font_regular,
+                );
+                ShowWindow(h_apply, SW_HIDE);
+                ShowWindow(h_cancel, SW_HIDE);
 
                 make_child(
-                    hwnd, hinst, "BUTTON", "Save && Launch Game",
+                    hwnd, hinst, "BUTTON", "Launch Game",
                     WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
-                    458, 576, 174, 34, ID_BTN_SAVE_LAUNCH, ui.font_bold,
-                );
-                make_child(
-                    hwnd, hinst, "BUTTON", "Save Options",
-                    WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    640, 576, 112, 34, ID_BTN_SAVE, ui.font_bold,
+                    668, 574, 114, 34, ID_BTN_LAUNCH, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Close",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    760, 576, 86, 34, ID_BTN_CLOSE, ui.font_regular,
+                    788, 574, 78, 34, ID_BTN_CLOSE, ui.font_regular,
                 );
 
-                populate_controls_from_disk(hwnd, &ui.root);
+                render_ui_from_state(hwnd, ui);
             }
             0
         }
-        WM_CTLCOLORSTATIC => unsafe {
-            SetBkMode(w_param as *mut c_void, TRANSPARENT);
-            GetSysColorBrush(COLOR_BTNFACE as i32) as Lresult
-        },
+        WM_MEASUREITEM => {
+            let Some(ui) = UI.get() else { return 0 };
+            if l_param != 0 {
+                let mis = unsafe { &mut *(l_param as *mut MeasureItemStruct) };
+                if mis.ctl_type == ODT_COMBOBOX {
+                    mis.item_height = sc(18, ui.scale).max(16) as u32;
+                    return 1;
+                }
+            }
+            0
+        }
+        WM_DRAWITEM => {
+            let Some(ui) = UI.get() else { return 0 };
+            if l_param != 0 {
+                let dis = unsafe { &*(l_param as *const DrawItemStruct) };
+                if dis.ctl_type == ODT_COMBOBOX {
+                    return unsafe { draw_combo_item(dis, ui) };
+                }
+            }
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let Some(ui) = UI.get() else { return 0 };
+            let id = unsafe { GetDlgCtrlID(l_param as Hwnd) };
+            let is_dirty = dirty_bit(id)
+                .is_some_and(|b| (ui.dirty_mask.load(Ordering::Relaxed) & (1u64 << b)) != 0);
+            if is_dirty {
+                unsafe {
+                    let hdc = w_param as *mut c_void;
+                    SetBkMode(hdc, OPAQUE);
+                    SetBkColor(hdc, COLOR_DIRTY_BG);
+                    SetTextColor(hdc, COLOR_DIRTY_TEXT);
+                    return ui.brush_dirty as Lresult;
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let Some(ui) = UI.get() else { return 0 };
+            let id = unsafe { GetDlgCtrlID(l_param as Hwnd) };
+            let is_dirty = dirty_bit(id)
+                .is_some_and(|b| (ui.dirty_mask.load(Ordering::Relaxed) & (1u64 << b)) != 0);
+            unsafe {
+                let hdc = w_param as *mut c_void;
+                if is_dirty {
+                    SetBkMode(hdc, OPAQUE);
+                    SetBkColor(hdc, COLOR_DIRTY_BG);
+                    ui.brush_dirty as Lresult
+                } else {
+                    SetBkMode(hdc, TRANSPARENT);
+                    GetSysColorBrush(COLOR_BTNFACE) as Lresult
+                }
+            }
+        }
         WM_COMMAND => {
+            if SYNCING.load(Ordering::SeqCst) {
+                return 0;
+            }
             let id = (w_param & 0xFFFF) as i32;
             let notify = ((w_param >> 16) & 0xFFFF) as u32;
             let Some(ui) = UI.get() else { return 0 };
+
             if notify == CBN_SELCHANGE {
-                if matches!(id, ID_CB_RAM_TIER | ID_CB_VRAM_TIER | ID_CB_RES | ID_CB_UPSCALER | ID_CB_FG) {
-                    sync_ui_constraints(hwnd, ui, None, None, None);
+                let caps = caps_from_hw(&ui.hw);
+                let changed = {
+                    let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(val) = read_combo_from_state(hwnd, &st.combo_items, id) else {
+                        return 0;
+                    };
+                    if matches!(id, ID_CB_RAM_TIER | ID_CB_VRAM_TIER | ID_CB_RES) {
+                        match id {
+                            ID_CB_RAM_TIER => st.current.ram_tier = val,
+                            ID_CB_VRAM_TIER => st.current.vram_tier = val,
+                            ID_CB_RES => st.current.resolution = val,
+                            _ => {}
+                        }
+                        let ram = safeguards::RamTier::from_key(&st.current.ram_tier)
+                            .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
+                        let vram = safeguards::VramTier::from_key(&st.current.vram_tier)
+                            .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
+                        let req_res = if id == ID_CB_VRAM_TIER && !st.current.disable_safeguards {
+                            clamp_resolution_for_vram(&caps, vram, &st.current.resolution, true)
+                        } else {
+                            st.current.resolution.clone()
+                        };
+                        let cascaded = preset_defaults_for(
+                            &ui.hw,
+                            &caps,
+                            ram,
+                            vram,
+                            &req_res,
+                            st.current.disable_safeguards,
+                            st.current.benchmark_mode,
+                            st.current.game_dir.clone(),
+                        );
+                        st.current = cascaded;
+                    } else {
+                        apply_field_change(&mut st.current, id, val);
+                    }
+                    true
+                };
+                if changed {
+                    render_ui_from_state(hwnd, ui);
                 }
                 return 0;
             }
+
+            if id == ID_EDIT_GAMEDIR && notify == EN_CHANGE {
+                let text = get_control_text(hwnd, ID_EDIT_GAMEDIR);
+                {
+                    let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.current.game_dir = text;
+                }
+                render_ui_from_state(hwnd, ui);
+                return 0;
+            }
+
             if notify != 0 {
                 return 0;
             }
+
             match id {
-                ID_CHK_4K_TEST | ID_CHK_UNSAFE => {
-                    sync_ui_constraints(hwnd, ui, None, None, None);
+                ID_CHK_4K_TEST => {
+                    let checked = is_checked(hwnd, ID_CHK_4K_TEST);
+                    {
+                        let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if checked {
+                            if !st.current.benchmark_mode {
+                                st.pre_benchmark = Some(BenchmarkRestore::from_values(&st.current));
+                            }
+                            st.current.benchmark_mode = true;
+                        } else {
+                            st.current.benchmark_mode = false;
+                            if let Some(prev) = st.pre_benchmark.take() {
+                                prev.apply_to(&mut st.current);
+                            }
+                        }
+                    }
+                    render_ui_from_state(hwnd, ui);
+                }
+                ID_CHK_UNSAFE => {
+                    let checked = is_checked(hwnd, ID_CHK_UNSAFE);
+                    {
+                        let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.current.disable_safeguards = checked;
+                    }
+                    render_ui_from_state(hwnd, ui);
                 }
                 ID_BTN_BROWSE_GAME => {
                     if let Some(p) = browse_folder(hwnd, "Select folder containing game_scarlett_master.exe") {
-                        set_control_text(hwnd, ID_EDIT_GAMEDIR, &p.to_string_lossy());
-                    }
-                }
-                ID_BTN_NVHEAP => {
-                    match launch_nv_profile_uac(&ui.root) {
-                        Ok(()) => set_control_text(
-                            hwnd,
-                            ID_LBL_STATUS,
-                            "Requested Admin UAC for NVIDIA 2 GB shader heap profile (nv-profile --mb 2048).",
-                        ),
-                        Err(e) => {
-                            let m = to_wide(&e);
-                            let t = to_wide("TEQUILA Game Setup");
-                            unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
+                        let s = p.to_string_lossy().into_owned();
+                        {
+                            let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.current.game_dir = s;
                         }
+                        render_ui_from_state(hwnd, ui);
                     }
                 }
-                ID_BTN_SAVE => {
-                    match save_controls_to_disk(hwnd, &ui.root, ui.recommended, ui.hw.total_uma_mb) {
+                ID_BTN_NVHEAP => match launch_nv_profile_uac(&ui.root) {
+                    Ok(()) => set_control_text(
+                        hwnd,
+                        ID_LBL_STATUS,
+                        "Requested Admin UAC for NVIDIA 2 GB shader heap profile (nv-profile --mb 2048).",
+                    ),
+                    Err(e) => {
+                        let m = to_wide(&e);
+                        let t = to_wide("TEQUILA Game Setup");
+                        unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
+                    }
+                },
+                ID_BTN_APPLY => {
+                    let vals = {
+                        let st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.current.clone()
+                    };
+                    match save_values_to_disk(&ui.root, &ui.hw, ui.recommended, &vals) {
                         Ok(()) => {
-                            set_control_text(hwnd, ID_LBL_STATUS, "Saved options to runner\\options.ini and settings.ini.");
-                            let m = to_wide("Game options saved successfully!");
-                            let t = to_wide("TEQUILA Game Setup");
-                            unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONINFORMATION); }
+                            {
+                                let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.committed = st.current.clone();
+                                st.pre_benchmark = None;
+                                st.status_override = Some(
+                                    "Applied and saved to runner\\options.ini and settings.ini.".to_owned(),
+                                );
+                            }
+                            render_ui_from_state(hwnd, ui);
+                            unsafe {
+                                for tid in ALL_TRACKED_IDS {
+                                    let h = GetDlgItem(hwnd, tid);
+                                    if !h.is_null() {
+                                        InvalidateRect(h, null(), 1);
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             let m = to_wide(&e);
@@ -1761,29 +2542,40 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         }
                     }
                 }
-                ID_BTN_SAVE_LAUNCH => {
-                    match save_controls_to_disk(hwnd, &ui.root, ui.recommended, ui.hw.total_uma_mb) {
-                        Ok(()) => {
-                            let launcher = ui.root.join("launch.exe");
-                            if !launcher.is_file() {
-                                let m = to_wide(&format!("Saved options, but launch.exe was not found at:\n{}", launcher.display()));
-                                let t = to_wide("TEQUILA Game Setup");
-                                unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
-                                return 0;
-                            }
-                            match Command::new(&launcher).current_dir(&ui.root).spawn() {
-                                Ok(_) => unsafe {
-                                    DestroyWindow(hwnd);
-                                },
-                                Err(e) => {
-                                    let m = to_wide(&format!("Failed to start launch.exe: {e}"));
-                                    let t = to_wide("TEQUILA Game Setup Error");
-                                    unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
-                                }
+                ID_BTN_CANCEL => {
+                    {
+                        let mut st = ui.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.current = st.committed.clone();
+                        st.pre_benchmark = None;
+                        st.status_override = Some("Changes discarded.".to_owned());
+                    }
+                    render_ui_from_state(hwnd, ui);
+                    unsafe {
+                        for tid in ALL_TRACKED_IDS {
+                            let h = GetDlgItem(hwnd, tid);
+                            if !h.is_null() {
+                                InvalidateRect(h, null(), 1);
                             }
                         }
+                    }
+                }
+                ID_BTN_LAUNCH => {
+                    if ui.dirty_mask.load(Ordering::Relaxed) != 0 {
+                        return 0;
+                    }
+                    let launcher = ui.root.join("launch.exe");
+                    if !launcher.is_file() {
+                        let m = to_wide(&format!("launch.exe was not found at:\n{}", launcher.display()));
+                        let t = to_wide("TEQUILA Game Setup");
+                        unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
+                        return 0;
+                    }
+                    match Command::new(&launcher).current_dir(&ui.root).spawn() {
+                        Ok(_) => unsafe {
+                            DestroyWindow(hwnd);
+                        },
                         Err(e) => {
-                            let m = to_wide(&e);
+                            let m = to_wide(&format!("Failed to start launch.exe: {e}"));
                             let t = to_wide("TEQUILA Game Setup Error");
                             unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
                         }
@@ -1797,6 +2589,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             0
         }
         WM_DESTROY => unsafe {
+            if let Some(ui) = UI.get() && !ui.brush_dirty.is_null() {
+                DeleteObject(ui.brush_dirty);
+            }
             PostQuitMessage(0);
             0
         },
@@ -1807,10 +2602,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
     let recommended = preset_from_tier(hw.tier);
     let dpi = enable_dpi_awareness();
+    let (initial, auto_applied, init_err) = load_or_init_from_disk(&root, &hw, recommended);
+    let status_override = if let Some(e) = init_err {
+        Some(format!("Warning: could not auto-write recommended preset: {e}"))
+    } else if auto_applied {
+        Some("Auto-applied recommended preset for your hardware.".to_owned())
+    } else {
+        None
+    };
+
     unsafe {
         let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
-        let base_w = 860;
-        let base_h = 626;
+        let base_w = 880;
+        let base_h = if hw.gpu.vendor.is_nvidia() { 640 } else { 616 };
         let mut wa = Rect::default();
         let (work_left, work_top, work_w, work_h) =
             if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) != 0 {
@@ -1830,6 +2634,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         let font_regular = CreateFontW(fh, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         let font_bold = CreateFontW(fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         let font_title = CreateFontW(th, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let brush_dirty = CreateSolidBrush(COLOR_DIRTY_BG);
 
         let _ = UI.set(UiState {
             hw,
@@ -1838,7 +2643,16 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
             font_regular,
             font_bold,
             font_title,
+            brush_dirty,
+            dirty_mask: AtomicU64::new(0),
             scale,
+            state: Mutex::new(AppState {
+                committed: initial.clone(),
+                current: initial,
+                combo_items: HashMap::new(),
+                pre_benchmark: None,
+                status_override,
+            }),
         });
 
         let hinst = GetModuleHandleW(null());
@@ -1866,7 +2680,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.3.0 — Game Setup");
+        let title = to_wide("TEQUILA v3.4.0 — Game Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1904,6 +2718,7 @@ fn attach_cli_console() {
     }
 }
 
+#[cfg(not(test))]
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let hw = hw_detect::detect_hardware();
@@ -1922,7 +2737,12 @@ fn main() {
                 println!("{}", hw.summary_line);
                 println!("{}", hw.cpu_line);
                 println!("Tier: {}", hw.tier.label());
-                println!("Vendor: {} | DXR 1.1: {} | Enhanced Barriers: {}", hw.gpu.vendor.arch_label(), hw.gpu.dxr_11, hw.gpu.enhanced_barriers);
+                println!(
+                    "Vendor: {} | DXR 1.1: {} | Enhanced Barriers: {}",
+                    hw.gpu.vendor.arch_label(),
+                    hw.gpu.dxr_11,
+                    hw.gpu.enhanced_barriers
+                );
                 println!("Recommended: {}", recommended.label());
                 if let Some(w) = &hw.warning_line {
                     println!("WARNING: {w}");
@@ -1951,7 +2771,7 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("GameSetup.exe v3.3.0 — Pre-Launch Game & Memory Configurator for TEQUILA");
+                println!("GameSetup.exe v3.4.0 — Pre-Launch Game & Memory Configurator for TEQUILA");
                 println!("Run with no arguments to open the GUI.");
                 println!("CLI flags:");
                 println!("  --probe                  Print detected GPU/CPU tier & recommended preset");
@@ -1963,5 +2783,202 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hw_amd_uma() -> hw_detect::HardwareReport {
+        hw_detect::HardwareReport {
+            gpu: hw_detect::GpuInfo {
+                name: "Test UMA GPU".to_owned(),
+                vendor_id: 0x1002,
+                device_id: 0x1586,
+                vendor: hw_detect::GpuVendor::Amd(hw_detect::AmdGen::Rdna35),
+                dedicated_mb: 16_206,
+                shared_mb: 8_000,
+                wddm_budget_mb: 23_450,
+                is_uma: true,
+                cache_coherent_uma: false,
+                dxr_11: true,
+                enhanced_barriers: true,
+            },
+            cpu: hw_detect::CpuInfo {
+                vendor: "AuthenticAMD".to_owned(),
+                brand: "Test Zen 5 12C".to_owned(),
+                physical_cores: 12,
+                logical_threads: 24,
+                p_core_count: 12,
+                is_hybrid_pe: false,
+                l3_group_count: 2,
+                is_asymmetric_x3d: false,
+            },
+            cpu_tuning: hw_detect::CpuTuning {
+                cpu_cores: "fast",
+                recording_threads: "default",
+                compile_threads: "default",
+            },
+            os_ram_mb: 32_768,
+            total_uma_mb: 32_768,
+            tier: hw_detect::MemoryTier::UmaAuto32GbPlus,
+            summary_line: String::new(),
+            cpu_line: String::new(),
+            advice_line: String::new(),
+            warning_line: None,
+        }
+    }
+
+    #[test]
+    fn resolution_nicknames_and_safeguard_filtering() {
+        let caps = safeguards::HardwareCaps {
+            is_uma: false,
+            dedicated_mb: 8_192,
+            wddm_budget_mb: 7_400,
+            os_ram_mb: 16_384,
+            total_uma_mb: 0,
+            is_nvidia_rtx: true,
+            is_amd: false,
+            is_rdna4: false,
+            is_intel: false,
+        };
+        let safe_8gb = allowed_res_items(&caps, safeguards::VramTier::Gb8, true, false);
+        assert!(safe_8gb.iter().any(|(v, l)| v == "1280x720" && l.contains("HD Ready")));
+        assert!(safe_8gb.iter().any(|(v, l)| v == "1920x1080" && l.contains("Full HD")));
+        assert!(!safe_8gb.iter().any(|(v, _)| v == "2560x1440"));
+        assert!(!safe_8gb.iter().any(|(v, _)| v == "3840x2160"));
+
+        let unlocked = allowed_res_items(&caps, safeguards::VramTier::Gb8, false, false);
+        assert_eq!(unlocked.len(), CHOICES_RESOLUTION.len());
+        assert!(unlocked.iter().any(|(v, l)| v == "2560x1440" && l.contains("(2K)")));
+        assert!(unlocked.iter().any(|(v, l)| v == "3840x2160" && l.contains("(4K)")));
+    }
+
+    #[test]
+    fn sub_dropdown_change_never_mutates_resolution() {
+        let hw = test_hw_amd_uma();
+        let caps = caps_from_hw(&hw);
+        let mut vals = preset_defaults_for(
+            &hw,
+            &caps,
+            safeguards::RamTier::Gb32Plus,
+            safeguards::VramTier::UmaAuto,
+            "3440x1440",
+            false,
+            false,
+            String::new(),
+        );
+        // 3440x1440 has ResolutionTier::P2160, allowed on 32 GB UMA Auto.
+        assert_eq!(vals.resolution, "3440x1440");
+
+        apply_field_change(&mut vals, ID_CB_UPSCALER, "xess".to_owned());
+        reconcile_constraints(&caps, &mut vals);
+        assert_eq!(vals.resolution, "3440x1440");
+        assert_eq!(vals.upscaler, "xess");
+
+        apply_field_change(&mut vals, ID_CB_FG, "2x".to_owned());
+        reconcile_constraints(&caps, &mut vals);
+        assert_eq!(vals.resolution, "3440x1440");
+        assert_eq!(vals.frame_generation, "2x");
+
+        apply_field_change(&mut vals, ID_CB_UPSCALER, "off".to_owned());
+        reconcile_constraints(&caps, &mut vals);
+        assert_eq!(vals.resolution, "3440x1440");
+        assert_eq!(vals.frame_generation, "off");
+    }
+
+    #[test]
+    fn top_preset_cascade_updates_all_sub_dropdowns_with_valid_texture_detail() {
+        let hw = test_hw_amd_uma();
+        let caps = caps_from_hw(&hw);
+        let vals_6gb = preset_defaults_for(
+            &hw,
+            &caps,
+            safeguards::RamTier::Gb8,
+            safeguards::VramTier::Gb6,
+            "1920x1080",
+            false,
+            false,
+            "D:\\Game".to_owned(),
+        );
+        assert_eq!(vals_6gb.texture_detail, "1 level down");
+        assert_eq!(vals_6gb.console, "series-s");
+        assert_eq!(vals_6gb.shadows, "low");
+        assert_eq!(vals_6gb.upscaler_mode, "performance");
+        assert_eq!(vals_6gb.game_dir, "D:\\Game");
+        assert_eq!(normalize_texture_detail("-1"), "1 level down");
+        assert_eq!(normalize_texture_detail("-2"), "2 levels down");
+    }
+
+    #[test]
+    fn benchmark_mode_locks_and_restores_prior_values() {
+        let hw = test_hw_amd_uma();
+        let caps = caps_from_hw(&hw);
+        let mut vals = preset_defaults_for(
+            &hw,
+            &caps,
+            safeguards::RamTier::Gb32Plus,
+            safeguards::VramTier::UmaAuto,
+            "2560x1440",
+            false,
+            false,
+            String::new(),
+        );
+        vals.upscaler = "xess".to_owned();
+        vals.upscaler_mode = "balanced".to_owned();
+        vals.frame_generation = "2x".to_owned();
+        vals.fps_cap = "40".to_owned();
+        vals.motion_blur = "off".to_owned();
+        vals.shadows = "medium".to_owned();
+
+        let snap = BenchmarkRestore::from_values(&vals);
+        vals.benchmark_mode = true;
+        reconcile_constraints(&caps, &mut vals);
+        assert_eq!(vals.resolution, "3840x2160");
+        assert_eq!(vals.upscaler_mode, "quality");
+        assert_eq!(vals.frame_generation, "off");
+        assert_eq!(vals.console, "series-x");
+        assert_eq!(vals.shadows, "default");
+        assert_eq!(vals.gi, "medium");
+        assert_eq!(vals.texture_detail, "full");
+        assert_eq!(vals.motion_blur, "default");
+        assert_eq!(vals.fps_cap, "60");
+        assert_eq!(vals.upscaler, "xess"); // upscaler brand stays selectable
+
+        vals.benchmark_mode = false;
+        snap.apply_to(&mut vals);
+        reconcile_constraints(&caps, &mut vals);
+        assert_eq!(vals.resolution, "2560x1440");
+        assert_eq!(vals.upscaler_mode, "balanced");
+        assert_eq!(vals.frame_generation, "2x");
+        assert_eq!(vals.fps_cap, "40");
+        assert_eq!(vals.motion_blur, "off");
+        assert_eq!(vals.shadows, "medium");
+    }
+
+    #[test]
+    fn dirty_mask_sets_and_clears_on_revert() {
+        let hw = test_hw_amd_uma();
+        let caps = caps_from_hw(&hw);
+        let committed = preset_defaults_for(
+            &hw,
+            &caps,
+            safeguards::RamTier::Gb32Plus,
+            safeguards::VramTier::UmaAuto,
+            "2560x1440",
+            false,
+            false,
+            String::new(),
+        );
+        let mut current = committed.clone();
+        assert_eq!(compute_dirty_mask(&committed, &current), 0);
+
+        current.texture_filtering = "16x".to_owned();
+        let mask = compute_dirty_mask(&committed, &current);
+        assert_eq!(mask, 1u64 << dirty_bit(ID_CB_TEXFILTER).unwrap());
+
+        current.texture_filtering = committed.texture_filtering.clone();
+        assert_eq!(compute_dirty_mask(&committed, &current), 0);
     }
 }

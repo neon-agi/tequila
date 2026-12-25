@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.3.0
+//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.4.0
 //! (Multi-Vendor NVIDIA / AMD / Intel & Strix Halo Direct-UMA Runtime).
 //!
 //! Features:
@@ -20,7 +20,9 @@ mod hw_detect;
 #[path = "../tools/safeguards.rs"]
 mod safeguards;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use std::env;
 use std::ffi::{OsStr, OsString, c_void};
@@ -31,7 +33,6 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 
 // ============================================================================
 // Win32 FFI Declarations (Zero external crate dependencies)
@@ -913,8 +914,8 @@ fn register_uninstall_entry(install_dir: &Path) {
             let bytes = val.to_le_bytes();
             let _ = RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4);
         };
-        set_sz("DisplayName", "TEQUILA v3.3.0");
-        set_sz("DisplayVersion", "3.3.0");
+        set_sz("DisplayName", "TEQUILA v3.4.0");
+        set_sz("DisplayVersion", "3.4.0");
         set_sz("Publisher", "TEQUILA");
         set_sz("InstallLocation", &install_dir.to_string_lossy());
         set_sz("DisplayIcon", &format!("{},0", launch_exe.display()));
@@ -1251,6 +1252,31 @@ const ID_CHK_UNSAFE: i32 = 116;
 const ID_CHK_KEEP_SETTINGS: i32 = 117;
 
 static INST_SYNCING: AtomicBool = AtomicBool::new(false);
+static INST_COMBO_ITEMS: OnceLock<Mutex<HashMap<i32, Vec<(String, String)>>>> = OnceLock::new();
+
+fn inst_combo_map() -> &'static Mutex<HashMap<i32, Vec<(String, String)>>> {
+    INST_COMBO_ITEMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const INST_RESOLUTIONS: &[(&str, &str)] = &[
+    ("1280x720", "1280x720 (HD Ready)"),
+    ("1664x936", "1664x936 (Series S)"),
+    ("1920x1080", "1920x1080 (Full HD)"),
+    ("2560x1080", "2560x1080 (Ultrawide FHD)"),
+    ("2560x1440", "2560x1440 (2K)"),
+    ("3440x1440", "3440x1440 (Ultrawide 2K)"),
+    ("3840x1600", "3840x1600 (Ultrawide 4K)"),
+    ("5120x1440", "5120x1440 (Super Ultrawide)"),
+    ("3840x2160", "3840x2160 (4K)"),
+];
+
+fn inst_texture_detail(drop: u32) -> &'static str {
+    match drop {
+        0 => "full",
+        1 => "1 level down",
+        _ => "2 levels down",
+    }
+}
 
 fn caps_from_hw(hw: &hw_detect::HardwareReport) -> safeguards::HardwareCaps {
     safeguards::HardwareCaps {
@@ -1288,6 +1314,9 @@ fn inst_repopulate(hwnd: Hwnd, id: i32, items: &[(String, String)], preferred: &
                 sel = i;
             }
         }
+        if let Ok(mut map) = inst_combo_map().lock() {
+            map.insert(id, items.to_vec());
+        }
         if !items.is_empty() {
             SendMessageW(cb, CB_SETCURSEL, sel, 0);
             items[sel].0.clone()
@@ -1297,12 +1326,17 @@ fn inst_repopulate(hwnd: Hwnd, id: i32, items: &[(String, String)], preferred: &
     }
 }
 
-fn inst_read_combo(hwnd: Hwnd, id: i32, items: &[(String, String)]) -> String {
+fn inst_read_combo(hwnd: Hwnd, id: i32) -> String {
     let sel = unsafe {
         let cb = GetDlgItem(hwnd, id);
         if cb.is_null() { 0 } else { SendMessageW(cb, CB_GETCURSEL, 0, 0).max(0) as usize }
     };
-    items.get(sel).or_else(|| items.first()).map(|(v, _)| v.clone()).unwrap_or_default()
+    if let Ok(map) = inst_combo_map().lock()
+        && let Some(items) = map.get(&id)
+    {
+        return items.get(sel).or_else(|| items.first()).map(|(v, _)| v.clone()).unwrap_or_default();
+    }
+    String::new()
 }
 
 fn inst_ram_items(caps: &safeguards::HardwareCaps, on: bool) -> Vec<(String, String)> {
@@ -1323,11 +1357,16 @@ fn inst_vram_items(caps: &safeguards::HardwareCaps, on: bool) -> Vec<(String, St
 
 fn inst_res_items(caps: &safeguards::HardwareCaps, vram: safeguards::VramTier, on: bool, four_k: bool) -> Vec<(String, String)> {
     if four_k {
-        return vec![("3840x2160".to_owned(), "4K (3840x2160 Output Test)".to_owned())];
+        return vec![("3840x2160".to_owned(), "3840x2160 (4K — Benchmark Mode)".to_owned())];
     }
-    safeguards::ResolutionTier::ALL.iter().copied()
-        .filter(|r| safeguards::is_resolution_allowed(caps, vram, *r, on, false))
-        .map(|r| (r.resolution_str().to_owned(), r.label().to_owned()))
+    INST_RESOLUTIONS
+        .iter()
+        .filter(|(val, _)| {
+            let tier = safeguards::ResolutionTier::parse_resolution(val)
+                .unwrap_or(safeguards::ResolutionTier::P1080);
+            safeguards::is_resolution_allowed(caps, vram, tier, on, false)
+        })
+        .map(|(val, label)| ((*val).to_owned(), (*label).to_owned()))
         .collect()
 }
 
@@ -1344,7 +1383,7 @@ fn inst_sync(hwnd: Hwnd, ui: &UiState, init: bool) {
     let pref_ram = if init {
         safeguards::RamTier::detect(caps.os_ram_mb).key().to_owned()
     } else {
-        inst_read_combo(hwnd, ID_CB_RAM_TIER, &inst_ram_items(&caps, false))
+        inst_read_combo(hwnd, ID_CB_RAM_TIER)
     };
     let ram_key = inst_repopulate(hwnd, ID_CB_RAM_TIER, &ram_items, &pref_ram);
     let ram = safeguards::RamTier::from_key(&ram_key)
@@ -1354,7 +1393,7 @@ fn inst_sync(hwnd: Hwnd, ui: &UiState, init: bool) {
     let pref_vram = if init {
         safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb).key().to_owned()
     } else {
-        inst_read_combo(hwnd, ID_CB_VRAM_TIER, &inst_vram_items(&caps, false))
+        inst_read_combo(hwnd, ID_CB_VRAM_TIER)
     };
     let vram_key = inst_repopulate(hwnd, ID_CB_VRAM_TIER, &vram_items, &pref_vram);
     let vram = safeguards::VramTier::from_key(&vram_key)
@@ -1365,7 +1404,7 @@ fn inst_sync(hwnd: Hwnd, ui: &UiState, init: bool) {
     let pref_res = if init {
         safeguards::max_resolution_for(vram, total_uma).resolution_str().to_owned()
     } else {
-        inst_read_combo(hwnd, ID_CB_RES, &inst_res_items(&caps, vram, false, false))
+        inst_read_combo(hwnd, ID_CB_RES)
     };
     let res_str = inst_repopulate(hwnd, ID_CB_RES, &res_items, &pref_res);
     let res = safeguards::ResolutionTier::parse_resolution(&res_str)
@@ -1587,7 +1626,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.3.0 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
+                    hwnd, hinst, "STATIC", "TEQUILA v3.4.0 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
                     SS_NOPREFIX, 0, 18, 12, 724, 26, 0, ui.font_title,
                 );
                 let subtitle = if detect_embedded_payload().is_some() {
@@ -1658,19 +1697,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     518, 278, 226, 220, ID_CB_RES, ui.font_regular,
                 );
                 make_child(
-                    hwnd, hinst, "BUTTON", "4K Output Test",
+                    hwnd, hinst, "BUTTON", "Benchmark Mode (4K Output Test)",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    18, 306, 134, 22, ID_CHK_4K_TEST, ui.font_bold,
+                    18, 306, 236, 22, ID_CHK_4K_TEST, ui.font_bold,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Disable safeguards",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    162, 306, 150, 22, ID_CHK_UNSAFE, ui.font_regular,
+                    264, 306, 148, 22, ID_CHK_UNSAFE, ui.font_regular,
                 );
                 make_child(
                     hwnd, hinst, "BUTTON", "Keep existing settings.ini (upgrade runtime only)",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    322, 306, 420, 22, ID_CHK_KEEP_SETTINGS, ui.font_regular,
+                    420, 306, 324, 22, ID_CHK_KEEP_SETTINGS, ui.font_regular,
                 );
                 inst_sync(hwnd, ui, true);
 
@@ -1775,13 +1814,13 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     let four_k_test = inst_is_checked(hwnd, ID_CHK_4K_TEST);
                     let keep_existing = inst_is_checked(hwnd, ID_CHK_KEEP_SETTINGS);
                     let caps = caps_from_hw(&ui.hw);
-                    let ram_key = inst_read_combo(hwnd, ID_CB_RAM_TIER, &inst_ram_items(&caps, safeguards_on));
-                    let vram_key = inst_read_combo(hwnd, ID_CB_VRAM_TIER, &inst_vram_items(&caps, safeguards_on));
+                    let ram_key = inst_read_combo(hwnd, ID_CB_RAM_TIER);
+                    let vram_key = inst_read_combo(hwnd, ID_CB_VRAM_TIER);
                     let ram_tier = safeguards::RamTier::from_key(&ram_key)
                         .unwrap_or_else(|| safeguards::RamTier::detect(caps.os_ram_mb));
                     let vram_tier = safeguards::VramTier::from_key(&vram_key)
                         .unwrap_or_else(|| safeguards::VramTier::detect(caps.is_uma, caps.dedicated_mb, caps.total_uma_mb));
-                    let res_str = inst_read_combo(hwnd, ID_CB_RES, &inst_res_items(&caps, vram_tier, safeguards_on, four_k_test));
+                    let res_str = inst_read_combo(hwnd, ID_CB_RES);
                     let res_tier = safeguards::ResolutionTier::parse_resolution(&res_str)
                         .unwrap_or(safeguards::ResolutionTier::P1080);
                     let plan = safeguards::derive_plan(&caps, ram_tier, vram_tier, res_tier, four_k_test);
@@ -1840,8 +1879,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                                 let _ = upsert_option_key(&opts_file, "alias_share", plan.alias_share);
                                 let _ = upsert_option_key(&opts_file, "drawn_cap", &plan.drawn_cap.to_string());
                                 let _ = upsert_option_key(&opts_file, "purge_dxil", plan.purge_dxil);
-                                let _ = upsert_option_key(&settings_file, "resolution", plan.resolution.resolution_str());
+                                let saved_res = if four_k_test { "3840x2160" } else { res_str.as_str() };
+                                let _ = upsert_option_key(&settings_file, "resolution", saved_res);
                                 let _ = upsert_option_key(&settings_file, "upscaler_mode", plan.upscaler_mode);
+                                let _ = upsert_option_key(&settings_file, "texture_detail", if four_k_test { "full" } else { inst_texture_detail(plan.texture_drop) });
                                 if four_k_test {
                                     let _ = upsert_option_key(&settings_file, "frame_generation", "off");
                                 }
@@ -1949,7 +1990,7 @@ fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.3.0 Setup");
+        let title = to_wide("TEQUILA v3.4.0 Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2044,11 +2085,11 @@ fn main() {
                 }
             }
             "--version" | "-v" => {
-                println!("TEQUILA-Setup v3.3.0");
+                println!("TEQUILA-Setup v3.4.0");
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("TEQUILA-Setup.exe v3.3.0 — Native Windows Installer for TEQUILA");
+                println!("TEQUILA-Setup.exe v3.4.0 — Native Windows Installer for TEQUILA");
                 println!("Run with no arguments to launch the GUI wizard.");
                 println!("CLI flags:");
                 println!("  --probe                           Print detected GPU/CPU/VRAM/UMA/RAM info");

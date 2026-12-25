@@ -83,9 +83,7 @@ try {
     $benchDst = Join-Path $runner "bench"
     New-Item -ItemType Directory -Path $benchDst -Force | Out-Null
     Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot.script") (Join-Path $benchDst "fresh-boot.script") -Force
-    Copy-Item (Join-Path $RepoDir "presets\bench-fresh-boot-quick.script") (Join-Path $benchDst "fresh-boot-quick.script") -Force
     Copy-Item (Join-Path $RepoDir "presets\bench-golden-save.script") (Join-Path $benchDst "golden-save.script") -Force
-    Copy-Item (Join-Path $RepoDir "presets\bench-golden-save-quick.script") (Join-Path $benchDst "golden-save-quick.script") -Force
     Copy-Item (Join-Path $RepoDir "presets\bench-suite-example.ini") (Join-Path $benchDst "suite-example.ini") -Force
 
     $today = (Get-Date).ToString("yyyy-MM-dd")
