@@ -42,9 +42,8 @@
 //! triangle collection's seed) goes up whole to the card.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -219,6 +218,40 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
+pub(crate) struct DeferredDirect {
+    pub(crate) to: Vec<crate::barriers::Texture>,
+    pub(crate) from: Vec<crate::barriers::Texture>,
+    pub(crate) kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    pub(crate) frame: u64,
+}
+// SAFETY: `barriers::Texture` carries raw COM resource pointers kept alive by `kept`.
+unsafe impl Send for DeferredDirect {}
+
+static DEFERRED_DIRECT: Mutex<Vec<(u64, DeferredDirect)>> = Mutex::new(Vec::new());
+
+pub(crate) fn take_deferred_direct(submission: u64) -> Vec<DeferredDirect> {
+    let mut all = DEFERRED_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].0 == submission {
+            out.push(all.swap_remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+pub(crate) fn record_deferred_direct(list: &ID3D12GraphicsCommandList, items: Vec<DeferredDirect>) {
+    for item in items {
+        crate::barriers::record_textures(list, &item.to);
+        buffers::record(list, &item.kept);
+        crate::barriers::record_textures(list, &item.from);
+        buffers::sent(&item.kept, item.frame);
+    }
+}
+
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
@@ -246,6 +279,9 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let mut gfx_to = Vec::new();
+    let mut gfx_from = Vec::new();
+    let mut gfx_keys = Vec::new();
     let is_compute = last.is_compute();
     for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
@@ -254,12 +290,15 @@ pub(crate) fn behind(
                 .iter()
                 .any(|t| crate::barriers::is_graphics_only_layout(t.layout[0]))
         {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    "copyback: skipping graphics-layout texture readback on ACE compute queue (said once)"
-                );
-            });
+            // Execute graphics-layout readback on a fenced DIRECT bracket
+            // behind this COMPUTE submission instead of dropping it.
+            crate::queues::record_compute_fallback_direct(crate::queues::FALLBACK_BRACKET_DIRECT);
+            if !there.is_empty() {
+                moved.push(Arc::as_ptr(copy) as usize);
+            }
+            gfx_to.extend(there);
+            gfx_from.extend(back);
+            gfx_keys.push(Arc::as_ptr(copy) as usize);
             continue;
         }
         if !there.is_empty() {
@@ -268,22 +307,40 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let (direct_kept, compute_kept): (Vec<_>, Vec<_>) = kept
+        .into_iter()
+        .partition(|(_, copy)| gfx_keys.contains(&(Arc::as_ptr(copy) as usize)));
+    if !direct_kept.is_empty() {
+        last.defer_texture_backs(direct_kept.iter().map(|(k, _)| Back(k.clone(), frame)).collect());
+        DEFERRED_DIRECT.lock().unwrap_or_else(|e| e.into_inner()).push((
+            number,
+            DeferredDirect {
+                to: gfx_to,
+                from: gfx_from,
+                kept: direct_kept,
+                frame,
+            },
+        ));
+    }
+    if compute_kept.is_empty() && buffer_copies.is_empty() {
+        return None;
+    }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        buffers::record(list, &compute_kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
-        buffers::not_recorded(&kept);
+        buffers::not_recorded(&compute_kept);
         readbacks::not_recorded(&buffer_copies);
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    buffers::sent(&compute_kept, frame);
+    if !compute_kept.is_empty() {
+        last.defer_texture_backs(compute_kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
     Some(list)
 }

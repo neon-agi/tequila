@@ -1375,6 +1375,8 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub record_pools: Option<RecordPools>,
+    pub buffer_request: Option<BufferRequest>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2123,7 +2125,67 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    record_pools: Some(RecordPools {
+        // push r15, r14, rsi, rdi, rbx; sub rsp, 40h (0x5C5FF00).
+        gpu_slabs_init: Function {
+            rva: 0x5C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        r3_slab_size: 0xA94_3918,
+        r4_slab_size: 0xA94_3920,
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx (0x0CC8170).
+        frameheap_layout_init: Function {
+            rva: 0x0CC_8170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        record48_count_offset: 0x18,
+        material_kib_offset: 0x1C,
+        r3_frame_kib_offset: 0x10,
+        r3_slice_base: 0x77A_EB08,
+        r3_slice_capacity: 0x77A_EB18,
+        gpu_heap_base: 0x75D_F140,
+        // mov rax, [rip + 0x5AEFFD9] (0x50CEF10).
+        gpupool_count_lookup: Function {
+            rva: 0x50C_EF10,
+            entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+            rip_relative: &[3],
+        },
+        record32_pool_index: 9,
+    }),
+    buffer_request: Some(BufferRequest {
+        request: Function { rva: 0x142_0E90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        expired: Function { rva: 0x259_67D0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
 }];
+
+/// Boot-time buffer request deadline hooks (converts 30 Hz frame counts to
+/// unpaused milliseconds so high frame rates do not prematurely expire saves).
+#[derive(Debug, Clone, Copy)]
+pub struct BufferRequest {
+    pub request: Function,
+    pub expired: Function,
+}
+
+/// Boot-time expansion of the 48-byte render record pool (GPU slab R3), the
+/// material pool slice (GPU slab R3), and the 32-byte GPU record pool
+/// (GPU slab R4).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPools {
+    pub gpu_slabs_init: Function,
+    pub r3_slab_size: usize,
+    pub r4_slab_size: usize,
+    pub frameheap_layout_init: Function,
+    pub record48_count_offset: usize,
+    pub material_kib_offset: usize,
+    pub r3_frame_kib_offset: usize,
+    pub r3_slice_base: usize,
+    pub r3_slice_capacity: usize,
+    pub gpu_heap_base: usize,
+    pub gpupool_count_lookup: Function,
+    pub record32_pool_index: u32,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`xbox_hle::firstperson`). Seen working in this build on foot and in a

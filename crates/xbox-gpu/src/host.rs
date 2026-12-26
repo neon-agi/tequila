@@ -62,6 +62,24 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+static WBI_COMPUTE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static BUDGET_ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+
+/// A host queue fence value polled asynchronously (e.g. for first-sight
+/// readbacks in `crate::char_graph`).
+#[derive(Clone)]
+pub(crate) struct QueueFence {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+impl QueueFence {
+    pub(crate) fn is_complete(&self) -> bool {
+        // SAFETY: `ID3D12Fence::GetCompletedValue` is thread-safe.
+        unsafe { self.fence.GetCompletedValue() >= self.value }
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -116,6 +134,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Isolates sporadic auxiliary clears/draws on live 1024x1024 D16 local shadow maps.
+    pub(crate) local_shadow: std::sync::Arc<crate::local_shadow::Pool>,
     /// Unified memory architecture (`D3D12_FEATURE_DATA_ARCHITECTURE1::UMA`):
     /// true on APUs like AMD Strix Halo where local and shared segments share
     /// the same physical memory bus.
@@ -1222,6 +1242,42 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
+thread_local! {
+    static RETIRE_BATCH: std::cell::RefCell<Option<Vec<ReleaseEntry>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` while batching any release-only GPU COM retirements registered
+/// through [`retire_release`] onto the `RETIRED_RELEASE` mutex once at scope
+/// exit instead of locking per object.
+pub(crate) fn retire_together<R>(work: impl FnOnce() -> R) -> R {
+    let outer = RETIRE_BATCH.with(|b| {
+        let mut slot = b.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Vec::new());
+            true
+        } else {
+            false
+        }
+    });
+    struct Flush(bool);
+    impl Drop for Flush {
+        fn drop(&mut self) {
+            if !self.0 {
+                return;
+            }
+            let entries = RETIRE_BATCH.with(|b| b.borrow_mut().take()).unwrap_or_default();
+            if !entries.is_empty() {
+                RETIRED_RELEASE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(entries);
+            }
+        }
+    }
+    let _flush = Flush(outer);
+    work()
+}
+
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
@@ -1230,10 +1286,21 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+    let entry: ReleaseEntry = (started, bytes, Box::new(object));
+    let batched = RETIRE_BATCH.with(|b| {
+        if let Some(batch) = b.borrow_mut().as_mut() {
+            batch.push(entry);
+            None
+        } else {
+            Some(entry)
+        }
+    });
+    if let Some(entry) = batched {
+        RETIRED_RELEASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry);
+    }
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -2449,10 +2516,14 @@ fn create() -> windows::core::Result<Host> {
         xbox_shader::emit::set_host_amd(is_amd);
         xbox_shader::emit::set_host_nvidia(is_nvidia);
         xbox_shader::emit::set_host_intel(is_intel_native);
-        let (rovs_ok, typed_uav_ok, atomic64_typed_ok) = {
+        let (rovs_ok, typed_uav_ok, atomic64_typed_ok, wbi_compute_ok) = {
             let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
             let o0_ok = device
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o0).cast(), size_of_val(&o0) as u32)
+                .is_ok();
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let o3_ok = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
                 .is_ok();
             let mut o9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
             let o9_ok = device
@@ -2462,8 +2533,13 @@ fn create() -> windows::core::Result<Host> {
                 o0_ok && o0.ROVsSupported.as_bool(),
                 o0_ok && o0.TypedUAVLoadAdditionalFormats.as_bool(),
                 o9_ok && o9.AtomicInt64OnTypedResourceSupported.as_bool(),
+                o3_ok && (o3.WriteBufferImmediateSupportFlags & D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE).0 != 0,
             )
         };
+        WBI_COMPUTE_SUPPORTED.store(wbi_compute_ok, Ordering::Relaxed);
+        if !wbi_compute_ok {
+            tracing::info!("host device: WriteBufferImmediate unsupported on COMPUTE queues; using CopyBufferRegion fallback");
+        }
         let typed_atomic64_fallback = is_intel_native && !atomic64_typed_ok && rovs_ok && typed_uav_ok;
         xbox_shader::emit::set_host_typed_atomic64_fallback(typed_atomic64_fallback);
         if is_intel_native && !atomic64_typed_ok {
@@ -2610,6 +2686,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            local_shadow: crate::local_shadow::Pool::new(),
             uma,
         })
     }
@@ -2811,6 +2888,8 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// Per-list local shadow map isolation state.
+    pub(crate) local_shadow: crate::local_shadow::OnList,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -4580,6 +4659,8 @@ struct Deferred {
     /// (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     fed_reads: crate::heapfeed::Reads,
+    /// Callbacks run once the list's submission has signalled its host queue fence.
+    after_signal: Vec<Box<dyn FnOnce(QueueFence) + Send>>,
     /// The list ends at a bottom-of-pipe value write that a queue may wait
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
@@ -4626,6 +4707,7 @@ impl Deferred {
             heap_constants,
             #[cfg(feature = "diagnostics")]
             fed_reads,
+            after_signal,
             ends_at_write,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -4653,6 +4735,7 @@ impl Deferred {
         heap_constants.reuse();
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
+        after_signal.clear();
         *ends_at_write = false;
     }
 }
@@ -7653,6 +7736,7 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                local_shadow: crate::local_shadow::OnList::new(&self.local_shadow),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -8587,6 +8671,7 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
+        let mut sent_handles = Vec::with_capacity(shows.len());
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
@@ -8595,8 +8680,9 @@ impl Host {
             crate::texevents::handle_sent(*handle, hosted);
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            sent_handles.push(*handle);
         }
+        crate::mips::sent(&sent_handles);
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
@@ -10775,6 +10861,9 @@ impl Host {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
         }
         let floor = self.title_ordered(queue, after);
+        if queue == crate::queues::COMPUTE {
+            crate::queues::note_compute_frame();
+        }
         crate::queues::submitted(queue);
         // A title list with a wait for earlier work (its setup lists): the
         // submission goes behind everything submitted before it on both
@@ -10798,6 +10887,7 @@ impl Host {
         let coalesce_on = batch_pre
             && queue == crate::queues::GRAPHICS
             && !(crate::queues::is_compute_ace()
+                && crate::queues::split_async_prelude()
                 && crate::queue::host_queue_active(crate::queues::COMPUTE));
         let mut pre_graphics: Vec<Option<ID3D12CommandList>> = Vec::new();
         // Uploads into title texture objects at the title's events
@@ -11192,6 +11282,11 @@ impl Host {
         } else {
             None
         };
+        if queue == crate::queues::GRAPHICS {
+            for r in runs {
+                r.local_shadow.submitted();
+            }
+        }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -11233,6 +11328,16 @@ impl Host {
             if defer_sends_signal {
                 self.sends_at.store(fence, Ordering::Release);
             }
+            let signalled_fence = QueueFence {
+                fence: self.fences[queue].clone(),
+                value: fence,
+            };
+            for r in runs {
+                let cbs = std::mem::take(&mut r.deferred().after_signal);
+                for cb in cbs {
+                    cb(signalled_fence.clone());
+                }
+            }
             let mut deferred_gfx_fence: Option<(usize, u64)> = None;
             if queue == crate::queues::COMPUTE {
                 let mut deferred_planes = Vec::new();
@@ -11242,15 +11347,19 @@ impl Host {
                         deferred_planes.append(&mut *p);
                     }
                 }
-                if !deferred_planes.is_empty() {
+                let deferred_readbacks = crate::copyback::take_deferred_direct(this_submission);
+                if !deferred_planes.is_empty() || !deferred_readbacks.is_empty() {
                     if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Wait(&self.fences[crate::queues::COMPUTE], fence) } {
-                        tracing::warn!(error = %e, "ACE: failed to wait GRAPHICS on COMPUTE for deferred depth-plane resolve");
+                        tracing::warn!(error = %e, "ACE: failed to wait GRAPHICS on COMPUTE for deferred direct bracket");
                     } else if let Some((lease, list)) = self.small_list_for(crate::allocators::DIRECT) {
                         for (depth, plane, sub) in &deferred_planes {
                             let [write, back] = crate::barriers::depth_written(depth);
                             crate::barriers::record_textures(&list, &[write]);
                             record_plane_pass(&list, &depth.texture, &plane.texture, *sub);
                             crate::barriers::record_textures(&list, &[back]);
+                        }
+                        if !deferred_readbacks.is_empty() {
+                            crate::copyback::record_deferred_direct(&list, deferred_readbacks);
                         }
                         if unsafe { list.Close() }.is_ok() {
                             let cmd: Option<ID3D12CommandList> = list.cast().ok();
@@ -11259,7 +11368,7 @@ impl Host {
                             let gfx_fence = match self.signal(&mut submitted, crate::queues::GRAPHICS) {
                                 Ok(v) => v,
                                 Err(e) => fail(format_args!(
-                                    "deferred depth-plane resolve could not be followed by a graphics signal ({e})"
+                                    "deferred direct bracket could not be followed by a graphics signal ({e})"
                                 )),
                             };
                             deferred_gfx_fence = Some((crate::queues::GRAPHICS, gfx_fence));
@@ -11995,6 +12104,7 @@ impl HostList {
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.local_shadow.reset();
         self.deferred_plane_outs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13404,6 +13514,32 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
+        if self.is_compute() && !WBI_COMPUTE_SUPPORTED.load(Ordering::Relaxed) {
+            let zeros = BUDGET_ZEROS.get_or_init(|| {
+                let h = host()?;
+                let (buf, p) = h.upload_buffer(Pool::Bind, 256)?;
+                if !p.is_null() {
+                    unsafe { std::ptr::write_bytes(p, 0, 256) };
+                }
+                Some(buf)
+            });
+            if let Some(src) = zeros {
+                unsafe {
+                    self.list.ResourceBarrier(&[transition(
+                        card,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    self.list.CopyBufferRegion(card, 0, src, 0, 40);
+                    self.list.ResourceBarrier(&[transition(
+                        card,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+            }
+            return;
+        }
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
@@ -13597,6 +13733,14 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
+    pub(crate) fn mark_work(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn after_signal(&self, cb: impl FnOnce(QueueFence) + Send + 'static) {
+        self.deferred().after_signal.push(Box::new(cb));
+    }
+
     pub(crate) fn keep(&self, object: &impl Interface) {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at

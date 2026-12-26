@@ -5,24 +5,31 @@
 
 mod advisor;
 mod agility;
+mod audio_cmd_ring;
+mod buffer_deadline;
 mod census;
+mod char_graph;
 mod copyback;
+mod cpu_guard;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod job_contexts;
+mod material_pool;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod phase_room;
 mod pieces;
+mod poolfix;
 mod queue_put;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
 mod ultrawide;
+mod worker_poll;
 mod ziplogs;
 
 use std::path::PathBuf;

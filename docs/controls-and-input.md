@@ -147,6 +147,6 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 Enhanced `emu-xbox.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 
 1. Create a **`mods`** folder inside your `EMU-XBOX\` folder (`EMU-XBOX\mods\`).
-2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `EMU-XBOX\mods\`.
+2. Drop your trainer `.dll` or `.asi` (e.g., `example.dll`) into `EMU-XBOX\mods\`.
    - **ViceHook plugins:** a mods folder with `ViceHook.dll` in it is a ViceHook plugin folder. ViceHook loads **every** `.asi` beside it itself (its plugins, such as ViceMenu or Kerosene), from a copy in `%TEMP%` so that Insert can reload them. ViceHook hooks `GetModuleFileName` so that each copy still reports its path in the mods folder, and a plugin finds the files beside its `.asi` there. If that hook cannot be enabled, ViceHook loads the plugins in place instead. So once ViceHook has loaded, xbox leaves those `.asi` files to it instead of loading them a second time. If `ViceHook.dll` fails to load, xbox loads them itself, as without ViceHook. To have a standalone `.asi` trainer loaded by xbox alone, put it in another mods folder, such as `%LOCALAPPDATA%\xbox\mods`.
 4. Set `$env:XBOX_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.

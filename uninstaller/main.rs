@@ -645,7 +645,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "EMU-XBOX v0.0.3 — Uninstall",
+                    hwnd, hinst, "STATIC", "EMU-XBOX v0.0.4 — Uninstall",
                     SS_NOPREFIX, 0, 18, 14, 580, 28, 0, ui.font_title,
                 );
                 make_child(
@@ -817,7 +817,7 @@ fn run_gui(root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("EMU-XBOX v0.0.3 — Uninstall");
+        let title = to_wide("EMU-XBOX v0.0.4 — Uninstall");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),

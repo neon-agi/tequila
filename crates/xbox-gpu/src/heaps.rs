@@ -72,10 +72,12 @@ const STEP: u64 = 64 << 10;
 fn heap_size(kind: Kind) -> u64 {
     if crate::host::host().is_some_and(|h| h.is_uma()) {
         match kind {
-            // 16 MiB Card/Upload slabs for transient short-lived placed buffers
-            // and 8 MiB CardTiles/ReadBack/Shared slabs so long-lived 64 KiB
-            // Sparse geometry/RT tiles never pin 16 MiB transient scratch slabs.
-            Kind::Card | Kind::Upload => 16 << 20,
+            // 16 MiB Card slabs and 32 MiB Upload slabs for transient short-lived
+            // placed buffers (reducing concurrent upload heap creation churn), and
+            // 8 MiB CardTiles/ReadBack/Shared slabs so long-lived 64 KiB Sparse
+            // geometry/RT tiles never pin transient scratch slabs.
+            Kind::Card => 16 << 20,
+            Kind::Upload => 32 << 20,
             Kind::CardTiles | Kind::ReadBack | Kind::Shared => 8 << 20,
         }
     } else {
@@ -180,9 +182,8 @@ impl Churn {
 }
 
 fn max_empty_spares(kind: Kind, keeps: bool) -> usize {
-    let is_uma = crate::host::host().is_some_and(|h| h.is_uma());
     let on_card = matches!(kind, Kind::Card | Kind::CardTiles);
-    if !is_uma && !on_card && keeps {
+    if !on_card && keeps {
         let ok_ram = crate::host::available_physical_ram().is_none_or(|a| a >= (1536 << 20));
         if ok_ram { 2 } else { 0 }
     } else {
@@ -209,6 +210,10 @@ static POOLS: Mutex<[Pool; 5]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
 ]);
 
+/// Per-kind gate serializing `device.CreateHeap` so concurrent misses on the
+/// same pool wait and reuse the newly created heap instead of stampeding WDDM.
+static CREATE_GATE: [Mutex<()>; 5] = [const { Mutex::new(()) }; 5];
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -217,43 +222,56 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn try_take_locked(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let fullest = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+            Some((h.free_bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free);
+    let (_, i, at, n) = fullest?;
+    let h = pool.heaps[i].as_mut()?;
+    h.free.remove(&at);
+    if n > len {
+        h.free.insert(at + len, n - len);
+    }
+    h.free_bytes -= len;
+    Some((h.heap.clone(), i, at))
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
-/// host gives back ([`put_back`]) or another take that finds room. The made
-/// heap is then installed under the lock, in a free number looked for again
-/// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// `POOLS` protects the table only: the heap is made with no lock on `POOLS`
+/// held, so that a creation never holds up the buffers the host gives back
+/// ([`put_back`]) or another take that finds room. `CREATE_GATE[kind]`
+/// serializes creations of the same kind so concurrent misses re-check under
+/// `POOLS` and share the single newly installed heap instead of stampeding
+/// `device.CreateHeap` simultaneously.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+        if let Some(hit) = try_take_locked(pool, len) {
+            return Some(hit);
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    let _creating = CREATE_GATE[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if let Some(hit) = try_take_locked(pool, len) {
+            return Some(hit);
         }
         if pool.refused {
             return None;
@@ -628,4 +646,22 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_card_heaps_keep_two_spares_during_churn_when_ram_allows() {
+        assert_eq!(max_empty_spares(Kind::Card, true), 1);
+        assert_eq!(max_empty_spares(Kind::CardTiles, true), 1);
+        assert_eq!(max_empty_spares(Kind::Upload, false), 1);
+        let expected = if crate::host::available_physical_ram().is_none_or(|a| a >= (1536 << 20)) {
+            2
+        } else {
+            0
+        };
+        assert_eq!(max_empty_spares(Kind::Upload, true), expected);
+    }
 }

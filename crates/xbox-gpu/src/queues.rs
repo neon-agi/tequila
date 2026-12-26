@@ -84,8 +84,148 @@ pub(crate) const COMPUTE: usize = 1;
 /// The type of host queue [`COMPUTE`]: true hardware ACE
 /// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) by default, or legacy second `DIRECT`
 /// queue when `XBOX_OPT_ACE_COMPUTE=0` (`ace_compute = off`).
+/// Pure gate for whether real `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue mode may run.
+pub(crate) const fn real_compute_queue_enabled(asked: bool, one_queue: bool, late: bool) -> bool {
+    asked && !one_queue && late
+}
+
+/// Validates and resolves the host submission queue when real compute queues may be active.
+#[allow(dead_code)]
+pub(crate) fn choose_submission_queue(
+    late: bool,
+    requested: usize,
+    real_compute: bool,
+    has_runs: bool,
+    all_compute: bool,
+    all_direct: bool,
+) -> Result<usize, &'static str> {
+    if !late {
+        if real_compute && has_runs && !all_direct {
+            return Err("non-late submission received COMPUTE command lists while real compute queue is active");
+        }
+        return Ok(GRAPHICS);
+    }
+    if !real_compute || !has_runs {
+        return Ok(requested);
+    }
+    if requested == COMPUTE {
+        if all_direct {
+            record_compute_fallback_direct(FALLBACK_MIXED_LIST);
+            return Ok(GRAPHICS);
+        }
+        if !all_compute {
+            record_compute_fallback_direct(FALLBACK_MIXED_LIST);
+            return Err("mixed DIRECT and COMPUTE command lists in a single submission");
+        }
+        Ok(COMPUTE)
+    } else if !all_direct {
+        Err("COMPUTE command list routed to GRAPHICS host queue")
+    } else {
+        Ok(GRAPHICS)
+    }
+}
+
+/// Whether `XBOX_REAL_COMPUTE_QUEUE` (or `XBOX_OPT_ACE_COMPUTE`) is active.
+pub fn real_compute_queue() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = match std::env::var("XBOX_REAL_COMPUTE_QUEUE").ok() {
+            Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+            None => crate::perf_flags::opt_ace_compute(),
+        };
+        let one_q = one();
+        let late = crate::host::late();
+        let on = real_compute_queue_enabled(asked, one_q, late);
+        tracing::info!(
+            on,
+            asked,
+            one_queue = one_q,
+            late,
+            "host queues: compute queue type configured (XBOX_REAL_COMPUTE_QUEUE)"
+        );
+        on
+    })
+}
+
+pub(crate) const FALLBACK_DRAW: usize = 0;
+pub(crate) const FALLBACK_CLEAR_RTV: usize = 1;
+pub(crate) const FALLBACK_CLEAR_DSV: usize = 2;
+pub(crate) const FALLBACK_RESOLVE: usize = 3;
+pub(crate) const FALLBACK_SET_TARGETS: usize = 4;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_TWIN_PLANE: usize = 5;
+pub(crate) const FALLBACK_MIXED_LIST: usize = 6;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_PRELUDE_LAYOUT: usize = 7;
+pub(crate) const FALLBACK_BRACKET_DIRECT: usize = 8;
+pub(crate) const FALLBACK_BARRIER_LAYOUT: usize = 9;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_GFX_ROOT: usize = 10;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_ZERO_DISCARD_SKIPPED_COMPUTE: usize = 11;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_FOREIGN_COMPUTE: usize = 12;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_TWIN_PLANE_SKIPPED: usize = 13;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_PT_PASS: usize = 14;
+#[allow(dead_code)]
+pub(crate) const FALLBACK_RR_PASS: usize = 15;
+const FALLBACK_COUNT: usize = 16;
+
+static COMPUTE_FALLBACK_DIRECT: [std::sync::atomic::AtomicU64; FALLBACK_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; FALLBACK_COUNT];
+
+pub(crate) fn record_compute_fallback_direct(reason: usize) {
+    if let Some(counter) = COMPUTE_FALLBACK_DIRECT.get(reason) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+const RECENT_COMPUTE_FRAMES: u64 = 4;
+
+pub(crate) fn note_compute_frame() {
+    LAST_COMPUTE_FRAME.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn recent_compute(frame: u64, last: u64) -> bool {
+    frame.checked_sub(last).is_some_and(|age| age <= RECENT_COMPUTE_FRAMES)
+}
+
+fn parse_prelude_split(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        let value = value.trim();
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|off| value.eq_ignore_ascii_case(off))
+    })
+}
+
+fn prelude_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !one()
+            && parse_prelude_split(std::env::var("XBOX_ASYNC_PRELUDE_SPLIT").ok().as_deref());
+        tracing::info!(
+            on,
+            "host queues: graphics prelude split while compute runs (XBOX_ASYNC_PRELUDE_SPLIT)"
+        );
+        on
+    })
+}
+
+pub(crate) fn split_async_prelude() -> bool {
+    prelude_split_enabled()
+        && recent_compute(
+            crate::frame::current(),
+            LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed),
+        )
+}
+
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
-    if crate::perf_flags::opt_ace_compute() {
+    if real_compute_queue() {
         D3D12_COMMAND_LIST_TYPE_COMPUTE
     } else {
         D3D12_COMMAND_LIST_TYPE_DIRECT
@@ -96,7 +236,7 @@ pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
 /// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) host queue.
 #[inline]
 pub(crate) fn is_compute_ace() -> bool {
-    crate::perf_flags::opt_ace_compute() && !one()
+    real_compute_queue()
 }
 
 /// Allocator kind (`crate::allocators`) matching title queue `kind`.

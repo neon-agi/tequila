@@ -2729,6 +2729,10 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        if list.is_compute() {
+            crate::queues::record_compute_fallback_direct(crate::queues::FALLBACK_SET_TARGETS);
+            return;
+        }
         if crate::host::host().is_none() {
             return;
         }
@@ -2794,6 +2798,13 @@ impl State {
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if list.local_shadow.is_private() {
+                use windows::core::Interface;
+                let key = (record.resource as usize, texture.as_raw() as usize);
+                if let Some(private) = list.local_shadow.private_target(key) {
+                    return Some(private);
+                }
+            }
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
@@ -3127,6 +3138,10 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if list.is_compute() {
+            crate::queues::record_compute_fallback_direct(crate::queues::FALLBACK_DRAW);
+            return false;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -3149,6 +3164,28 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        if !list.local_shadow.is_other()
+            && let Some(record) = self.depth_view
+            && let Some(texture) = crate::resource::host_resource(record.resource)
+        {
+            use windows::core::Interface;
+            let key = (record.resource as usize, texture.as_raw() as usize);
+            let pair = || -> Option<(&str, &str)> {
+                let vs = p.stages.iter().find(|s| s.shader.stage == "vs")?;
+                let ps = p.stages.iter().find(|s| s.shader.stage == "ps")?;
+                Some((vs.shader.hash.as_str(), ps.shader.hash.as_str()))
+            };
+            if let Some(private) = list.local_shadow.drawn(key, pair) {
+                unsafe {
+                    list.list.OMSetRenderTargets(
+                        self.scratch.rtvs.len() as u32,
+                        (!self.scratch.rtvs.is_empty()).then_some(self.scratch.rtvs.as_ptr()),
+                        false,
+                        Some(&private),
+                    );
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};

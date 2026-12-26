@@ -611,7 +611,93 @@ fn set_levels(handle: u64, first: u32) {
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
+/// Default per-frame render-thread budget for `residency_update` (microseconds).
+/// Override with `XBOX_MIPS_FRAME_BUDGET_US` (`0` = unlimited / disabled).
+const DEFAULT_FRAME_BUDGET_US: u64 = 3_000;
+
+fn parse_frame_budget_us(raw: Option<&str>) -> u64 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_FRAME_BUDGET_US;
+    };
+    if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
+        return 0;
+    }
+    s.parse::<u64>().unwrap_or(DEFAULT_FRAME_BUDGET_US)
+}
+
+fn frame_budget_us() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| parse_frame_budget_us(std::env::var("XBOX_MIPS_FRAME_BUDGET_US").ok().as_deref()))
+}
+
+struct FrameBudget {
+    state: AtomicU64,
+    jobs: AtomicU64,
+    deferred: AtomicU64,
+}
+
+impl FrameBudget {
+    const fn new() -> Self {
+        Self { state: AtomicU64::new(0), jobs: AtomicU64::new(0), deferred: AtomicU64::new(0) }
+    }
+
+    fn record_and_should_defer(&self, budget_us: u64, render_frame: u32, elapsed_us: u64) -> bool {
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        if budget_us == 0 || render_frame == 0 {
+            return false;
+        }
+        let add = elapsed_us.min(u64::from(u32::MAX)) as u32;
+        let prev = self.state.load(Ordering::Relaxed);
+        let prev_frame = (prev >> 32) as u32;
+        let spent = if prev_frame == render_frame { (prev as u32).saturating_add(add) } else { add };
+        self.state.store((u64::from(render_frame) << 32) | u64::from(spent), Ordering::Relaxed);
+        u64::from(spent) >= budget_us
+    }
+
+    fn note_deferred(&self) {
+        self.deferred.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+static FRAME_BUDGET: FrameBudget = FrameBudget::new();
+
+fn defer_pending_next(next_ready: &mut u32, render_frame: u32) -> bool {
+    if *next_ready > render_frame {
+        return false;
+    }
+    let Some(target) = render_frame.checked_add(1) else {
+        return false;
+    };
+    *next_ready = target;
+    true
+}
+
+fn maybe_defer_next_pending_job(t: &At, elapsed_us: u64) {
+    let budget_us = frame_budget_us();
+    let render_frame = unsafe { get::<u32>(t.g(t.m.globals.render_frame)) };
+    if !FRAME_BUDGET.record_and_should_defer(budget_us, render_frame, elapsed_us) {
+        return;
+    }
+    let next = unsafe { get::<usize>(t.g(t.m.globals.jobs_pending)) };
+    if next == 0 {
+        return;
+    }
+    let mut ready = unsafe { get::<u32>(next + 0x88) };
+    if defer_pending_next(&mut ready, render_frame) {
+        unsafe { put::<u32>(next + 0x88, ready) };
+        FRAME_BUDGET.note_deferred();
+    }
+}
+
 extern "system" fn residency_update(job: u64) -> u64 {
+    let began = std::time::Instant::now();
+    let issued = layer::pass(|| residency_update_inner(job));
+    let elapsed_us = began.elapsed().as_micros() as u64;
+    maybe_defer_next_pending_job(at(), elapsed_us);
+    issued
+}
+
+fn residency_update_inner(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -2701,4 +2787,30 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{DEFAULT_FRAME_BUDGET_US, FrameBudget, defer_pending_next, parse_frame_budget_us};
+
+    #[test]
+    fn frame_budget_parses_and_defers_only_after_budget() {
+        assert_eq!(parse_frame_budget_us(None), DEFAULT_FRAME_BUDGET_US);
+        assert_eq!(parse_frame_budget_us(Some("off")), 0);
+        assert_eq!(parse_frame_budget_us(Some("5000")), 5000);
+
+        let b = FrameBudget::new();
+        assert!(!b.record_and_should_defer(3000, 10, 1200));
+        assert!(b.record_and_should_defer(3000, 10, 2000));
+        // Next frame resets spent budget.
+        assert!(!b.record_and_should_defer(3000, 11, 1000));
+
+        let mut ready = 10u32;
+        assert!(defer_pending_next(&mut ready, 10));
+        assert_eq!(ready, 11);
+        // Existing future delay is preserved.
+        let mut future = 13u32;
+        assert!(!defer_pending_next(&mut future, 10));
+        assert_eq!(future, 13);
+    }
 }

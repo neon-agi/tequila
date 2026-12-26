@@ -403,6 +403,13 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::audio_cmd_ring::install(&hash, image.base());
+    crate::buffer_deadline::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::worker_poll::install(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
+    crate::material_pool::install(&hash, image.base());
+    crate::char_graph::install(&hash, image.base());
+    crate::hooks::subrender_task(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

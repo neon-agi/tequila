@@ -83,6 +83,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod char_graph;
 mod fillclose;
 mod formatviews;
 mod halves;
@@ -93,6 +94,7 @@ mod host;
 pub mod nvapi;
 mod indirect;
 pub mod list;
+mod local_shadow;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;

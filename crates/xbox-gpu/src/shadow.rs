@@ -2031,6 +2031,9 @@ pub(crate) fn memory_line() {
     }
     let _ = crate::directslab::trim();
     crate::hostmem::summary_info();
+    if let Some(cg) = crate::char_graph::summary() {
+        tracing::info!("  {cg}");
+    }
     let (overlap_left, stale_takes) = crate::wcheap::health_counts();
     let (stale_reads, stale_bytes, window_reads_taken) = crate::regions::health_counts();
     let refused_views = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed);

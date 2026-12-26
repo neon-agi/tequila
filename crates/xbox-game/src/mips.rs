@@ -248,6 +248,8 @@ pub struct Globals {
     pub virtual_free: usize,
     pub view_layouts: usize,
     pub layout_vtable: usize,
+    /// Global `u32` render frame counter used for per-frame mip residency budgets.
+    pub render_frame: usize,
     /// `qword_14999E9E0`: the view of the default texture that stands in
     /// where an object's texture is missing.
     pub default_view: usize,
@@ -445,6 +447,7 @@ const MIPS: &[Mips] = &[Mips {
         layout_vtable: 0x61E_CEF0,
         default_view: 0x999_E9E0,
         files: 0x929_CF20,
+        render_frame: 0xA94_37AC,
     },
 }];
 

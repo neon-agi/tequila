@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -24,6 +24,82 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+const DEFAULT_LOADING_FPS: u32 = 60;
+
+/// Whether the title is currently on a loading screen (set by the app hooks).
+static LOADING_SCREEN: AtomicBool = AtomicBool::new(false);
+static LOADING_CAP_US: AtomicU64 = AtomicU64::new(0);
+static LOADING_CAP_INIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+#[inline]
+fn fps_to_interval_us(fps: u32) -> u64 {
+    let clamped = fps.clamp(1, 1000);
+    (1_000_000u64 + u64::from(clamped) / 2) / u64::from(clamped)
+}
+
+/// Parses `XBOX_LOADING_FPS`: unset / empty -> 60 FPS cap; `0` / `off` /
+/// `false` / `no` -> disabled (`Duration::ZERO`); `1..=1000` -> clamped FPS cap.
+pub(crate) fn parse_loading_cap(raw: Option<&str>) -> Duration {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Duration::from_micros(fps_to_interval_us(DEFAULT_LOADING_FPS));
+    };
+    if s == "0"
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+    {
+        return Duration::ZERO;
+    }
+    match s.parse::<u32>() {
+        Ok(fps @ 1..=1000) => Duration::from_micros(fps_to_interval_us(fps)),
+        _ => Duration::from_micros(fps_to_interval_us(DEFAULT_LOADING_FPS)),
+    }
+}
+
+fn configured_loading_cap() -> Duration {
+    *LOADING_CAP_INIT.get_or_init(|| {
+        let cap = parse_loading_cap(std::env::var("XBOX_LOADING_FPS").ok().as_deref());
+        if !cap.is_zero() {
+            tracing::info!(
+                cap_us = cap.as_micros() as u64,
+                "frame interval: loading-screen FPS cap armed (XBOX_LOADING_FPS)"
+            );
+        }
+        cap
+    })
+}
+
+/// Updates whether the title is currently on a loading screen. When leaving a
+/// loading screen, clears `LAST_BEGIN` anchors so gameplay resumes with no
+/// stale pacing debt.
+pub fn set_loading_screen(active: bool) {
+    let prev = LOADING_SCREEN.swap(active, Ordering::AcqRel);
+    if active {
+        let us = configured_loading_cap().as_micros() as u64;
+        LOADING_CAP_US.store(us, Ordering::Relaxed);
+    } else {
+        LOADING_CAP_US.store(0, Ordering::Relaxed);
+        if prev {
+            for slot in &LAST_BEGIN {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+}
+
+/// Returns whether the title is currently marked as on a loading screen.
+pub fn loading_screen_active() -> bool {
+    LOADING_SCREEN.load(Ordering::Acquire)
+}
+
+#[inline]
+fn effective_interval_with_loading(interval: Duration, loading_cap_us: u64) -> Duration {
+    if loading_cap_us == 0 {
+        interval
+    } else {
+        interval.max(Duration::from_micros(loading_cap_us))
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -54,8 +130,8 @@ fn last_begin(kind: u32) -> &'static Mutex<Option<Instant>> {
     &LAST_BEGIN[(kind as usize).min(LAST_BEGIN.len() - 1)]
 }
 
-/// Even frame-event pacing: blocking waits (`ORIGIN` or `FLIP`, including GTA
-/// VI's blocking pre-Present `FLIP` wait while `ORIGIN` is a `0 ms` poll) end
+/// Even frame-event pacing: blocking waits (`ORIGIN` or `FLIP`, including the
+/// title's blocking pre-Present `FLIP` wait while `ORIGIN` is a `0 ms` poll) end
 /// at least one [`clock_interval`] apart, never sooner to catch up after a
 /// late frame. Defaults to [`crate::perf_flags::opt_pace_present`] (on);
 /// `XBOX_EVEN_PACING=0|off` or `XBOX_EVEN_PACING=1|on` overrides explicitly.
@@ -241,7 +317,15 @@ pub(crate) extern "system" fn wait(
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let interval = clock_interval();
+    let loading_cap_us = LOADING_CAP_US.load(Ordering::Relaxed);
+    let interval = effective_interval_with_loading(clock_interval(), loading_cap_us);
+    if loading_cap_us != 0 {
+        let begun = *last_begin(kind).lock().unwrap_or_else(|e| e.into_inner());
+        let cap_wait = compute_even_wait(begun, Instant::now(), Duration::from_micros(loading_cap_us));
+        if cap_wait > wait {
+            wait = cap_wait;
+        }
+    }
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
@@ -256,7 +340,7 @@ pub(crate) extern "system" fn wait(
     // Apply even pacing to any blocking frame-event wait (`ORIGIN` or `FLIP`),
     // not only `ORIGIN`: the title polls `ORIGIN` (`timeout_ms = 0` +
     // `TOKEN_ON_TIMEOUT`) and paces on its blocking pre-Present `FLIP` wait.
-    let even = even_pacing() && limit >= interval;
+    let even = (even_pacing() || loading_cap_us != 0) && limit >= interval;
     if even {
         let begun = *last_begin(kind).lock().unwrap_or_else(|e| e.into_inner());
         wait = compute_even_wait(begun, Instant::now(), interval);
@@ -503,5 +587,24 @@ mod tests {
         let gpu_done = t1 + Duration::from_micros(35_500);
         assert_eq!(compute_even_wait(Some(t1), gpu_done, SIXTIETH), Duration::ZERO);
         assert_eq!(advance_even_schedule(Some(t1), gpu_done, SIXTIETH), gpu_done);
+    }
+
+    #[test]
+    fn loading_cap_parses_defaults_disables_and_clamps_interval() {
+        use super::{effective_interval_with_loading, parse_loading_cap};
+        assert_eq!(parse_loading_cap(None), SIXTIETH);
+        assert_eq!(parse_loading_cap(Some("")), SIXTIETH);
+        assert_eq!(parse_loading_cap(Some("0")), Duration::ZERO);
+        assert_eq!(parse_loading_cap(Some("off")), Duration::ZERO);
+        assert_eq!(parse_loading_cap(Some("FALSE")), Duration::ZERO);
+        assert_eq!(parse_loading_cap(Some("30")), Duration::from_micros(33_333));
+        assert_eq!(parse_loading_cap(Some("120")), Duration::from_micros(8_333));
+        assert_eq!(parse_loading_cap(Some("bad")), SIXTIETH);
+
+        let fast = Duration::from_micros(1_000);
+        assert_eq!(effective_interval_with_loading(fast, 16_667), SIXTIETH);
+        assert_eq!(effective_interval_with_loading(fast, 0), fast);
+        let slow = Duration::from_millis(33);
+        assert_eq!(effective_interval_with_loading(slow, 16_667), slow);
     }
 }

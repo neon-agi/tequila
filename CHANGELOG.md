@@ -2,6 +2,15 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.0.4] - 2026-12-26
+
+### Added
+- **Fused Character Compute Network (`XBOX_CHARGRAPH_FUSE=1`):** Replaces multi-dispatch character MLP passes inside subrender tasks with two fused compute dispatches (`trunk` + `wide`), fusing 42k+ character jobs per session with zero dropped deferred passes.
+- **GPU Pool & Heap Stall Elimination (`heaps.rs`, `poolfix.rs`, `material_pool.rs`):** Added per-kind `CreateHeap` serialization (`CREATE_GATE`), 32 MiB UMA upload slabs with churn-aware spare retention (cutting >=20 ms `CreateHeap` stalls from hundreds down to single digits), enlarged GPU record/material pools (`XBOX_RECORD_POOL`, `XBOX_MATERIAL_POOL_MIB`), and a dual-ended bitmap material allocator (`0x00f_9f00`, bottom-up 256 B constants / top-down 16 B view tables).
+- **Local Shadow Map Isolation & Hardened Async Compute (`local_shadow.rs`, `barriers.rs`, `queues.rs`, `copyback.rs`):** Added sporadic 1024x1024 D16 local shadow scratch isolation with zero hot-path overhead on non-matching lists, fixed compute barrier sync/access masks, added `WriteBufferImmediate` compute capability probing with `CopyBufferRegion` fallback, fenced direct brackets for compute readbacks, and `XBOX_ASYNC_PRELUDE_SPLIT`.
+- **Mip Streaming, Audio Ring, Frame Deadlines & Build Profiles:** Added per-frame mip residency budgeting (`XBOX_MIPS_FRAME_BUDGET_US`), batched COM retirement (`retire_together`) and async `xbox-mip-sent` draining, incomplete mip-exchange refusal, 8-slot audio command ring (`XBOX_AUDIO_RING_8`), millisecond buffer deadlines, 60 fps loading-screen cap (`XBOX_LOADING_FPS`), opt-in bounded worker polling (`XBOX_WORKER_POLL_US`, default `0` for APU TDP safety), `[profile.release-znver5]`, and pre-CRT CPU ISA feature guard (`.CRT$XIAA`).
+- **Zero Shader Cache Rebuild:** No changes to `crates/xbox-shader/` — existing `VSH2` shader and pipeline caches stay 100% warm.
+
 ## [v0.0.3] - 2026-12-26
 
 ### Added

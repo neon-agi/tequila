@@ -339,6 +339,11 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
+pub(crate) fn is_open_direct(this: This) -> bool {
+    let Some(list) = host_list(this) else { return false };
+    !list.is_compute()
+}
+
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
@@ -2150,6 +2155,10 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
+        if list.is_compute() {
+            crate::queues::record_compute_fallback_direct(crate::queues::FALLBACK_RESOLVE);
+            return;
+        }
         if unlike(dst, src) {
             return;
         }
@@ -2211,6 +2220,10 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    if list.is_compute() {
+        crate::queues::record_compute_fallback_direct(crate::queues::FALLBACK_CLEAR_RTV);
+        return;
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2264,6 +2277,10 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    if list.is_compute() {
+        crate::queues::record_compute_fallback_direct(crate::queues::FALLBACK_CLEAR_DSV);
+        return;
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2292,7 +2309,18 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let depth_desc = record.depth_desc();
+    let dsv = list
+        .local_shadow
+        .clear(
+            list,
+            &host.device,
+            record.resource as usize,
+            texture,
+            depth_desc.as_ref(),
+            count == 0,
+        )
+        .unwrap_or_else(|| host.dsv(texture, depth_desc.as_ref()));
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list

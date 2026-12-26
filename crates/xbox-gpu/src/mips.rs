@@ -227,7 +227,7 @@
 //! texture (`XBOX_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -507,10 +507,80 @@ struct Mips {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static SENT_QUEUE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SENT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `work` while batching any release-only GPU COM retirements onto
+/// `xbox-reaper` at pass exit.
+pub fn pass<R>(work: impl FnOnce() -> R) -> R {
+    crate::host::retire_together(work)
+}
+
+fn drain_sent(m: &mut Mips) -> Vec<(Option<Unsent>, Option<Arc<Hosted>>)> {
+    if !SENT_PENDING.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let handles = {
+        let mut q = SENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        SENT_PENDING.store(false, Relaxed);
+        std::mem::take(&mut *q)
+    };
+    let mut released = Vec::new();
+    for handle in handles {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            let pair = (l.unsent.take(), l.moved_from.take());
+            l.sent = true;
+            if pair.0.is_some() || pair.1.is_some() {
+                released.push(pair);
+            }
+        }
+    }
+    released
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let released = drain_sent(g.get_or_insert_with(Mips::default));
+    let out = f(g.get_or_insert_with(Mips::default));
+    drop(g);
+    drop(released);
+    out
+}
+
+fn try_drain_sent() -> bool {
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let released = drain_sent(g.get_or_insert_with(Mips::default));
+    drop(g);
+    drop(released);
+    true
+}
+
+fn wake_sent_drainer() {
+    static WAKE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::OnceLock::new();
+    let wake = WAKE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("xbox-mip-sent".into())
+            .spawn(move || {
+                for () in rx {
+                    with_mips(|_| ());
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match wake {
+        Some(tx) => {
+            let _ = tx.try_send(());
+        }
+        None => with_mips(|_| ()),
+    }
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1508,6 +1578,16 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    let three_d = layout.desc.dimension == xbox_formats::texture::Dimension::Tex3d;
+    if should_refuse_incomplete_exchange(three_d, r.shown_whole, whole, c.first, layout.desc.mips) {
+        premise(PLACE, || {
+            format!(
+                "handle {handle:#x}: refusing incomplete mip exchange (first={}, mips={}, whole={whole}, shown_whole={})",
+                c.first, layout.desc.mips, r.shown_whole
+            )
+        });
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1583,9 +1663,64 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// Monotonic milliseconds when this texture last became idle (`users == 0`).
+    kept_moment_ms: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
+
+/// Returns whether an incomplete mip exchange should be refused so the
+/// previously shown complete texture stays visible instead of black/partial mips.
+#[inline]
+fn should_refuse_incomplete_exchange(three_d: bool, shown_whole: bool, whole: bool, first: u32, mips: u32) -> bool {
+    (three_d || shown_whole) && (!whole || first >= mips)
+}
+
+fn mips_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Default calm kept-mip idle TTL in milliseconds (`XBOX_KEPT_MIP_TTL_S`):
+/// - explicit `0`/`off`/`false`/`no` -> `None` (disabled)
+/// - explicit integer seconds `N` -> `Some(N * 1000)`
+/// - unset/auto -> `None` on dedicated `L1 >= 12 GiB` (preserves full UMA district
+///   caching), `Some(45_000)` on `< 12 GiB` cards.
+fn kept_ttl_ms_for(raw: Option<&str>, dedicated_bytes: u64) -> Option<u64> {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if s == "0"
+            || s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("no")
+        {
+            return None;
+        }
+        if let Ok(sec) = s.parse::<u64>() {
+            return (sec > 0).then(|| sec.saturating_mul(1000));
+        }
+    }
+    const LARGE_L1_BYTES: u64 = 12 << 30;
+    if dedicated_bytes >= LARGE_L1_BYTES {
+        None
+    } else {
+        Some(45_000)
+    }
+}
+
+fn kept_ttl_ms() -> Option<u64> {
+    static TTL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TTL.get_or_init(|| {
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let ttl = kept_ttl_ms_for(std::env::var("XBOX_KEPT_MIP_TTL_S").ok().as_deref(), dedicated);
+        if let Some(ms) = ttl {
+            tracing::info!(ttl_s = ms / 1000, "kept mip levels: calm idle TTL eviction armed (XBOX_KEPT_MIP_TTL_S)");
+        }
+        ttl
+    })
+}
+
+const CALM_EVICT_CAP_BYTES: u64 = 8 << 20;
+const CALM_EVICT_INTERVAL_MS: u64 = 1_000;
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
@@ -1601,6 +1736,8 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// Last monotonic ms when calm TTL eviction ran.
+    last_calm_ms: u64,
 }
 
 impl Store {
@@ -1650,7 +1787,10 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_moment_ms: 0, hashes },
+        );
         true
     }
 
@@ -1668,7 +1808,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_moment_ms) = (self.tick, bytes, mips_now_ms());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1725,6 +1865,32 @@ impl Store {
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+        if let Some(ttl_ms) = kept_ttl_ms() {
+            let now_ms = mips_now_ms();
+            if now_ms.saturating_sub(self.last_calm_ms) >= CALM_EVICT_INTERVAL_MS {
+                self.last_calm_ms = now_ms;
+                let mut left = CALM_EVICT_CAP_BYTES;
+                let mut expire = Vec::new();
+                for (&since, &name) in &self.kept {
+                    let Some(s) = self.by_name.get(&name) else { continue };
+                    if now_ms.saturating_sub(s.kept_moment_ms) < ttl_ms {
+                        break;
+                    }
+                    if s.bytes <= left {
+                        expire.push((since, name));
+                        left -= s.bytes;
+                    }
+                    if left == 0 {
+                        break;
+                    }
+                }
+                for (since, name) in expire {
+                    if self.kept.remove(&since).is_some() {
+                        self.dropped(frame, name);
+                    }
+                }
+            }
         }
     }
 
@@ -2555,20 +2721,21 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.moved_from = None;
-            l.sent = true;
-        }
-    });
+/// The drain sent the uploads queued ahead of `handles`' exchanges
+/// (`Host::mips_send`, after its list is on the graphics queue): queues the
+/// batch without blocking the submit thread when `MIPS` is contended.
+pub(crate) fn sent(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    {
+        let mut q = SENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend_from_slice(handles);
+        SENT_PENDING.store(true, Ordering::Release);
+    }
+    if !try_drain_sent() {
+        wake_sent_drainer();
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -3099,5 +3266,29 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod v004_tests {
+    use super::{kept_ttl_ms_for, should_refuse_incomplete_exchange};
+
+    #[test]
+    fn incomplete_exchange_refuses_when_whole_or_3d_would_regress() {
+        assert!(should_refuse_incomplete_exchange(false, true, false, 0, 10));
+        assert!(should_refuse_incomplete_exchange(true, false, false, 0, 10));
+        assert!(should_refuse_incomplete_exchange(false, true, true, 10, 10));
+        assert!(!should_refuse_incomplete_exchange(false, false, false, 0, 10));
+        assert!(!should_refuse_incomplete_exchange(false, true, true, 0, 10));
+    }
+
+    #[test]
+    fn kept_ttl_defaults_off_on_large_uma_and_45s_otherwise() {
+        assert_eq!(kept_ttl_ms_for(None, 16 << 30), None);
+        assert_eq!(kept_ttl_ms_for(None, 12 << 30), None);
+        assert_eq!(kept_ttl_ms_for(None, 8 << 30), Some(45_000));
+        assert_eq!(kept_ttl_ms_for(Some("0"), 8 << 30), None);
+        assert_eq!(kept_ttl_ms_for(Some("off"), 8 << 30), None);
+        assert_eq!(kept_ttl_ms_for(Some("30"), 16 << 30), Some(30_000));
     }
 }

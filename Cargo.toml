@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -82,3 +82,10 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Optional native Zen 5 build profile (pair with `RUSTFLAGS="-C target-cpu=znver5"`).
+# Default/portable releases remain on `x86-64-v3` from `.cargo/config.toml`.
+[profile.release-znver5]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

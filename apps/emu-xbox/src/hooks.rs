@@ -904,6 +904,39 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
+static ORIG_SUBRENDER_TASK: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn phase_subrender_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    let original: extern "system" fn(usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(ORIG_SUBRENDER_TASK.load(Ordering::Acquire)) };
+    crate::char_graph::claim(task);
+    original(task, gctx, async_ctx)
+}
+
+/// Detours `subrender_exec_task` (0x43C_4370) so fused character graph passes
+/// can claim callback `0xd3_ac60` in standard release builds.
+pub fn subrender_task(blake3_hex: &str, base: usize) {
+    const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL) {
+        return;
+    }
+    const RVA: usize = 0x43C_4370;
+    const ST_ENTRY: &[u8] = &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28,
+    ];
+    let found = unsafe { std::slice::from_raw_parts((base + RVA) as *const u8, ST_ENTRY.len()) };
+    if found != ST_ENTRY {
+        tracing::warn!("hook: subrender_exec_task at title+{RVA:#x} bytes differ; char_graph disabled");
+        return;
+    }
+    match unsafe {
+        xbox_loader::detour(base + RVA, ST_ENTRY, &[], phase_subrender_task as *const () as usize, &ORIG_SUBRENDER_TASK)
+    } {
+        Ok(()) => tracing::info!("hook: subrender_exec_task at title+{RVA:#x} (char_graph)"),
+        Err(e) => tracing::warn!("hook: subrender_exec_task at title+{RVA:#x} failed: {e}"),
+    }
+}
+
 pub fn render_phases(blake3_hex: &str, base: usize) {
     if !xbox_tracy::ON {
         return;
@@ -970,6 +1003,15 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
+/// Timestamp (ms since process start) of the most recent `ingame_ticking` call
+/// for conservative loading-screen detection (`XBOX_LOADING_FPS`).
+static LAST_INGAME_TICK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOOK_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[inline]
+fn hook_now_ms() -> u64 {
+    HOOK_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
 /// 2 update just before the tick reads the pad (`xbox_gpu::antilag`), then
@@ -983,6 +1025,8 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    LAST_INGAME_TICK_MS.store(hook_now_ms().max(1), Ordering::Relaxed);
+    xbox_hle::frame::set_loading_screen(false);
     #[cfg(windows)]
     xbox_hle::antilag::tick_start();
     xbox_hle::reflex::tick_begin();
@@ -1002,6 +1046,12 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    let last_tick = LAST_INGAME_TICK_MS.load(Ordering::Relaxed);
+    let now = hook_now_ms().max(1);
+    let loading = last_tick != 0
+        && now.saturating_sub(last_tick) >= 1000
+        && !xbox_hle::mousehook::is_paused_or_frontend();
+    xbox_hle::frame::set_loading_screen(loading);
     xbox_hle::reflex::frame_posted(token);
     xbox_hle::dlss::render_frame_begins();
     original(token)
