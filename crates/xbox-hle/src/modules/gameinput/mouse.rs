@@ -5160,7 +5160,7 @@ mod tests {
         let got = controls_candidates(
             vec![
                 PathBuf::from(r"C:\Games\EMU-XBOX\controls.ini"),
-                PathBuf::from(r"c:\games\xbox\CONTROLS.INI"),
+                PathBuf::from(r"c:\games\emu-xbox\CONTROLS.INI"),
                 PathBuf::from("c:/Games/EMU-XBOX/controls.ini"),
             ],
             std::path::Path::new(r"C:\GAMES\EMU-XBOX\settings.ini"),

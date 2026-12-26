@@ -808,8 +808,9 @@ fn kind(index: usize) -> u32 {
 
 impl Device {
     fn new(index: usize) -> Device {
+        const ID_PREFIX: &[u8] = b"xbox";
         let mut id = [0; 32];
-        id[..7].copy_from_slice(b"xbox");
+        id[..ID_PREFIX.len()].copy_from_slice(ID_PREFIX);
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -2157,5 +2158,23 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod device_id_tests {
+    use super::*;
+
+    #[test]
+    fn device_new_writes_id_prefix_and_index_without_panicking() {
+        let pad = Device::new(0);
+        assert_eq!(&pad.info.id[..4], b"xbox");
+        assert_eq!(pad.info.id[4..31], [0; 27]);
+        assert_eq!(pad.info.id[31], 1);
+
+        let kb = Device::new(KEYBOARD);
+        assert_eq!(&kb.info.id[..4], b"xbox");
+        assert_eq!(kb.info.id[4..31], [0; 27]);
+        assert_eq!(kb.info.id[31], KEYBOARD as u8 + 1);
     }
 }

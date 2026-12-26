@@ -2,6 +2,12 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.0.2] - 2026-12-26
+
+### Fixed
+- **Startup Input Initialization Panic (`xbox-hle` / `gameinput.rs`):** Fixed a slice-length panic in `Device::new` where copying the 4-byte `b"xbox"` device ID prefix into a 7-byte slice (`id[..7]`) crashed `emu-xbox.exe` immediately on startup. Added a unit test covering device ID initialization.
+- **Controls Path Test (`xbox-hle` / `gameinput/mouse.rs`):** Updated the case-insensitive candidate-path test fixture to match the `emu-xbox` directory name.
+
 ## [v0.0.1 — EMU-XBOX] - 2026-12-26
 
 Initial public release of **EMU-XBOX** (`emu-xbox`).

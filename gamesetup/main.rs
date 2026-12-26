@@ -2,7 +2,7 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
 //! GameSetup.exe — Native zero-dependency pre-launch game & runtime options configurator
-//! for EMU-XBOX v0.0.1 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
+//! for EMU-XBOX v0.0.2 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
@@ -2214,7 +2214,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let hinst = unsafe { GetModuleHandleW(null()) };
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "EMU-XBOX v0.0.1 — Game Setup",
+                    hwnd, hinst, "STATIC", "EMU-XBOX v0.0.2 — Game Setup",
                     SS_NOPREFIX, 0, 16, 10, 848, 24, 0, ui.font_title,
                 );
 
@@ -2680,7 +2680,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("EMU-XBOX v0.0.1 — Game Setup");
+        let title = to_wide("EMU-XBOX v0.0.2 — Game Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2771,7 +2771,7 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("GameSetup.exe v0.0.1 — Pre-Launch Game & Memory Configurator for EMU-XBOX");
+                println!("GameSetup.exe v0.0.2 — Pre-Launch Game & Memory Configurator for EMU-XBOX");
                 println!("Run with no arguments to open the GUI.");
                 println!("CLI flags:");
                 println!("  --probe                  Print detected GPU/CPU tier & recommended preset");
