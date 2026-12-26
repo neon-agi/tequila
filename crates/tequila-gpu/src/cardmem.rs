@@ -229,11 +229,12 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let mut ctx = WatchdogContext::default();
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
+        let os_total = crate::host::os_memory_bytes().map_or(0, |(t, _)| t);
         let (system, used) = if h.is_uma() {
             let combined = own_budget.saturating_add(shared_budget / 2);
-            let os_total = crate::host::os_memory_bytes().map_or(0, |(t, _)| t);
             let budget = if asked > 0 && !uma_mode() {
                 // Fixed-tier GPU preset (`--card-budget`): honor the preset's exact ceiling
                 // up to the OS DXGI unified limit so 4/6/8/12/16 GB presets never get clamped
@@ -248,6 +249,12 @@ fn look() -> (Option<Figures>, u64) {
             (budget, effective_vram_used(raw_used, shared_budget))
         } else {
             (own_budget, own_used)
+        };
+        ctx = WatchdogContext {
+            is_uma: h.is_uma(),
+            dedicated: h.adapter_memory(),
+            shared_used,
+            os_total,
         };
         Some(Figures {
             budget: if asked == 0 { system } else { system.min(asked) },
@@ -266,9 +273,40 @@ fn look() -> (Option<Figures>, u64) {
     }
     drop(l);
     if let Some(f) = figs {
-        watchdog_tick(f);
+        watchdog_tick(f, ctx);
     }
     (figs, heaps)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WatchdogContext {
+    is_uma: bool,
+    dedicated: u64,
+    shared_used: u64,
+    os_total: u64,
+}
+
+/// Whether reducing dedicated VRAM textures (`kept_mips`, `texture_drop`) can
+/// plausibly relieve host OS RAM pressure.
+///
+/// On UMA hosts with a large BIOS carveout (>= 8 GiB) and headroom left inside
+/// dedicated `L1`, or on discrete GPUs with negligible `L0` spill, dropping
+/// VRAM textures frees 0 MB of OS RAM.
+fn gpu_textures_use_os_ram(is_uma: bool, dedicated: u64, used: u64, shared_used: u64) -> bool {
+    if is_uma {
+        dedicated < (8 << 30) || used.saturating_add(512 << 20) >= dedicated
+    } else {
+        shared_used >= (256 << 20)
+    }
+}
+
+/// Minimum free OS RAM required before stepping the safeguard stage back down.
+fn ram_recover_floor(os_total: u64) -> u64 {
+    if os_total > 0 && os_total <= (18 << 30) {
+        1536 << 20
+    } else {
+        2560 << 20
+    }
 }
 
 #[derive(Default)]
@@ -278,6 +316,7 @@ struct WatchdogState {
     stage: u8,
     last_check: Option<Instant>,
     last_action: Option<Instant>,
+    last_spare_trim: Option<Instant>,
 }
 
 impl WatchdogState {
@@ -332,7 +371,7 @@ pub(crate) fn trim_for_upscaler_switch() {
     }
 }
 
-fn watchdog_tick(f: Figures) {
+fn watchdog_tick(f: Figures, ctx: WatchdogContext) {
     if !crate::run_info::safeguards_enabled() {
         return;
     }
@@ -342,24 +381,55 @@ fn watchdog_tick(f: Figures) {
         stage: 0,
         last_check: None,
         last_action: None,
+        last_spare_trim: None,
     });
     let avail_ram = crate::host::available_physical_ram();
     let vram_over = f.budget > 0 && f.used > f.budget;
     let ram_over = avail_ram.is_some_and(|avail| avail < (1024 << 20));
+    let textures_affect_ram = gpu_textures_use_os_ram(ctx.is_uma, ctx.dedicated, f.used, ctx.shared_used);
+    let effective_over = vram_over || (ram_over && textures_affect_ram);
+    let recover_ram_ok =
+        !textures_affect_ram || avail_ram.is_none_or(|avail| avail >= ram_recover_floor(ctx.os_total));
     let can_recover = f.budget >= (23 << 29)
         && f.used.saturating_add(512 << 20) < f.target()
-        && avail_ram.is_none_or(|avail| avail >= (2560 << 20));
-    let (action, recovered) = {
+        && recover_ram_ok;
+    let now = Instant::now();
+    let (action, recovered, trim_spares) = {
         let mut st = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = st.last_check;
-        let act = st.step(Instant::now(), vram_over || ram_over);
+        let act = st.step(now, effective_over);
         let rec = if act.is_none() && st.last_check != prev {
             st.step_recovery(can_recover)
         } else {
             None
         };
-        (act, rec)
+        let do_trim = !effective_over
+            && ram_over
+            && st.last_spare_trim.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
+        if do_trim {
+            st.last_spare_trim = Some(now);
+        }
+        (act, rec, do_trim)
     };
+    if trim_spares {
+        let dropped = crate::heaps::let_go_empty_spares();
+        if dropped > 0 {
+            tracing::info!(
+                dropped,
+                avail_ram_mb = avail_ram.unwrap_or(0) >> 20,
+                used_mb = f.used >> 20,
+                dedicated_mb = ctx.dedicated >> 20,
+                "cardmem: low OS RAM while VRAM has headroom; released empty spare heaps without lowering texture detail"
+            );
+        } else {
+            tracing::debug!(
+                avail_ram_mb = avail_ram.unwrap_or(0) >> 20,
+                used_mb = f.used >> 20,
+                dedicated_mb = ctx.dedicated >> 20,
+                "cardmem: low OS RAM while VRAM has headroom; skipping texture downgrade"
+            );
+        }
+    }
     if let Some(new_stage) = recovered {
         match new_stage {
             0 => {
@@ -792,5 +862,30 @@ mod placement_budget_tests {
         assert_eq!(st.step_recovery(true), Some(1));
         assert_eq!(st.step_recovery(false), None);
         assert_eq!(st.under_streak, 0);
+    }
+
+    #[test]
+    fn gpu_textures_use_os_ram_distinguishes_carveout_headroom_and_spill() {
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        // 16 GB BIOS UMA carveout with 12 GB used: textures stay in dedicated L1.
+        assert!(!gpu_textures_use_os_ram(true, 16 * GB, 12 * GB, 0));
+        // 16 GB BIOS UMA carveout nearly full (15.6 GiB / 16,000 MiB used): affects OS RAM.
+        assert!(gpu_textures_use_os_ram(true, 16 * GB, 16_000 * MB, 0));
+        // Small UMA carveouts (BIOS Auto 512 MB or 4 GB): textures affect OS RAM.
+        assert!(gpu_textures_use_os_ram(true, 512 * MB, 256 * MB, 0));
+        assert!(gpu_textures_use_os_ram(true, 4 * GB, 2 * GB, 0));
+        // Discrete 8 GB GPU: only when shared L0 spill is significant.
+        assert!(!gpu_textures_use_os_ram(false, 8 * GB, 7 * GB, 0));
+        assert!(gpu_textures_use_os_ram(false, 8 * GB, 8 * GB, 512 * MB));
+    }
+
+    #[test]
+    fn ram_recover_floor_scales_with_os_ram_partition() {
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        assert_eq!(ram_recover_floor(16 * GB), 1536 * MB);
+        assert_eq!(ram_recover_floor(32 * GB), 2560 * MB);
+        assert_eq!(ram_recover_floor(0), 2560 * MB);
     }
 }

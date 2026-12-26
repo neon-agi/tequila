@@ -130,6 +130,11 @@ type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 struct Store {
     data: PathBuf,
     cap: u64,
+    /// Byte offset up to which `data.bin` was already present at startup
+    /// (immutable because the store is strictly append-only).
+    unbuffered_end: AtomicU64,
+    /// Whether warm records `<= unbuffered_end` may be read with `FILE_FLAG_NO_BUFFERING`.
+    use_unbuffered: AtomicBool,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
@@ -141,6 +146,8 @@ impl Store {
         Self {
             data: dir.join("data.bin"),
             cap,
+            unbuffered_end: AtomicU64::new(0),
+            use_unbuffered: AtomicBool::new(false),
             index: RwLock::new(IndexMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -282,9 +289,13 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         index.set_len(0)?;
         write_all_at(&data, &header, 0)?;
         write_all_at(&index, &header, 0)?;
+        let use_unbuf = super::unbuffered_for_disk(super::seek_penalty(&data) == Some(false));
+        store.use_unbuffered.store(use_unbuf, Release);
+        store.unbuffered_end.store(HEADER, Release);
         tracing::info!(
             dir = %dir.display(),
             emptied_mb = had >> 20,
+            unbuffered = use_unbuf,
             "dstorage store: new (another decoder, format or none before)"
         );
         return Ok(Files {
@@ -337,6 +348,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     if data_len > data_end {
         data.set_len(data_end)?;
     }
+    let use_unbuf = super::unbuffered_for_disk(super::seek_penalty(&data) == Some(false));
+    store.use_unbuffered.store(use_unbuf, Release);
+    store.unbuffered_end.store(data_end, Release);
     ENTRIES.store(map.len() as u64, Relaxed);
     DATA_END.store(data_end, Relaxed);
     tracing::info!(
@@ -344,6 +358,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         entries = map.len(),
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
+        unbuffered = use_unbuf,
         bad_records = bad,
         torn_index_bytes = index_len - index_end,
         unindexed_data_bytes = data_len - data_end,
@@ -569,9 +584,12 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     })
 }
 
-/// Per-thread reader handle and reusable scratch buffer for cache hits.
+/// Per-thread reader handles and reusable scratch/bounce buffers for cache hits.
 struct Reader {
     open: Option<(PathBuf, std::fs::File)>,
+    open_unbuffered: Option<(PathBuf, std::fs::File)>,
+    unbuffered_failed: bool,
+    bounce: super::AlignedBuf,
     scratch: Vec<u8>,
 }
 
@@ -579,6 +597,9 @@ impl Reader {
     const fn new() -> Self {
         Self {
             open: None,
+            open_unbuffered: None,
+            unbuffered_failed: false,
+            bounce: super::AlignedBuf::new(),
             scratch: Vec::new(),
         }
     }
@@ -594,6 +615,31 @@ impl Reader {
                 .map(|file| (path.to_path_buf(), file));
         }
         self.open.as_ref().map(|(_, file)| file)
+    }
+
+    fn file_for_unbuffered(&mut self, path: &Path) -> Option<&std::fs::File> {
+        if self.unbuffered_failed {
+            return None;
+        }
+        let matches = self.open_unbuffered.as_ref().is_some_and(|(p, _)| p == path);
+        if !matches {
+            match OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(super::FILE_FLAG_NO_BUFFERING)
+                .open(path)
+            {
+                Ok(file) => {
+                    self.open_unbuffered = Some((path.to_path_buf(), file));
+                }
+                Err(error) => {
+                    self.unbuffered_failed = true;
+                    tracing::debug!(%error, "dstorage store: unbuffered open failed; using buffered reads");
+                    return None;
+                }
+            }
+        }
+        self.open_unbuffered.as_ref().map(|(_, file)| file)
     }
 
     fn return_scratch(&mut self, buf: Vec<u8>) {
@@ -688,34 +734,63 @@ impl Wanted<'_> {
         }
     }
 
-    /// Reads and checks the record at `loc`, through this thread's own
-    /// handle on the data file and reusable scratch buffer.
+    /// Reads and checks the record at `loc`, preferring unbuffered reads for
+    /// warm records present at startup and buffered reads otherwise.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
         let need = loc.record_len() as usize;
-        let (mut record, read) = READER.with(|cell| {
+        let can_unbuf = store.use_unbuffered.load(Acquire)
+            && loc.offset.saturating_add(need as u64) <= store.unbuffered_end.load(Acquire);
+        let (mut record, read, used_unbuf) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
-            let Some(file) = reader.file_for(&store.data) else {
-                reader.return_scratch(record);
-                return (Vec::new(), None);
-            };
             if record.len() < need {
                 record.resize(need, 0);
             }
+            if can_unbuf && !reader.unbuffered_failed {
+                let mut bounce = std::mem::replace(&mut reader.bounce, super::AlignedBuf::new());
+                let res = reader
+                    .file_for_unbuffered(&store.data)
+                    .map(|file| super::read_unbuffered_at(file, &mut record[..need], loc.offset, &mut bounce));
+                reader.bounce = bounce;
+                match res {
+                    Some(Ok(())) => return (record, Some(true), true),
+                    Some(Err(error)) => {
+                        tracing::debug!(%error, "dstorage store: unbuffered read failed; falling back to buffered");
+                        reader.unbuffered_failed = true;
+                        reader.open_unbuffered = None;
+                    }
+                    None => {}
+                }
+            }
+            let Some(file) = reader.file_for(&store.data) else {
+                reader.return_scratch(record);
+                return (Vec::new(), None, false);
+            };
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
-            (record, Some(ok))
+            (record, Some(ok), false)
         });
         let Some(read) = read else {
             return Err(Unread::NoReader);
         };
         let start = RECORD_HEAD + loc.path_len as usize;
-        let slice = &record[..need];
-        let ok = read
-            && slice[..4] == RECORD_MAGIC.to_le_bytes()
-            && slice[4..8] == loc.path_len.to_le_bytes()
-            && slice[8..RECORD_HEAD] == self.key.0
-            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+        let check_slice = |slice: &[u8]| {
+            slice[..4] == RECORD_MAGIC.to_le_bytes()
+                && slice[4..8] == loc.path_len.to_le_bytes()
+                && slice[8..RECORD_HEAD] == self.key.0
+                && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
+                && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc
+        };
+        let mut ok = read && check_slice(&record[..need]);
+        if !ok && used_unbuf {
+            let retry_ok = READER.with(|cell| {
+                let mut reader = cell.borrow_mut();
+                let Some(file) = reader.file_for(&store.data) else {
+                    return false;
+                };
+                read_all_at(file, &mut record[..need], loc.offset).is_ok()
+            });
+            ok = retry_ok && check_slice(&record[..need]);
+        }
         if ok {
             Ok(Stored { record, start, end: need })
         } else {
@@ -942,7 +1017,12 @@ mod tests {
         let expected_index_end = files.index_end;
         let expected_data_end = files.data_end;
         drop(files);
-        READER.with(|c| c.borrow_mut().open = None);
+        READER.with(|c| {
+            let mut r = c.borrow_mut();
+            r.open = None;
+            r.open_unbuffered = None;
+            r.unbuffered_failed = false;
+        });
 
         let reloaded = Store::new(&dir.0, 64 << 20);
         let reloaded_files = load(&reloaded, &dir.0).expect("reload store");
@@ -1066,7 +1146,12 @@ mod tests {
             append_entry(&store, &mut files, &entry, &mut write_buf).expect("write");
         }
         drop(files);
-        READER.with(|c| c.borrow_mut().open = None);
+        READER.with(|c| {
+            let mut r = c.borrow_mut();
+            r.open = None;
+            r.open_unbuffered = None;
+            r.unbuffered_failed = false;
+        });
 
         let reloaded = Store::new(&dir.0, 64 << 20);
         let _files = load(&reloaded, &dir.0).expect("reload store");
@@ -1246,5 +1331,55 @@ mod tests {
         );
         run_write_bench("4K", 1000, 4 << 10);
         run_write_bench("64K", 500, 64 << 10);
+    }
+
+    #[test]
+    fn reader_uses_unbuffered_for_warm_entries_and_buffered_for_new_appends() {
+        let dir = TempDir::new("warm-unbuf");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load new store");
+        let file = fake_file("G:\\data\\warm.bin");
+
+        let warm_payload: Vec<u8> = (0..12_345usize).map(|i| ((i * 29 + 5) & 0xff) as u8).collect();
+        let e_warm = make_entry(&file, 0x1000, warm_payload.clone());
+        let mut write_buf = Vec::new();
+        append_entry(&store, &mut files, &e_warm, &mut write_buf).expect("write warm");
+        let warm_end = files.data_end;
+        drop(files);
+
+        READER.with(|c| {
+            let mut r = c.borrow_mut();
+            r.open = None;
+            r.open_unbuffered = None;
+            r.unbuffered_failed = false;
+        });
+
+        let reloaded = Store::new(&dir.0, 64 << 20);
+        let mut reloaded_files = load(&reloaded, &dir.0).expect("reload store");
+        assert_eq!(reloaded.unbuffered_end.load(Acquire), warm_end);
+
+        let w_warm = Wanted { key: e_warm.key, file: &file };
+        assert_eq!(
+            w_warm.get_from(&reloaded).expect("warm hit").bytes(),
+            warm_payload.as_slice()
+        );
+        if reloaded.use_unbuffered.load(Acquire) {
+            READER.with(|c| {
+                assert!(
+                    c.borrow().open_unbuffered.is_some(),
+                    "expected warm read to open unbuffered handle on SSD"
+                );
+            });
+        }
+
+        // Append past `unbuffered_end`; must read cleanly via buffered fallback.
+        let fresh_payload: Vec<u8> = (0..7_777usize).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+        let e_fresh = make_entry(&file, 0x5000, fresh_payload.clone());
+        append_entry(&reloaded, &mut reloaded_files, &e_fresh, &mut write_buf).expect("write fresh");
+        let w_fresh = Wanted { key: e_fresh.key, file: &file };
+        assert_eq!(
+            w_fresh.get_from(&reloaded).expect("fresh hit").bytes(),
+            fresh_payload.as_slice()
+        );
     }
 }

@@ -282,14 +282,152 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const UNBUFFERED_ALIGN: usize = 4096;
+const UNBUFFERED_CHUNK_MAX: usize = 4 << 20;
+
+/// Whether unbuffered (`FILE_FLAG_NO_BUFFERING`) SSD reads should be used.
+/// `TEQUILA_DSTORAGE_UNBUFFERED=0|1` overrides the SSD auto-detection.
+pub(self) fn unbuffered_for_disk(is_ssd: bool) -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("TEQUILA_DSTORAGE_UNBUFFERED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("0" | "off" | "false") => Some(false),
+            Some("1" | "on" | "true") => Some(true),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(is_ssd)
+}
+
+/// 4 KiB-aligned reusable bounce buffer for `FILE_FLAG_NO_BUFFERING` reads.
+pub(self) struct AlignedBuf {
+    ptr: std::ptr::NonNull<u8>,
+    cap: usize,
+}
+
+impl AlignedBuf {
+    pub(self) const fn new() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling(),
+            cap: 0,
+        }
+    }
+
+    fn ensure(&mut self, len: usize) -> &mut [u8] {
+        let rounded = len.max(UNBUFFERED_ALIGN).next_multiple_of(UNBUFFERED_ALIGN);
+        if self.cap < rounded {
+            if self.cap > 0 {
+                // SAFETY: `self.ptr` was allocated with `Layout::from_size_align(self.cap, UNBUFFERED_ALIGN)`.
+                unsafe {
+                    std::alloc::dealloc(
+                        self.ptr.as_ptr(),
+                        std::alloc::Layout::from_size_align_unchecked(self.cap, UNBUFFERED_ALIGN),
+                    );
+                }
+                self.cap = 0;
+                self.ptr = std::ptr::NonNull::dangling();
+            }
+            let layout = std::alloc::Layout::from_size_align(rounded, UNBUFFERED_ALIGN)
+                .expect("aligned bounce layout");
+            // SAFETY: `layout.size()` is non-zero and aligned to `UNBUFFERED_ALIGN`.
+            let raw = unsafe { std::alloc::alloc(layout) };
+            let Some(nn) = std::ptr::NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            self.ptr = nn;
+            self.cap = rounded;
+        }
+        // SAFETY: `self.ptr` is valid for writes of at least `rounded` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), rounded) }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.cap > UNBUFFERED_CHUNK_MAX {
+            // SAFETY: `self.ptr` was allocated with `Layout::from_size_align(self.cap, UNBUFFERED_ALIGN)`.
+            unsafe {
+                std::alloc::dealloc(
+                    self.ptr.as_ptr(),
+                    std::alloc::Layout::from_size_align_unchecked(self.cap, UNBUFFERED_ALIGN),
+                );
+            }
+            self.ptr = std::ptr::NonNull::dangling();
+            self.cap = 0;
+        }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            // SAFETY: `self.ptr` was allocated with `Layout::from_size_align(self.cap, UNBUFFERED_ALIGN)`.
+            unsafe {
+                std::alloc::dealloc(
+                    self.ptr.as_ptr(),
+                    std::alloc::Layout::from_size_align_unchecked(self.cap, UNBUFFERED_ALIGN),
+                );
+            }
+        }
+    }
+}
+
+/// Reads `out.len()` bytes starting at `at` from a `FILE_FLAG_NO_BUFFERING`
+/// handle, using `bounce` to satisfy 4 KiB offset/size/buffer alignment.
+pub(self) fn read_unbuffered_at(
+    file: &std::fs::File,
+    mut out: &mut [u8],
+    mut at: u64,
+    bounce: &mut AlignedBuf,
+) -> std::io::Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    while !out.is_empty() {
+        let aligned_off = at & !(UNBUFFERED_ALIGN as u64 - 1);
+        let lead = (at - aligned_off) as usize;
+        let want = out.len().min(UNBUFFERED_CHUNK_MAX - lead);
+        let aligned_len = (lead + want + UNBUFFERED_ALIGN - 1) & !(UNBUFFERED_ALIGN - 1);
+        let buf = bounce.ensure(aligned_len);
+        let need = lead + want;
+        let mut filled = 0usize;
+        while filled < need {
+            let n = file.seek_read(&mut buf[filled..aligned_len], aligned_off + filled as u64)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            filled += n;
+            if filled < need && (filled % UNBUFFERED_ALIGN) != 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        out[..want].copy_from_slice(&buf[lead..lead + want]);
+        out = &mut out[want..];
+        at += want as u64;
+    }
+    bounce.shrink_if_oversized();
+    Ok(())
+}
+
+thread_local! {
+    static ARCHIVE_BOUNCE: std::cell::RefCell<AlignedBuf> = const { std::cell::RefCell::new(AlignedBuf::new()) };
+}
+
 struct File {
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given
-    /// back after each read (#3951: avoids Windows kernel serialization on
-    /// a single synchronous handle on SSDs).
-    readers: Mutex<Vec<std::fs::File>>,
+    /// back after each read (avoids Windows kernel serialization on
+    /// a single synchronous handle on SSDs). Tuple flag is `is_unbuffered`.
+    readers: Mutex<Vec<(std::fs::File, bool)>>,
     /// No more handles are opened if on a spinning disk or reopen fails.
     no_readers: AtomicBool,
+    /// Whether newly reopened reader handles should use `FILE_FLAG_NO_BUFFERING`.
+    unbuffered: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -297,15 +435,17 @@ struct File {
 
 impl File {
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        let is_ssd = seeks == Some(false);
         File {
             file,
             readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(seeks != Some(false)),
+            no_readers: AtomicBool::new(!is_ssd),
+            unbuffered: AtomicBool::new(unbuffered_for_disk(is_ssd)),
             id,
         }
     }
 
-    fn reader(&self) -> Option<std::fs::File> {
+    fn reader(&self) -> Option<(std::fs::File, bool)> {
         if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
@@ -315,6 +455,26 @@ impl File {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
         const GENERIC_READ: u32 = 0x8000_0000;
+        if self.unbuffered.load(Ordering::Relaxed) {
+            // SAFETY: `file` is an open handle; the new one is ours alone.
+            let handle = unsafe {
+                ReOpenFile(
+                    self.file.as_raw_handle(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    FILE_FLAG_NO_BUFFERING,
+                )
+            };
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                // SAFETY: a handle we just opened and nobody else owns.
+                return Some((unsafe { std::fs::File::from_raw_handle(handle) }, true));
+            }
+            self.unbuffered.store(false, Ordering::Relaxed);
+            tracing::debug!(
+                error = %std::io::Error::last_os_error(),
+                "dstorage: unbuffered reopen failed; falling back to buffered"
+            );
+        }
         // SAFETY: `file` is an open handle; the new one is ours alone.
         let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -324,7 +484,7 @@ impl File {
             return None;
         }
         // SAFETY: a handle we just opened and nobody else owns.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+        Some((unsafe { std::fs::File::from_raw_handle(handle) }, false))
     }
 }
 
@@ -1284,7 +1444,38 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
-    let file = reader.as_ref().unwrap_or(&state.file);
+    if let Some((file, true)) = reader {
+        let res = ARCHIVE_BOUNCE
+            .with(|cell| read_unbuffered_at(&file, out, request.offset, &mut cell.borrow_mut()));
+        match res {
+            Ok(()) => {
+                state.readers.lock().unwrap_or_else(|e| e.into_inner()).push((file, true));
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                state.readers.lock().unwrap_or_else(|e| e.into_inner()).push((file, true));
+                return Err(END_OF_FILE);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "dstorage: unbuffered archive read failed; falling back to buffered");
+                state.unbuffered.store(false, Ordering::Relaxed);
+                drop(file);
+            }
+        }
+        // Fall through to buffered read on `&state.file`.
+        let mut done = 0;
+        return loop {
+            if done == out.len() {
+                break Ok(());
+            }
+            match state.file.seek_read(&mut out[done..], request.offset + done as u64) {
+                Ok(0) => break Err(END_OF_FILE),
+                Ok(n) => done += n,
+                Err(error) => break Err(from_win32(&error)),
+            }
+        };
+    }
+    let file = reader.as_ref().map_or(&state.file, |(f, _)| f);
     let mut done = 0;
     let read = loop {
         if done == out.len() {
@@ -1296,8 +1487,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Err(error) => break Err(from_win32(&error)),
         }
     };
-    if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    if let Some((f, is_unbuf)) = reader {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push((f, is_unbuf));
     }
     read
 }
@@ -1433,5 +1624,76 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn aligned_buf_maintains_4k_alignment_and_shrinks_outliers() {
+        let mut buf = AlignedBuf::new();
+        for size in [1usize, 17, 4096, 4097, 131_072, UNBUFFERED_CHUNK_MAX + 4096] {
+            let slice = buf.ensure(size);
+            assert_eq!(slice.as_ptr() as usize % UNBUFFERED_ALIGN, 0);
+            assert!(slice.len() >= size);
+            assert_eq!(slice.len() % UNBUFFERED_ALIGN, 0);
+        }
+        assert!(buf.cap > UNBUFFERED_CHUNK_MAX);
+        buf.shrink_if_oversized();
+        assert_eq!(buf.cap, 0);
+        let slice = buf.ensure(64);
+        assert_eq!(slice.as_ptr() as usize % UNBUFFERED_ALIGN, 0);
+        assert_eq!(buf.cap, UNBUFFERED_ALIGN);
+    }
+
+    #[test]
+    fn unbuffered_reads_handle_unaligned_eof_and_multichunk_ranges() {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("tequila-unbuf-{}-{unique}.bin", std::process::id()));
+
+        // Deliberately non-4096-aligned size > 4 MiB chunk limit.
+        let total = (5 << 20) + 123;
+        let data: Vec<u8> = (0..total)
+            .map(|i| ((i * 31 + (i >> 8) * 17 + 7) & 0xff) as u8)
+            .collect();
+        {
+            let mut f = std::fs::File::create(&path).expect("create temp file");
+            f.write_all(&data).expect("write temp data");
+            f.sync_all().expect("sync temp data");
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(&path)
+            .expect("open unbuffered");
+        let mut bounce = AlignedBuf::new();
+
+        for (off, len) in [
+            (0usize, 13usize),
+            (1, 100),
+            (4090, 30),
+            (4096, 4096),
+            (total - 250, 250),
+            (0, total),
+            (17, total - 17),
+        ] {
+            let mut out = vec![0u8; len];
+            read_unbuffered_at(&file, &mut out, off as u64, &mut bounce)
+                .unwrap_or_else(|e| panic!("read off={off} len={len}: {e}"));
+            assert_eq!(out.as_slice(), &data[off..off + len], "mismatch off={off} len={len}");
+        }
+
+        // Past-EOF read must return UnexpectedEof.
+        let mut past = vec![0u8; 64];
+        let err = read_unbuffered_at(&file, &mut past, (total - 10) as u64, &mut bounce)
+            .expect_err("expected EOF error");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }
