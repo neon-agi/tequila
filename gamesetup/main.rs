@@ -2,7 +2,7 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
 //! GameSetup.exe — Native zero-dependency pre-launch game & runtime options configurator
-//! for TEQUILA v3.4.1 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
+//! for EMU-XBOX v0.0.1 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
@@ -464,12 +464,12 @@ fn preset_from_tier(tier: hw_detect::MemoryTier) -> PresetId {
 }
 
 fn launch_nv_profile_uac(root: &Path) -> Result<(), String> {
-    let tequila_exe = root.join("runner").join("bin").join("tequila.exe");
-    if !tequila_exe.is_file() {
-        return Err(format!("tequila.exe not found at {}", tequila_exe.display()));
+    let xbox_exe = root.join("runner").join("bin").join("emu-xbox.exe");
+    if !xbox_exe.is_file() {
+        return Err(format!("emu-xbox.exe not found at {}", xbox_exe.display()));
     }
     let verb = to_wide("runas");
-    let file = to_wide(&tequila_exe.to_string_lossy());
+    let file = to_wide(&xbox_exe.to_string_lossy());
     let params = to_wide("nv-profile --mb 2048 --exe \"game_scarlett_master.exe\"");
     let rc = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), 0) };
     if rc > 32 {
@@ -571,7 +571,7 @@ fn upsert_ini_keys(path: &Path, fallback_template: Option<&Path>, updates: &[(&s
 fn find_preset_file(root: &Path, filename: &str) -> Option<PathBuf> {
     let candidates = [
         root.join("presets").join(filename),
-        root.join("tequila").join("presets").join(filename),
+        root.join("xbox").join("presets").join(filename),
         root.join("runner").join(filename),
     ];
     candidates.into_iter().find(|p| p.is_file())
@@ -2214,7 +2214,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let hinst = unsafe { GetModuleHandleW(null()) };
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.4.1 — Game Setup",
+                    hwnd, hinst, "STATIC", "EMU-XBOX v0.0.1 — Game Setup",
                     SS_NOPREFIX, 0, 16, 10, 848, 24, 0, ui.font_title,
                 );
 
@@ -2506,7 +2506,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     ),
                     Err(e) => {
                         let m = to_wide(&e);
-                        let t = to_wide("TEQUILA Game Setup");
+                        let t = to_wide("EMU-XBOX Game Setup");
                         unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
                     }
                 },
@@ -2537,7 +2537,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         }
                         Err(e) => {
                             let m = to_wide(&e);
-                            let t = to_wide("TEQUILA Game Setup Error");
+                            let t = to_wide("EMU-XBOX Game Setup Error");
                             unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
                         }
                     }
@@ -2566,7 +2566,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     let launcher = ui.root.join("launch.exe");
                     if !launcher.is_file() {
                         let m = to_wide(&format!("launch.exe was not found at:\n{}", launcher.display()));
-                        let t = to_wide("TEQUILA Game Setup");
+                        let t = to_wide("EMU-XBOX Game Setup");
                         unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
                         return 0;
                     }
@@ -2576,7 +2576,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         },
                         Err(e) => {
                             let m = to_wide(&format!("Failed to start launch.exe: {e}"));
-                            let t = to_wide("TEQUILA Game Setup Error");
+                            let t = to_wide("EMU-XBOX Game Setup Error");
                             unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
                         }
                     }
@@ -2656,7 +2656,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         });
 
         let hinst = GetModuleHandleW(null());
-        let class_name = to_wide("TEQUILA_GAMESETUP_WND");
+        let class_name = to_wide("XBOX_GAMESETUP_WND");
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -2680,7 +2680,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.4.1 — Game Setup");
+        let title = to_wide("EMU-XBOX v0.0.1 — Game Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2771,7 +2771,7 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("GameSetup.exe v3.4.1 — Pre-Launch Game & Memory Configurator for TEQUILA");
+                println!("GameSetup.exe v0.0.1 — Pre-Launch Game & Memory Configurator for EMU-XBOX");
                 println!("Run with no arguments to open the GUI.");
                 println!("CLI flags:");
                 println!("  --probe                  Print detected GPU/CPU tier & recommended preset");

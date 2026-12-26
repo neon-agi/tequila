@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository contains **only** the open-source `tequila.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository contains **only** the open-source `emu-xbox.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -8,17 +8,17 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Tequila runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
+2. **The full EMU-XBOX runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
 
 > [!WARNING]
-> **Do not run `tequila.exe` in an empty folder!**
-> Downloading *only* `tequila.exe` from GitHub Releases without the base Tequila folder structure will fail immediately with:
+> **Do not run `emu-xbox.exe` in an empty folder!**
+> Downloading *only* `emu-xbox.exe` from GitHub Releases without the base EMU-XBOX folder structure will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Always extract the base Tequila package first, then copy the enhanced `tequila.exe` into `Tequila\bin\tequila.exe` (overwriting the existing file).
+> Always extract the base EMU-XBOX package first, then copy the enhanced `emu-xbox.exe` into `EMU-XBOX\bin\emu-xbox.exe` (overwriting the existing file).
 
-Expected `Tequila\` folder layout:
+Expected `EMU-XBOX\` folder layout:
 ```text
-Tequila\
+EMU-XBOX\
 ├── configure.cmd
 ├── series-s.cmd
 ├── series-x.cmd
@@ -28,7 +28,7 @@ Tequila\
 ├── mods\                 (optional — drop .dll / .asi trainers here)
 ├── mfg\                  (optional — drop MFGUnlocker winmm.dll here)
 └── bin\
-    ├── tequila.exe          <-- replace this with the Enhanced release binary
+    ├── emu-xbox.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1
     ├── SDL3.dll
     ├── dlss\
@@ -40,29 +40,29 @@ Tequila\
 
 ## 2. Step-by-Step First Launch
 
-### Step 1 — Point Tequila to your game folder
-Double-click **`configure.cmd`** inside your `Tequila\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
+### Step 1 — Point EMU-XBOX to your game folder
+Double-click **`configure.cmd`** inside your `EMU-XBOX\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
 
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
-With the Enhanced `tequila.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Tequila\bin\tequila.exe` path):
+With the Enhanced `emu-xbox.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `EMU-XBOX\bin\emu-xbox.exe` path):
 
 - **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
-  & "C:\path\to\Tequila\bin\tequila.exe" nv-profile --mb 2048
+  & "C:\path\to\EMU-XBOX\bin\emu-xbox.exe" nv-profile --mb 2048
   ```
 - **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
   ```powershell
-  & "C:\path\to\Tequila\bin\tequila.exe" nv-profile --mb 1024
+  & "C:\path\to\EMU-XBOX\bin\emu-xbox.exe" nv-profile --mb 1024
   ```
 
-*(You can check the current setting anytime without admin rights using `& "C:\path\to\Tequila\bin\tequila.exe" nv-profile`.)*
+*(You can check the current setting anytime without admin rights using `& "C:\path\to\EMU-XBOX\bin\emu-xbox.exe" nv-profile`.)*
 
 ### Step 3 — Laptop / Dual-GPU Users: Force Dedicated GPU
-If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, Windows may route `tequila.exe` to the integrated GPU, causing **`exit -1073740791` (`WaterTarget`)** on startup:
+If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, Windows may route `emu-xbox.exe` to the integrated GPU, causing **`exit -1073740791` (`WaterTarget`)** on startup:
 1. Open **Windows Settings > System > Display > Graphics**.
-2. Click **Add desktop app** and select `Tequila\bin\tequila.exe`.
+2. Click **Add desktop app** and select `EMU-XBOX\bin\emu-xbox.exe`.
 3. Set GPU preference to **High Performance** (your dedicated RTX / Radeon GPU).
 
 ### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
@@ -76,10 +76,10 @@ If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, 
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `tequila.exe` directly — `series-s.cmd` and `series-x.cmd` set `TEQUILA_CACHE_DIR`, `TEQUILA_DATA_DIR`, `TEQUILA_DLSS_PATH`, and `TEQUILA_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> Yes! Do **not** double-click `emu-xbox.exe` directly — `series-s.cmd` and `series-x.cmd` set `XBOX_CACHE_DIR`, `XBOX_DATA_DIR`, `XBOX_DLSS_PATH`, and `XBOX_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `Tequila\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
+On first launch (or after clearing `EMU-XBOX\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
 ```text
 pipelines: every queued one is made, the title gets its input
 ```
@@ -87,13 +87,13 @@ your controller, keyboard, and mouse will immediately work!
 
 ---
 
-## 3. Updating GPU Drivers or `tequila.exe` (Clearing Shader Cache)
+## 3. Updating GPU Drivers or `emu-xbox.exe` (Clearing Shader Cache)
 
 Whenever you:
 - Update your **NVIDIA or AMD GPU driver**, OR
-- Update `tequila.exe` to a version with shader translator fixes (such as the **AMD `amdxc64` crash fix**),
+- Update `emu-xbox.exe` to a version with shader translator fixes (such as the **AMD `amdxc64` crash fix**),
 
-**delete the `Tequila\cache` folder** before launching! Old cached DXIL/pipeline blobs will otherwise continue to be loaded and can cause stutters or repeat crashes. *(Deleting `Tequila\cache` never touches your saves — saves live in `Tequila\data`.)*
+**delete the `EMU-XBOX\cache` folder** before launching! Old cached DXIL/pipeline blobs will otherwise continue to be loaded and can cause stutters or repeat crashes. *(Deleting `EMU-XBOX\cache` never touches your saves — saves live in `EMU-XBOX\data`.)*
 
 ---
 
@@ -102,9 +102,9 @@ Whenever you:
 1. **Close the game completely.**
 2. Open your source save directory:
 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
-4. Paste them directly into **`Tequila\data\7952987A\`** so the final paths are:
-   - `Tequila\data\7952987A\saves\`
-   - `Tequila\data\7952987A\storage\`
+4. Paste them directly into **`EMU-XBOX\data\7952987A\`** so the final paths are:
+   - `EMU-XBOX\data\7952987A\saves\`
+   - `EMU-XBOX\data\7952987A\storage\`
 
 > [!IMPORTANT]
-> If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Tequila\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
+> If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`EMU-XBOX\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.

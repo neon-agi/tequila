@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "3.4.1"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -11,16 +11,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-tequila-core = { path = "crates/tequila-core" }
-tequila-pe = { path = "crates/tequila-pe" }
-tequila-loader = { path = "crates/tequila-loader" }
-tequila-hle = { path = "crates/tequila-hle" }
-tequila-gpu = { path = "crates/tequila-gpu" }
-tequila-shader = { path = "crates/tequila-shader" }
-tequila-formats = { path = "crates/tequila-formats" }
-tequila-pipeline = { path = "crates/tequila-pipeline" }
-tequila-game = { path = "crates/tequila-game" }
-tequila-tracy = { path = "crates/tequila-tracy" }
+xbox-core = { path = "crates/xbox-core" }
+xbox-pe = { path = "crates/xbox-pe" }
+xbox-loader = { path = "crates/xbox-loader" }
+xbox-hle = { path = "crates/xbox-hle" }
+xbox-gpu = { path = "crates/xbox-gpu" }
+xbox-shader = { path = "crates/xbox-shader" }
+xbox-formats = { path = "crates/xbox-formats" }
+xbox-pipeline = { path = "crates/xbox-pipeline" }
+xbox-game = { path = "crates/xbox-game" }
+xbox-tracy = { path = "crates/xbox-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -41,7 +41,7 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The `tequila` binary's global allocator (MIT; Microsoft's mimalloc, ported from v1.3.0).
+# The `xbox` binary's global allocator (MIT; Microsoft's mimalloc, ported from v1.3.0).
 mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
@@ -67,18 +67,18 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `tequila-hle` and crosses into
-# `tequila-gpu`, and without this nothing is inlined over that line.
+# Across crates: every title call enters `xbox-hle` and crosses into
+# `xbox-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p tequila --features diagnostics`),
+# feature (`cargo build --profile diag -p emu-xbox --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 
 # The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p tequila --features tracy`), in its own
+# (`cargo build --profile tracy -p emu-xbox --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"

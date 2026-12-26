@@ -1,4 +1,4 @@
-# TEQUILA Automated Fresh-Game Benchmark Script
+# EMU-XBOX Automated Fresh-Game Benchmark Script
 #
 # Timing prefixes:
 #   r<secs>s  = seconds AFTER post-preload input unlocks (holding_input=false && frame>=10)

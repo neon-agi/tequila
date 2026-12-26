@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! TEQUILA-Setup.exe — Native zero-dependency Windows x64 installer for TEQUILA v3.4.1
+//! EMU-XBOX-Setup.exe — Native zero-dependency Windows x64 installer for EMU-XBOX v0.0.1
 //! (Multi-Vendor NVIDIA / AMD / Intel & Strix Halo Direct-UMA Runtime).
 //!
 //! Features:
@@ -75,7 +75,7 @@ const ES_MULTILINE: u32 = 0x0004;
 const ES_READONLY: u32 = 0x0800;
 const SS_NOPREFIX: u32 = 0x0080;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const EMBEDDED_MAGIC: &[u8; 8] = b"TQLAPKG1";
+const EMBEDDED_MAGIC: &[u8; 8] = b"EMUXPKG1";
 const EMBEDDED_FOOTER_LEN: u64 = 24;
 
 const CBS_DROPDOWNLIST: u32 = 0x0003;
@@ -357,8 +357,8 @@ fn preset_from_tier(tier: hw_detect::MemoryTier) -> PresetId {
     }
 }
 
-fn nv_profile_heap_mb(tequila_exe: &Path) -> Option<u32> {
-    let out = Command::new(tequila_exe)
+fn nv_profile_heap_mb(xbox_exe: &Path) -> Option<u32> {
+    let out = Command::new(xbox_exe)
         .args(["nv-profile", "--exe", "game_scarlett_master.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -379,19 +379,19 @@ fn nv_profile_heap_mb(tequila_exe: &Path) -> Option<u32> {
     min_mb
 }
 
-fn maybe_apply_nvidia_shader_heap(tequila_exe: &Path, log: &mut Vec<String>) {
-    if !tequila_exe.is_file() {
-        log.push("Skipped NVIDIA 2 GB shader heap profile (tequila.exe missing).".to_owned());
+fn maybe_apply_nvidia_shader_heap(xbox_exe: &Path, log: &mut Vec<String>) {
+    if !xbox_exe.is_file() {
+        log.push("Skipped NVIDIA 2 GB shader heap profile (emu-xbox.exe missing).".to_owned());
         return;
     }
-    if let Some(cur_mb) = nv_profile_heap_mb(tequila_exe)
+    if let Some(cur_mb) = nv_profile_heap_mb(xbox_exe)
         && cur_mb >= 1024
     {
         log.push(format!("NVIDIA shader heap already set to {cur_mb} MiB (>= 1024 MiB) — no UAC prompt needed."));
         return;
     }
     let verb = to_wide("runas");
-    let file = to_wide(&tequila_exe.to_string_lossy());
+    let file = to_wide(&xbox_exe.to_string_lossy());
     let params = to_wide("nv-profile --mb 2048 --exe \"game_scarlett_master.exe\"");
     let rc = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), 0) };
     if rc > 32 {
@@ -631,7 +631,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, dry_run: bool, files_copied: &mut 
 fn resolve_preset_path(source_root: &Path, filename: &str) -> Option<PathBuf> {
     let candidates = [
         source_root.join("presets").join(filename),
-        source_root.join("tequila").join("presets").join(filename),
+        source_root.join("xbox").join("presets").join(filename),
     ];
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -690,7 +690,7 @@ impl Drop for TempStageGuard {
 
 fn extract_embedded_payload(payload: EmbeddedPayload) -> Result<(TempStageGuard, PathBuf), String> {
     let exe = env::current_exe().map_err(|e| format!("Failed to locate installer executable: {e}"))?;
-    let temp_root = env::temp_dir().join(format!("tequila-setup-{}", std::process::id()));
+    let temp_root = env::temp_dir().join(format!("emu-xbox-setup-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_root);
     let stage_dir = temp_root.join("stage");
     fs::create_dir_all(&stage_dir)
@@ -713,7 +713,7 @@ fn extract_embedded_payload(payload: EmbeddedPayload) -> Result<(TempStageGuard,
                 .read(&mut buf[..to_read])
                 .map_err(|e| format!("Failed reading embedded payload: {e}"))?;
             if n == 0 {
-                return Err("Unexpected EOF while reading embedded TEQUILA payload.".to_owned());
+                return Err("Unexpected EOF while reading embedded EMU-XBOX payload.".to_owned());
             }
             dst.write_all(&buf[..n])
                 .map_err(|e| format!("Failed writing temporary payload archive: {e}"))?;
@@ -739,7 +739,7 @@ fn extract_embedded_payload(payload: EmbeddedPayload) -> Result<(TempStageGuard,
     if !status.status.success() {
         let stderr = String::from_utf8_lossy(&status.stderr);
         return Err(format!(
-            "Failed to unpack bundled TEQUILA runtime (exit {:?}): {}",
+            "Failed to unpack bundled EMU-XBOX runtime (exit {:?}): {}",
             status.status.code(),
             stderr.trim()
         ));
@@ -754,11 +754,11 @@ fn find_source_root() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    if exe_dir.join("runner").join("bin").join("tequila.exe").is_file() {
+    if exe_dir.join("runner").join("bin").join("emu-xbox.exe").is_file() {
         return exe_dir;
     }
     if let Some(parent) = exe_dir.parent() {
-        if parent.join("runner").join("bin").join("tequila.exe").is_file() {
+        if parent.join("runner").join("bin").join("emu-xbox.exe").is_file() {
             return parent.to_path_buf();
         }
     }
@@ -879,7 +879,7 @@ fn register_uninstall_entry(install_dir: &Path) {
     let gamesetup_exe = install_dir.join("GameSetup.exe");
     let launch_exe = install_dir.join("launch.exe");
     unsafe {
-        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TEQUILA");
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EMU-XBOX");
         let mut hkey: *mut c_void = null_mut();
         let mut disp: u32 = 0;
         if RegCreateKeyExW(
@@ -914,9 +914,9 @@ fn register_uninstall_entry(install_dir: &Path) {
             let bytes = val.to_le_bytes();
             let _ = RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4);
         };
-        set_sz("DisplayName", "TEQUILA v3.4.1");
-        set_sz("DisplayVersion", "3.4.1");
-        set_sz("Publisher", "TEQUILA");
+        set_sz("DisplayName", "EMU-XBOX v0.0.1");
+        set_sz("DisplayVersion", "0.0.1");
+        set_sz("Publisher", "EMU-XBOX");
         set_sz("InstallLocation", &install_dir.to_string_lossy());
         set_sz("DisplayIcon", &format!("{},0", launch_exe.display()));
         set_sz("UninstallString", &format!("\"{}\"", uninstall_exe.display()));
@@ -957,19 +957,19 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
 
     let src_launcher = effective_source.join("launch.exe");
     let src_bin = effective_source.join("runner").join("bin");
-    if !src_bin.join("tequila.exe").is_file() {
+    if !src_bin.join("emu-xbox.exe").is_file() {
         let path_str = effective_source.to_string_lossy().to_ascii_lowercase();
         if path_str.contains("\\temp\\") && path_str.contains(".zip") {
             return Err(
-                "You ran TEQUILA-Setup.exe directly from inside an unextracted ZIP archive.\n\n\
-                 Please download the standalone TEQUILA-Setup.exe installer from GitHub Releases, \
+                "You ran EMU-XBOX-Setup.exe directly from inside an unextracted ZIP archive.\n\n\
+                 Please download the standalone EMU-XBOX-Setup.exe installer from GitHub Releases, \
                  or extract all files from the ZIP before running."
                     .to_owned(),
             );
         }
         return Err(format!(
-            "TEQUILA runtime payload not found beside installer.\nExpected: {}",
-            src_bin.join("tequila.exe").display()
+            "EMU-XBOX runtime payload not found beside installer.\nExpected: {}",
+            src_bin.join("emu-xbox.exe").display()
         ));
     }
 
@@ -1041,8 +1041,8 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
     // Install presets\ folder so GameSetup.exe can switch between 6GB..16GB+ and UMA Auto presets anytime.
     let src_presets_dir = if effective_source.join("presets").is_dir() {
         Some(effective_source.join("presets"))
-    } else if effective_source.join("tequila").join("presets").is_dir() {
-        Some(effective_source.join("tequila").join("presets"))
+    } else if effective_source.join("xbox").join("presets").is_dir() {
+        Some(effective_source.join("xbox").join("presets"))
     } else {
         None
     };
@@ -1183,7 +1183,7 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
     {
         log.push(format!("Preserved existing linked game folder -> {}", existing.trim()));
     } else {
-        log.push("Note: No game folder set yet — place files in game\\ or run TEQUILA-Setup.exe again.".to_owned());
+        log.push("Note: No game folder set yet — place files in game\\ or run EMU-XBOX-Setup.exe again.".to_owned());
     }
 
     // Confirm warm cache & saves preservation.
@@ -1200,21 +1200,21 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
     let uninstall_exe = cfg.install_dir.join("uninstall.exe");
     if cfg.desktop_shortcut && !cfg.dry_run {
         if let Some(desktop) = known_folder(CSIDL_DESKTOPDIRECTORY) {
-            let lnk = desktop.join("TEQUILA.lnk");
-            create_shortcut(&lnk, &target_exe, &cfg.install_dir, "TEQUILA Launcher")?;
+            let lnk = desktop.join("EMU-XBOX.lnk");
+            create_shortcut(&lnk, &target_exe, &cfg.install_dir, "EMU-XBOX Launcher")?;
             log.push(format!("Created Desktop shortcut -> {}", lnk.display()));
         }
     }
     if cfg.start_menu_shortcut && !cfg.dry_run {
         if let Some(programs) = known_folder(CSIDL_PROGRAMS) {
-            let sm_dir = programs.join("TEQUILA");
-            let lnk = sm_dir.join("TEQUILA.lnk");
-            create_shortcut(&lnk, &target_exe, &cfg.install_dir, "TEQUILA Launcher")?;
+            let sm_dir = programs.join("EMU-XBOX");
+            let lnk = sm_dir.join("EMU-XBOX.lnk");
+            create_shortcut(&lnk, &target_exe, &cfg.install_dir, "EMU-XBOX Launcher")?;
             if gamesetup_exe.is_file() {
-                let _ = create_shortcut(&sm_dir.join("TEQUILA Game Setup.lnk"), &gamesetup_exe, &cfg.install_dir, "TEQUILA Pre-Launch Game Options");
+                let _ = create_shortcut(&sm_dir.join("EMU-XBOX Game Setup.lnk"), &gamesetup_exe, &cfg.install_dir, "EMU-XBOX Pre-Launch Game Options");
             }
             if uninstall_exe.is_file() {
-                let _ = create_shortcut(&sm_dir.join("Uninstall TEQUILA.lnk"), &uninstall_exe, &cfg.install_dir, "Uninstall TEQUILA Runtime");
+                let _ = create_shortcut(&sm_dir.join("Uninstall EMU-XBOX.lnk"), &uninstall_exe, &cfg.install_dir, "Uninstall EMU-XBOX Runtime");
             }
             log.push(format!("Created Start Menu shortcuts -> {}", sm_dir.display()));
         }
@@ -1224,7 +1224,7 @@ fn perform_install(cfg: &InstallConfig) -> Result<String, String> {
     }
 
     if cfg.apply_nv_profile && cfg.hw.gpu.vendor.is_nvidia() && !cfg.dry_run {
-        maybe_apply_nvidia_shader_heap(&dst_bin.join("tequila.exe"), &mut log);
+        maybe_apply_nvidia_shader_heap(&dst_bin.join("emu-xbox.exe"), &mut log);
     }
 
     Ok(log.join("\r\n"))
@@ -1616,7 +1616,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let default_install = if ui.source_root.join("game").join("game_scarlett_master.exe").is_file() {
                 ui.source_root.clone()
             } else {
-                PathBuf::from(r"C:\Games\TEQUILA")
+                PathBuf::from(r"C:\Games\EMU-XBOX")
             };
             let default_game = if default_install.join("game").join("game_scarlett_master.exe").is_file() {
                 default_install.join("game").to_string_lossy().into_owned()
@@ -1626,7 +1626,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.4.1 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
+                    hwnd, hinst, "STATIC", "EMU-XBOX v0.0.1 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
                     SS_NOPREFIX, 0, 18, 12, 724, 26, 0, ui.font_title,
                 );
                 let subtitle = if detect_embedded_payload().is_some() {
@@ -1715,7 +1715,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
                 // Shortcuts
                 let chk_d = make_child(
-                    hwnd, hinst, "BUTTON", "Create Desktop shortcut (TEQUILA)",
+                    hwnd, hinst, "BUTTON", "Create Desktop shortcut (EMU-XBOX)",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
                     18, 334, 250, 24, ID_CHK_DESKTOP, ui.font_regular,
                 );
@@ -1744,7 +1744,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         p.len as f64 / (1024.0 * 1024.0)
                     )
                 } else {
-                    "Ready to install TEQUILA.\r\nExisting runner\\data\\7952987A\\storage saves and runner\\cache\\ shader caches are always preserved.".to_owned()
+                    "Ready to install EMU-XBOX.\r\nExisting runner\\data\\7952987A\\storage saves and runner\\cache\\ shader caches are always preserved.".to_owned()
                 };
                 make_child(
                     hwnd, hinst, "EDIT",
@@ -1755,7 +1755,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
                 // Buttons
                 make_child(
-                    hwnd, hinst, "BUTTON", "Install TEQUILA",
+                    hwnd, hinst, "BUTTON", "Install EMU-XBOX",
                     WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
                     496, 514, 142, 34, ID_BTN_INSTALL, ui.font_bold,
                 );
@@ -1791,7 +1791,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     }
                 }
                 ID_BTN_BROWSE_INSTALL => {
-                    if let Some(p) = browse_folder(hwnd, "Select TEQUILA installation folder") {
+                    if let Some(p) = browse_folder(hwnd, "Select EMU-XBOX installation folder") {
                         set_control_text(hwnd, ID_EDIT_INSTALL, &p.to_string_lossy());
                     }
                 }
@@ -1805,7 +1805,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     let install_text = get_control_text(hwnd, ID_EDIT_INSTALL);
                     if install_text.trim().is_empty() {
                         let m = to_wide("Please choose an installation folder.");
-                        let t = to_wide("TEQUILA Setup");
+                        let t = to_wide("EMU-XBOX Setup");
                         unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
                         return 0;
                     }
@@ -1844,7 +1844,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
                     let btn = unsafe { GetDlgItem(hwnd, ID_BTN_INSTALL) };
                     unsafe { EnableWindow(btn, 0); }
-                    set_control_text(hwnd, ID_EDIT_LOG, "Extracting and installing TEQUILA runtime and presets...");
+                    set_control_text(hwnd, ID_EDIT_LOG, "Extracting and installing EMU-XBOX runtime and presets...");
                     unsafe { UpdateWindow(hwnd); }
 
                     let cfg = InstallConfig {
@@ -1898,14 +1898,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                                     SetFocus(close_btn);
                                 }
                             }
-                            let m = to_wide("TEQUILA installed successfully!\n\n• Run launch.exe (or your TEQUILA shortcut) to play.\n• Run GameSetup.exe anytime to change resolution, FSR, or GPU memory options before launching.\n• Run uninstall.exe to cleanly remove TEQUILA without touching your game files.");
-                            let t = to_wide("TEQUILA Setup Complete");
+                            let m = to_wide("EMU-XBOX installed successfully!\n\n• Run launch.exe (or your EMU-XBOX shortcut) to play.\n• Run GameSetup.exe anytime to change resolution, FSR, or GPU memory options before launching.\n• Run uninstall.exe to cleanly remove EMU-XBOX without touching your game files.");
+                            let t = to_wide("EMU-XBOX Setup Complete");
                             unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONINFORMATION); }
                         }
                         Err(err) => {
                             set_control_text(hwnd, ID_EDIT_LOG, &format!("Install failed:\r\n{err}"));
                             let m = to_wide(&err);
-                            let t = to_wide("TEQUILA Setup Error");
+                            let t = to_wide("EMU-XBOX Setup Error");
                             unsafe {
                                 MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
                                 EnableWindow(btn, 1);
@@ -1966,7 +1966,7 @@ fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
         });
 
         let hinst = GetModuleHandleW(null());
-        let class_name = to_wide("TEQUILA_SETUP_WND");
+        let class_name = to_wide("XBOX_SETUP_WND");
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -1990,7 +1990,7 @@ fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.4.1 Setup");
+        let title = to_wide("EMU-XBOX v0.0.1 Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2085,15 +2085,15 @@ fn main() {
                 }
             }
             "--version" | "-v" => {
-                println!("TEQUILA-Setup v3.4.1");
+                println!("EMU-XBOX-Setup v0.0.1");
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("TEQUILA-Setup.exe v3.4.1 — Native Windows Installer for TEQUILA");
+                println!("EMU-XBOX-Setup.exe v0.0.1 — Native Windows Installer for EMU-XBOX");
                 println!("Run with no arguments to launch the GUI wizard.");
                 println!("CLI flags:");
                 println!("  --probe                           Print detected GPU/CPU/VRAM/UMA/RAM info");
-                println!("  --install-dir <path>              Target TEQUILA install folder");
+                println!("  --install-dir <path>              Target EMU-XBOX install folder");
                 println!("  --game-dir <path>                 Optional existing game folder (zero-copy link)");
                 println!("  --preset <auto|uma-auto|6gb|8gb|8gb-quality|12gb|16gb|4k|keep>");
                 println!("  --nv-profile                      Apply NVIDIA 2 GB shader heap profile (Admin UAC)");
@@ -2111,7 +2111,7 @@ fn main() {
         i += 1;
     }
 
-    println!("TEQUILA Hardware Probe:");
+    println!("EMU-XBOX Hardware Probe:");
     println!("  {}", hw.summary_line);
     println!("  {}", hw.cpu_line);
     println!("  {}", hw.advice_line);
@@ -2150,11 +2150,11 @@ fn main() {
 
     match perform_install(&cfg) {
         Ok(summary) => {
-            println!("\nTEQUILA install succeeded:\n{summary}");
+            println!("\nEMU-XBOX install succeeded:\n{summary}");
             std::process::exit(0);
         }
         Err(err) => {
-            eprintln!("\nTEQUILA install failed:\n{err}");
+            eprintln!("\nEMU-XBOX install failed:\n{err}");
             std::process::exit(1);
         }
     }

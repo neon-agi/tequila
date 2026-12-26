@@ -1,12 +1,12 @@
-#ifndef TEQUILA_VIEW_HEAP_LAYOUT_INCLUDED
-#define TEQUILA_VIEW_HEAP_LAYOUT_INCLUDED
+#ifndef XBOX_VIEW_HEAP_LAYOUT_INCLUDED
+#define XBOX_VIEW_HEAP_LAYOUT_INCLUDED
 
 // The build supplies the descriptor count for each installed variant.
 // Match descriptor::host::title_end and its reserved single and staged regions.
-#ifndef TEQUILA_VIEW_HEAP_SIZE
-#define TEQUILA_VIEW_HEAP_SIZE 1000000u
+#ifndef XBOX_VIEW_HEAP_SIZE
+#define XBOX_VIEW_HEAP_SIZE 1000000u
 #endif
-static const uint NULL_SLOT = TEQUILA_VIEW_HEAP_SIZE - 1u;
+static const uint NULL_SLOT = XBOX_VIEW_HEAP_SIZE - 1u;
 static const uint TITLE_LIMIT = NULL_SLOT - 1u - (1u << 17u) - (1u << 18u);
 static const uint HEAP_VIEW_SLOT = TITLE_LIMIT + 1u;
 

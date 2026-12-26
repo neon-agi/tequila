@@ -1,13 +1,13 @@
 #![windows_subsystem = "windows"]
 
-//! uninstall.exe — Safe, surgical uninstaller for TEQUILA.
+//! uninstall.exe — Safe, surgical uninstaller for EMU-XBOX.
 //!
 //! Safety Guarantees:
 //! - NEVER touches `game\` or any folder containing `game_scarlett_master.exe` or `.rpf` files.
 //! - NEVER recursively deletes `<InstallDir>` (`remove_dir_all` is ONLY used on `runner\bin`,
 //!   `runner\logs`, and optionally `runner\cache` & `runner\data`).
-//! - Only deletes known TEQUILA files (`launch.exe`, `GameSetup.exe`, TEQUILA `presets\`,
-//!   `runner\`, shortcuts, and `HKCU\...\Uninstall\TEQUILA`), leaving any user or game files
+//! - Only deletes known EMU-XBOX files (`launch.exe`, `GameSetup.exe`, EMU-XBOX `presets\`,
+//!   `runner\`, shortcuts, and `HKCU\...\Uninstall\EMU-XBOX`), leaving any user or game files
 //!   inside `<InstallDir>` 100% intact.
 
 use std::collections::HashSet;
@@ -253,7 +253,7 @@ fn known_folder(csidl: i32) -> Option<PathBuf> {
 }
 
 /// Hardcoded safety guard: refuses under ALL circumstances to touch `game\`,
-/// `tequila\` source repositories, `docs\`, `dist\`, or any directory containing
+/// `xbox\` source repositories, `docs\`, `dist\`, or any directory containing
 /// `game_scarlett_master.exe` or `.rpf` archives.
 fn is_protected_path(root: &Path, target: &Path) -> bool {
     let Ok(rel) = target.strip_prefix(root) else {
@@ -264,7 +264,7 @@ fn is_protected_path(root: &Path, target: &Path) -> bool {
     }
     if let Some(Component::Normal(first)) = rel.components().next() {
         let first_lc = first.to_string_lossy().to_ascii_lowercase();
-        if matches!(first_lc.as_str(), "game" | "tequila" | "docs" | "dist" | ".git") {
+        if matches!(first_lc.as_str(), "game" | "xbox" | "docs" | "dist" | ".git") {
             return true;
         }
     }
@@ -297,18 +297,18 @@ fn remove_file_guarded(root: &Path, path: &Path, dry_run: bool, log: &mut Vec<St
     }
 }
 
-fn remove_tequila_subdir_guarded(root: &Path, dir: &Path, dry_run: bool, log: &mut Vec<String>) {
+fn remove_xbox_subdir_guarded(root: &Path, dir: &Path, dry_run: bool, log: &mut Vec<String>) {
     if is_protected_path(root, dir) {
         log.push(format!("Protected directory (skipped): {}", dir.display()));
         return;
     }
     if dir.is_dir() {
         if dry_run {
-            log.push(format!("[Dry-Run] Would remove TEQUILA folder: {}", dir.display()));
+            log.push(format!("[Dry-Run] Would remove EMU-XBOX folder: {}", dir.display()));
         } else if let Err(e) = fs::remove_dir_all(dir) {
             log.push(format!("Could not remove folder {}: {e}", dir.display()));
         } else {
-            log.push(format!("Removed TEQUILA folder: {}", dir.display()));
+            log.push(format!("Removed EMU-XBOX folder: {}", dir.display()));
         }
     }
 }
@@ -335,7 +335,7 @@ fn perform_uninstall(
     let runner_dir = root.join("runner");
     if !runner_dir.is_dir() && !root.join("launch.exe").is_file() && !root.join("GameSetup.exe").is_file() {
         return Err(format!(
-            "No TEQUILA installation was detected in:\n{}\n\nAborted to protect your files.",
+            "No EMU-XBOX installation was detected in:\n{}\n\nAborted to protect your files.",
             root.display()
         ));
     }
@@ -349,7 +349,7 @@ fn perform_uninstall(
 
     let created_docs = read_manifest_created_docs(root);
 
-    // 1. Remove known TEQUILA top-level executables (and any legacy .pdb files).
+    // 1. Remove known EMU-XBOX top-level executables (and any legacy .pdb files).
     for top_bin in [
         "launch.exe",
         "launch.pdb",
@@ -357,22 +357,22 @@ fn perform_uninstall(
         "benchmark.pdb",
         "GameSetup.exe",
         "GameSetup.pdb",
-        "TEQUILA-Setup.exe",
-        "TEQUILA-Setup.pdb",
+        "EMU-XBOX-Setup.exe",
+        "EMU-XBOX-Setup.pdb",
         "uninstall.pdb",
     ] {
         remove_file_guarded(root, &root.join(top_bin), dry_run, &mut log);
     }
 
-    // 2. Remove top-level docs ONLY if TEQUILA-Setup.exe recorded creating them.
+    // 2. Remove top-level docs ONLY if EMU-XBOX-Setup.exe recorded creating them.
     for doc in created_docs {
         remove_file_guarded(root, &root.join(&doc), dry_run, &mut log);
     }
 
-    // 3. Remove known TEQUILA preset templates in `presets\`, then remove `presets\` only if empty.
+    // 3. Remove known EMU-XBOX preset templates in `presets\`, then remove `presets\` only if empty.
     let presets_dir = root.join("presets");
     if presets_dir.is_dir() && !is_protected_path(root, &presets_dir) {
-        remove_tequila_subdir_guarded(root, &presets_dir.join("golden"), dry_run, &mut log);
+        remove_xbox_subdir_guarded(root, &presets_dir.join("golden"), dry_run, &mut log);
         for pf in KNOWN_PRESET_FILES {
             remove_file_guarded(root, &presets_dir.join(pf), dry_run, &mut log);
         }
@@ -381,11 +381,11 @@ fn perform_uninstall(
         }
     }
 
-    // 4. Remove TEQUILA `runner\` components.
+    // 4. Remove EMU-XBOX `runner\` components.
     if runner_dir.is_dir() {
-        remove_tequila_subdir_guarded(root, &runner_dir.join("bin"), dry_run, &mut log);
-        remove_tequila_subdir_guarded(root, &runner_dir.join("logs"), dry_run, &mut log);
-        remove_tequila_subdir_guarded(root, &runner_dir.join("bench"), dry_run, &mut log);
+        remove_xbox_subdir_guarded(root, &runner_dir.join("bin"), dry_run, &mut log);
+        remove_xbox_subdir_guarded(root, &runner_dir.join("logs"), dry_run, &mut log);
+        remove_xbox_subdir_guarded(root, &runner_dir.join("bench"), dry_run, &mut log);
 
         for rf in [
             "options.ini",
@@ -406,8 +406,8 @@ fn perform_uninstall(
                 log.push("Preserved warm shader cache in runner\\cache\\.".to_owned());
             }
         } else {
-            remove_tequila_subdir_guarded(root, &runner_dir.join("cache"), dry_run, &mut log);
-            remove_tequila_subdir_guarded(root, &runner_dir.join("data"), dry_run, &mut log);
+            remove_xbox_subdir_guarded(root, &runner_dir.join("cache"), dry_run, &mut log);
+            remove_xbox_subdir_guarded(root, &runner_dir.join("data"), dry_run, &mut log);
         }
 
         if !dry_run && fs::remove_dir(&runner_dir).is_ok() {
@@ -415,10 +415,10 @@ fn perform_uninstall(
         }
     }
 
-    // 5. Remove TEQUILA Desktop & Start Menu shortcuts.
+    // 5. Remove EMU-XBOX Desktop & Start Menu shortcuts.
     if !skip_shortcuts {
         if let Some(desktop) = known_folder(CSIDL_DESKTOPDIRECTORY) {
-            for lnk in ["TEQUILA.lnk", "TEQUILA Game Setup.lnk"] {
+            for lnk in ["EMU-XBOX.lnk", "EMU-XBOX Game Setup.lnk"] {
                 let p = desktop.join(lnk);
                 if p.is_file() {
                     if dry_run {
@@ -430,9 +430,9 @@ fn perform_uninstall(
             }
         }
         if let Some(programs) = known_folder(CSIDL_PROGRAMS) {
-            let sm_dir = programs.join("TEQUILA");
+            let sm_dir = programs.join("EMU-XBOX");
             if sm_dir.is_dir() {
-                for lnk in ["TEQUILA.lnk", "TEQUILA Game Setup.lnk", "Uninstall TEQUILA.lnk"] {
+                for lnk in ["EMU-XBOX.lnk", "EMU-XBOX Game Setup.lnk", "Uninstall EMU-XBOX.lnk"] {
                     let p = sm_dir.join(lnk);
                     if p.is_file() {
                         if dry_run {
@@ -450,7 +450,7 @@ fn perform_uninstall(
 
         // 6. Remove per-user Windows "Installed Apps" registry entry.
         if !dry_run {
-            let reg_key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TEQUILA");
+            let reg_key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EMU-XBOX");
             unsafe {
                 let _ = RegDeleteKeyW(HKEY_CURRENT_USER, reg_key.as_ptr());
             }
@@ -483,7 +483,7 @@ fn spawn_self_cleanup(root: &Path) {
     // If `game\` or any user file exists inside `root`, `rmdir` leaves `root` and all files intact.
     // Write a short batch script in `%TEMP%` so paths with spaces or special characters never
     // suffer `cmd.exe /C` inline quote-stripping, and self-delete the batch script (`"%~f0"`).
-    let bat_path = env::temp_dir().join(format!("tequila-uninstall-{}.cmd", std::process::id()));
+    let bat_path = env::temp_dir().join(format!("xbox-uninstall-{}.cmd", std::process::id()));
     let bat_body = format!(
         "@echo off\r\nfor /L %%i in (1,1,50) do (\r\n  if exist \"{exe}\" (\r\n    del /f /q \"{exe}\" >nul 2>nul\r\n    ping -n 1 127.0.0.1 >nul 2>nul\r\n  )\r\n)\r\nrmdir \"{dir}\" >nul 2>nul\r\ndel /f /q \"%%~f0\" >nul 2>nul\r\n",
         exe = self_exe.display(),
@@ -640,12 +640,12 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     ui.root.display()
                 )
             } else {
-                "Only TEQUILA runtime files, presets, and shortcuts will be removed. Game files and other folders are never touched.".to_owned()
+                "Only EMU-XBOX runtime files, presets, and shortcuts will be removed. Game files and other folders are never touched.".to_owned()
             };
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "TEQUILA v3.4.1 — Uninstall",
+                    hwnd, hinst, "STATIC", "EMU-XBOX v0.0.1 — Uninstall",
                     SS_NOPREFIX, 0, 18, 14, 580, 28, 0, ui.font_title,
                 );
                 make_child(
@@ -667,13 +667,13 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
                 make_child(
                     hwnd, hinst, "EDIT",
-                    "Ready to uninstall TEQUILA.\r\n• Removes launch.exe, benchmark.exe, GameSetup.exe, runner\\bin\\, runner\\bench\\, TEQUILA presets, and shortcuts.\r\n• Strictly preserves game\\ and any non-TEQUILA files in this folder.",
+                    "Ready to uninstall EMU-XBOX.\r\n• Removes launch.exe, benchmark.exe, GameSetup.exe, runner\\bin\\, runner\\bench\\, EMU-XBOX presets, and shortcuts.\r\n• Strictly preserves game\\ and any non-EMU-XBOX files in this folder.",
                     WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE,
                     18, 180, 586, 150, ID_EDIT_LOG, ui.font_regular,
                 );
 
                 make_child(
-                    hwnd, hinst, "BUTTON", "Uninstall TEQUILA",
+                    hwnd, hinst, "BUTTON", "Uninstall EMU-XBOX",
                     WS_TABSTOP | BS_DEFPUSHBUTTON, 0,
                     346, 344, 154, 34, ID_BTN_UNINSTALL, ui.font_bold,
                 );
@@ -699,17 +699,17 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     };
                     let confirm_msg = if keep_data {
                         format!(
-                            "Uninstall TEQUILA from:\n{}\n\n• Your game folder and non-TEQUILA files will NOT be touched.\n• Your saved games & shader cache will be preserved.\n\nContinue?",
+                            "Uninstall EMU-XBOX from:\n{}\n\n• Your game folder and non-EMU-XBOX files will NOT be touched.\n• Your saved games & shader cache will be preserved.\n\nContinue?",
                             ui.root.display()
                         )
                     } else {
                         format!(
-                            "Uninstall TEQUILA AND delete saved games / shader cache in runner\\ from:\n{}\n\n• Your game folder and non-TEQUILA files will NOT be touched.\n\nContinue?",
+                            "Uninstall EMU-XBOX AND delete saved games / shader cache in runner\\ from:\n{}\n\n• Your game folder and non-EMU-XBOX files will NOT be touched.\n\nContinue?",
                             ui.root.display()
                         )
                     };
                     let m = to_wide(&confirm_msg);
-                    let t = to_wide("Confirm TEQUILA Uninstall");
+                    let t = to_wide("Confirm EMU-XBOX Uninstall");
                     let ans = unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONWARNING) };
                     if ans != IDYES {
                         return 0;
@@ -721,8 +721,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     match perform_uninstall(&ui.root, keep_data, false, false) {
                         Ok((lines, self_del)) => {
                             set_control_text(hwnd, ID_EDIT_LOG, &lines.join("\r\n"));
-                            let done_m = to_wide("TEQUILA has been uninstalled cleanly.\n\nYour game files and non-TEQUILA folders were left untouched.");
-                            let done_t = to_wide("TEQUILA Uninstalled");
+                            let done_m = to_wide("EMU-XBOX has been uninstalled cleanly.\n\nYour game files and non-EMU-XBOX folders were left untouched.");
+                            let done_t = to_wide("EMU-XBOX Uninstalled");
                             unsafe {
                                 MessageBoxW(hwnd, done_m.as_ptr(), done_t.as_ptr(), MB_OK | MB_ICONINFORMATION);
                             }
@@ -736,7 +736,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         Err(e) => {
                             set_control_text(hwnd, ID_EDIT_LOG, &e);
                             let em = to_wide(&e);
-                            let et = to_wide("TEQUILA Uninstall Error");
+                            let et = to_wide("EMU-XBOX Uninstall Error");
                             unsafe {
                                 MessageBoxW(hwnd, em.as_ptr(), et.as_ptr(), MB_OK | MB_ICONERROR);
                                 EnableWindow(GetDlgItem(hwnd, ID_BTN_UNINSTALL), 1);
@@ -793,7 +793,7 @@ fn run_gui(root: PathBuf) -> i32 {
         });
 
         let hinst = GetModuleHandleW(null());
-        let class_name = to_wide("TEQUILA_UNINSTALL_WND");
+        let class_name = to_wide("XBOX_UNINSTALL_WND");
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -817,7 +817,7 @@ fn run_gui(root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("TEQUILA v3.4.1 — Uninstall");
+        let title = to_wide("EMU-XBOX v0.0.1 — Uninstall");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -884,9 +884,9 @@ fn main() {
             "--dry-run" => dry_run = true,
             "--quiet" | "--yes" | "-y" => quiet = true,
             "--help" | "-h" => {
-                println!("uninstall.exe — Safe Uninstaller for TEQUILA (never touches game\\ or non-TEQUILA files)");
+                println!("uninstall.exe — Safe Uninstaller for EMU-XBOX (never touches game\\ or non-EMU-XBOX files)");
                 println!("CLI flags:");
-                println!("  --install-dir <path>  Target TEQUILA folder (defaults to uninstall.exe's folder)");
+                println!("  --install-dir <path>  Target EMU-XBOX folder (defaults to uninstall.exe's folder)");
                 println!("  --keep-user-data      Preserve runner\\data saves & runner\\cache shaders (default)");
                 println!("  --purge-all           Also remove runner\\data and runner\\cache");
                 println!("  --dry-run             Simulate and print actions without deleting anything");

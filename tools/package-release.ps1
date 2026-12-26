@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Packages clean, zero-game-files TEQUILA release artifacts for Windows x64:
-      1. TEQUILA-<Version>-Setup.exe                (standalone self-contained installer)
-      2. TEQUILA-<Version>-portable-windows-x64.zip (extract-and-run portable archive)
-      3. TEQUILA-<Version>-SHA256SUMS.txt           (SHA-256 checksums for GitHub Releases)
+    Packages clean, zero-game-files EMU-XBOX release artifacts for Windows x64:
+      1. EMU-XBOX-<Version>-Setup.exe                (standalone self-contained installer)
+      2. EMU-XBOX-<Version>-portable-windows-x64.zip (extract-and-run portable archive)
+      3. EMU-XBOX-<Version>-SHA256SUMS.txt           (SHA-256 checksums for GitHub Releases)
 
 .DESCRIPTION
-    Stages launch.exe, benchmark.exe, GameSetup.exe, uninstall.exe and runner\bin\* (tequila.exe,
+    Stages launch.exe, benchmark.exe, GameSetup.exe, uninstall.exe and runner\bin\* (emu-xbox.exe,
     FSR, D3D12 Agility SDK, PresentMon, shader-replace, SDL3, VC runtime DLLs) from the install
     folder, plus presets\*, runner\options.ini, runner\controls.ini, runner\bindings.ini,
     runner\bench\* templates, README.md, CHANGELOG.md and LICENSE from the repo, and
@@ -15,7 +15,7 @@
 
     Layout: <RepoDir> (parent of tools\), <WorkspaceRoot>\installed (-InstallDir),
     <WorkspaceRoot>\dist (-OutDir). The installer stub (-StubExe) defaults to
-    <RepoDir>\target\installer\TEQUILA-Setup.exe, built from installer\main.rs.
+    <RepoDir>\target\installer\EMU-XBOX-Setup.exe, built from installer\main.rs.
 
 .EXAMPLE
     .\tools\package-release.ps1 -Version v3.0.0
@@ -41,7 +41,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 }
 $RunnerDir = Join-Path $InstallDir "runner"
 if ([string]::IsNullOrWhiteSpace($StubExe)) {
-    $StubExe = Join-Path $RepoDir "target\installer\TEQUILA-Setup.exe"
+    $StubExe = Join-Path $RepoDir "target\installer\EMU-XBOX-Setup.exe"
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -57,40 +57,40 @@ if ($Version -match '-dirty$') {
     throw "Version gate failed: refusing to package dirty version '$Version'. Commit and tag cleanly before packaging."
 }
 
-$PortableName = "TEQUILA-$Version-portable-windows-x64"
+$PortableName = "EMU-XBOX-$Version-portable-windows-x64"
 $StageDir = Join-Path $OutDir $PortableName
 $PortableZip = Join-Path $OutDir "$PortableName.zip"
-$StandaloneExe = Join-Path $OutDir "TEQUILA-$Version-Setup.exe"
-$ChecksumsPath = Join-Path $OutDir "TEQUILA-$Version-SHA256SUMS.txt"
+$StandaloneExe = Join-Path $OutDir "EMU-XBOX-$Version-Setup.exe"
+$ChecksumsPath = Join-Path $OutDir "EMU-XBOX-$Version-SHA256SUMS.txt"
 
 if (-not (Test-Path $StubExe)) {
     throw "Required installer stub missing: $StubExe (build installer\main.rs into it first, or pass -StubExe)"
 }
 
-# Pre-packaging binary & HUD version gate: verify tequila.exe was rebuilt on the clean tagged commit.
-$TequilaExe = Join-Path $RunnerDir "bin\tequila.exe"
-if (-not (Test-Path $TequilaExe)) {
-    throw "Required runtime binary missing: $TequilaExe"
+# Pre-packaging binary & HUD version gate: verify emu-xbox.exe was rebuilt on the clean tagged commit.
+$EmuXboxExe = Join-Path $RunnerDir "bin\emu-xbox.exe"
+if (-not (Test-Path $EmuXboxExe)) {
+    throw "Required runtime binary missing: $EmuXboxExe"
 }
-$cliVer = (& $TequilaExe --version).Trim()
-if ($LASTEXITCODE -ne 0 -or $cliVer -ne "TEQUILA $Version") {
-    throw "Version gate failed: '$TequilaExe --version' returned '$cliVer' (exit=$LASTEXITCODE), expected 'TEQUILA $Version'. Commit, tag '$Version', and rebuild tequila.exe before packaging."
+$cliVer = (& $EmuXboxExe --version).Trim()
+if ($LASTEXITCODE -ne 0 -or $cliVer -ne "EMU-XBOX $Version") {
+    throw "Version gate failed: '$EmuXboxExe --version' returned '$cliVer' (exit=$LASTEXITCODE), expected 'EMU-XBOX $Version'. Commit, tag '$Version', and rebuild emu-xbox.exe before packaging."
 }
-$exeBytes = [System.IO.File]::ReadAllBytes($TequilaExe)
+$exeBytes = [System.IO.File]::ReadAllBytes($EmuXboxExe)
 $exeText = [System.Text.Encoding]::ASCII.GetString($exeBytes)
 $dirtyHits = @([regex]::Matches($exeText, "v\d+\.\d+\.\d+-dirty") | ForEach-Object { $_.Value } | Sort-Object -Unique)
 if ($dirtyHits.Count -gt 0) {
-    throw "Version gate failed: embedded -dirty version string(s) found in tequila.exe: $($dirtyHits -join ', ')"
+    throw "Version gate failed: embedded -dirty version string(s) found in emu-xbox.exe: $($dirtyHits -join ', ')"
 }
 if ($exeText -notmatch [regex]::Escape($Version)) {
-    throw "Version gate failed: expected version '$Version' not found in tequila.exe binary strings."
+    throw "Version gate failed: expected version '$Version' not found in emu-xbox.exe binary strings."
 }
-$TargetReleaseExe = Join-Path $RepoDir "target\release\tequila.exe"
+$TargetReleaseExe = Join-Path $RepoDir "target\release\emu-xbox.exe"
 if (Test-Path $TargetReleaseExe) {
     $hTarget = (Get-FileHash -Algorithm SHA256 -Path $TargetReleaseExe).Hash
-    $hInstalled = (Get-FileHash -Algorithm SHA256 -Path $TequilaExe).Hash
+    $hInstalled = (Get-FileHash -Algorithm SHA256 -Path $EmuXboxExe).Hash
     if ($hTarget -ne $hInstalled) {
-        throw "Version gate failed: SHA-256 mismatch between target\release\tequila.exe ($hTarget) and installed copy ($hInstalled)."
+        throw "Version gate failed: SHA-256 mismatch between target\release\emu-xbox.exe ($hTarget) and installed copy ($hInstalled)."
     }
 }
 
@@ -100,7 +100,7 @@ if (Test-Path $StandaloneExe) { Remove-Item $StandaloneExe -Force }
 if (Test-Path $ChecksumsPath) { Remove-Item $ChecksumsPath -Force }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
-# 1. Top-level portable files & docs (note: no stub TEQUILA-Setup.exe inside the portable ZIP)
+# 1. Top-level portable files & docs (note: no stub EMU-XBOX-Setup.exe inside the portable ZIP)
 $topFiles = @(
     @{ Src = (Join-Path $InstallDir "launch.exe"); Dst = (Join-Path $StageDir "launch.exe") },
     @{ Src = (Join-Path $InstallDir "benchmark.exe"); Dst = (Join-Path $StageDir "benchmark.exe") },
@@ -129,7 +129,7 @@ $buildLines = Get-Content (Join-Path $RunnerDir "BUILD.txt")
 $today = (Get-Date).ToString("yyyy-MM-dd")
 $buildLines = $buildLines | ForEach-Object {
     if ($_ -match '^release: ') { "release: $Version" }
-    elseif ($_ -match '^build: TEQUILA-\S+(.*)$') { "build: TEQUILA-$Version$($Matches[1])" }
+    elseif ($_ -match '^build: EMU-XBOX-\S+(.*)$') { "build: EMU-XBOX-$Version$($Matches[1])" }
     elseif ($_ -match '^date: ') { "date: $today" }
     else { $_ }
 }
@@ -191,7 +191,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     $false
 )
 
-# 5. Build Standalone self-contained TEQUILA-<Version>-Setup.exe:
+# 5. Build Standalone self-contained EMU-XBOX-<Version>-Setup.exe:
 #    If presets\golden\default\7952987A\saves exists locally, embed it ONLY inside Setup.exe
 #    (kept strictly out of Git source and out of the portable ZIP).
 $GoldenSrc = Join-Path $RepoDir "presets\golden"
@@ -213,7 +213,7 @@ try {
         $SetupPayloadZip = $TempPayloadZip
     }
 
-    # [TEQUILA-Setup.exe stub] + [ZIP payload] + [8B magic "TQLAPKG1" | u64 offset | u64 length]
+    # [EMU-XBOX-Setup.exe stub] + [ZIP payload] + [8B magic "EMUXPKG1" | u64 offset | u64 length]
     $stubBytes = [System.IO.File]::ReadAllBytes($StubExe)
     $zipBytes = [System.IO.File]::ReadAllBytes($SetupPayloadZip)
     $payloadOffset = [uint64]$stubBytes.LongLength
@@ -223,7 +223,7 @@ try {
     try {
         $fs.Write($stubBytes, 0, $stubBytes.Length)
         $fs.Write($zipBytes, 0, $zipBytes.Length)
-        $magic = [System.Text.Encoding]::ASCII.GetBytes("TQLAPKG1")
+        $magic = [System.Text.Encoding]::ASCII.GetBytes("EMUXPKG1")
         $offBytes = [System.BitConverter]::GetBytes($payloadOffset)
         $lenBytes = [System.BitConverter]::GetBytes($payloadLen)
         $fs.Write($magic, 0, 8)

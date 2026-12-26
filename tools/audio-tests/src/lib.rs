@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 #[cfg(windows)]
-compile_error!("On Windows, run cargo test -p tequila-hle modules::audio instead");
+compile_error!("On Windows, run cargo test -p xbox-hle modules::audio instead");
 
 #[derive(Debug)]
 pub struct HleExport {
@@ -66,7 +66,7 @@ pub mod Win32 {
     }
 }
 
-#[path = "../../../crates/tequila-hle/src/modules/audio.rs"]
+#[path = "../../../crates/xbox-hle/src/modules/audio.rs"]
 mod audio;
 
 // One existing ABI test references the main workspace module path.

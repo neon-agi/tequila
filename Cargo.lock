@@ -164,6 +164,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "emu-xbox"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "mimalloc",
+ "tracing",
+ "walkdir",
+ "windows-sys",
+ "xbox-core",
+ "xbox-game",
+ "xbox-hle",
+ "xbox-loader",
+ "xbox-pe",
+ "xbox-shader",
+ "xbox-tracy",
+ "zlib-rs",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -414,148 +436,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "tequila"
-version = "3.4.1"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "mimalloc",
- "tequila-core",
- "tequila-game",
- "tequila-hle",
- "tequila-loader",
- "tequila-pe",
- "tequila-shader",
- "tequila-tracy",
- "tracing",
- "walkdir",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "tequila-core"
-version = "3.4.1"
-dependencies = [
- "anyhow",
- "thiserror",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "tequila-formats"
-version = "3.4.1"
-
-[[package]]
-name = "tequila-game"
-version = "3.4.1"
-dependencies = [
- "memchr",
- "tequila-core",
- "tequila-formats",
- "tequila-loader",
- "thiserror",
- "tracing",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "tequila-gpu"
-version = "3.4.1"
-dependencies = [
- "anyhow",
- "blake3",
- "cc",
- "tequila-core",
- "tequila-formats",
- "tequila-pipeline",
- "tequila-shader",
- "tequila-tracy",
- "tracing",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "tequila-hle"
-version = "3.4.1"
-dependencies = [
- "blake3",
- "opus-pure",
- "tequila-core",
- "tequila-formats",
- "tequila-game",
- "tequila-gpu",
- "tequila-loader",
- "tequila-pe",
- "tequila-tracy",
- "tracing",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "tequila-loader"
-version = "3.4.1"
-dependencies = [
- "anyhow",
- "blake3",
- "iced-x86",
- "tequila-core",
- "tequila-pe",
- "tequila-tracy",
- "thiserror",
- "tracing",
- "windows-sys",
-]
-
-[[package]]
-name = "tequila-pe"
-version = "3.4.1"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "tequila-pipeline"
-version = "3.4.1"
-dependencies = [
- "anyhow",
- "blake3",
- "tequila-core",
- "tequila-tracy",
- "tracing",
-]
-
-[[package]]
-name = "tequila-shader"
-version = "3.4.1"
-dependencies = [
- "blake3",
- "tequila-tracy",
- "thiserror",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "tequila-tracy"
-version = "3.4.1"
-dependencies = [
- "tracy-client",
- "tracy-client-sys",
- "windows-sys",
 ]
 
 [[package]]
@@ -889,6 +769,126 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+
+[[package]]
+name = "xbox-core"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "xbox-formats"
+version = "0.0.1"
+
+[[package]]
+name = "xbox-game"
+version = "0.0.1"
+dependencies = [
+ "memchr",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "xbox-core",
+ "xbox-formats",
+ "xbox-loader",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xbox-gpu"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "xbox-core",
+ "xbox-formats",
+ "xbox-pipeline",
+ "xbox-shader",
+ "xbox-tracy",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xbox-hle"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "opus-pure",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "xbox-core",
+ "xbox-formats",
+ "xbox-game",
+ "xbox-gpu",
+ "xbox-loader",
+ "xbox-pe",
+ "xbox-tracy",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xbox-loader"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "xbox-core",
+ "xbox-pe",
+ "xbox-tracy",
+]
+
+[[package]]
+name = "xbox-pe"
+version = "0.0.1"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "xbox-pipeline"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tracing",
+ "xbox-core",
+ "xbox-tracy",
+]
+
+[[package]]
+name = "xbox-shader"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "xbox-tracy",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xbox-tracy"
+version = "0.0.1"
+dependencies = [
+ "tracy-client",
+ "tracy-client-sys",
+ "windows-sys",
+]
 
 [[package]]
 name = "zlib-rs"

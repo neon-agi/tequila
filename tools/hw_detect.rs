@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 //! Shared zero-dependency multi-vendor GPU + CPU hardware detection and
-//! lossless per-series auto-tuning engine for TEQUILA v3.0.1.
+//! lossless per-series auto-tuning engine for EMU-XBOX v3.0.1.
 //!
 //! Included by `launcher/main.rs`, `gamesetup/main.rs`, and `installer/main.rs`
 //! via `#[path = "../tools/hw_detect.rs"] mod hw_detect;`.

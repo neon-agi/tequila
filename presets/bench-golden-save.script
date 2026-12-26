@@ -1,4 +1,4 @@
-# TEQUILA Golden Save Benchmark Script (Full 5-minute / 300 s run)
+# EMU-XBOX Golden Save Benchmark Script (Full 5-minute / 300 s run)
 #
 # Use with:
 #   benchmark.exe --save-golden default          (freezes current runner\data\ saves once)

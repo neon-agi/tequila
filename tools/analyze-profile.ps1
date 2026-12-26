@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-  Summarises a TEQUILA play.log (ideally from `launch.exe --profile`) and, optionally, a
+  Summarises a EMU-XBOX play.log (ideally from `launch.exe --profile`) and, optionally, a
   PresentMon CSV capture of the same session.
 
 .DESCRIPTION
   - Splits the run by upscaler mode (F10 switches are followed) and by the matched
     draw-count buckets used in the benchmark docs (<3k, 3k-5.5k, 5.5k-7.5k, 7.5k-10k, 10k+).
   - Per bucket: fps, median / p99 frame time, frame-to-frame jitter, CPU "preparing" ms.
-  - With --profile (TEQUILA_CARD_TIMES=1): GPU graphics / compute queue ms per frame and the
+  - With --profile (XBOX_CARD_TIMES=1): GPU graphics / compute queue ms per frame and the
     heaviest GPU kinds (passes, shader programs, layer work) averaged over the bucket.
   - When two or more upscaler modes share a bucket: compares each GPU kind across modes and
     tags it "fixed" (cost tied to the OUTPUT resolution: FSR upscale, post, UI, present) or
@@ -17,7 +17,7 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\analyze-profile.ps1
-  powershell -ExecutionPolicy Bypass -File tools\analyze-profile.ps1 -PresentMon D:\caps\pmcap-tequila.exe.csv -Out D:\bench\run.md
+  powershell -ExecutionPolicy Bypass -File tools\analyze-profile.ps1 -PresentMon D:\caps\pmcap-emu-xbox.exe.csv -Out D:\bench\run.md
 #>
 [CmdletBinding()]
 param(
@@ -136,7 +136,7 @@ foreach ($l in $raw) {
         }
         $windows.Add($w); continue
     }
-    if ($l -like "*the card's time by what ran (TEQUILA_CARD_TIMES)*" -and $windows.Count -gt 0) {
+    if ($l -like "*the card's time by what ran (XBOX_CARD_TIMES)*" -and $windows.Count -gt 0) {
         $profileSeen = $true
         $w = $windows[$windows.Count - 1]
         $m = $reCard.Match($l)
@@ -167,7 +167,7 @@ foreach ($l in $raw) {
 }
 
 $world = @($windows | Where-Object { $_.Draws -ge $MinDraws })
-Say "# TEQUILA profile summary"
+Say "# EMU-XBOX profile summary"
 Say ""
 if ($runId) {
     $tagPart = if ($runTag) { " ($runTag)" } else { '' }
@@ -260,7 +260,7 @@ if ($PresentMon) {
     $cols = $csv[0].PSObject.Properties.Name
     function Col([string[]]$cands) { foreach ($c in $cands) { if ($cols -contains $c) { return $c } }; return $null }
     $cApp = Col @('Application', 'ProcessName')
-    if ($cApp) { $csv = @($csv | Where-Object { $_.$cApp -like 'tequila*' -or $_.$cApp -like 'game_scarlett*' }) }
+    if ($cApp) { $csv = @($csv | Where-Object { $_.$cApp -like 'emu-xbox*' -or $_.$cApp -like 'game_scarlett*' }) }
     $cFt = Col @('MsBetweenPresents', 'FrameTime', 'MsBetweenAppStart')
     $cGb = Col @('MsGPUBusy', 'GPUBusy', 'MsGPUActive')
     $cGw = Col @('MsGPUWait', 'GPUWait')

@@ -1,0 +1,46 @@
+[package]
+name = "emu-xbox"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xbox-core.workspace = true
+xbox-pe.workspace = true
+xbox-loader.workspace = true
+xbox-hle.workspace = true
+xbox-shader = { workspace = true, features = ["host"] }
+xbox-game.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+zlib-rs.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+xbox-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "xbox-core/diagnostics",
+    "xbox-hle/diagnostics",
+    "xbox-loader/diagnostics",
+    "xbox-shader/diagnostics",
+]
+# A Tracy profiler client (`xbox-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["xbox-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`xbox-gpu` `aftermath.rs`, `XBOX_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["xbox-hle/aftermath"]
+
+[lints]
+workspace = true

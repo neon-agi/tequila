@@ -1,5 +1,5 @@
 [package]
-name = "tequila-audio-tests"
+name = "xbox-audio-tests"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-tequila-formats = { path = "../../crates/tequila-formats" }
+xbox-formats = { path = "../../crates/xbox-formats" }
 tracing = "0.1.44"
 
 [features]

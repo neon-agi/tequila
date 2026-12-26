@@ -1,10 +1,10 @@
 //! Shared VRAM, RAM, resolution, upscaler, and runtime safeguard rules engine
-//! for TEQUILA.
+//! for EMU-XBOX.
 //!
 //! Pure `std` with zero external dependencies so it compiles cleanly into:
-//! - `tequila-gpu` / `tequila.exe` (startup clamp + live watchdog + F10 menu)
+//! - `xbox-gpu` / `emu-xbox.exe` (startup clamp + live watchdog + F10 menu)
 //! - `launch.exe` (portable/source first-run auto-config + launch clamp)
-//! - `GameSetup.exe` & `TEQUILA-Setup.exe` (interactive 3-dropdown preset UI)
+//! - `GameSetup.exe` & `EMU-XBOX-Setup.exe` (interactive 3-dropdown preset UI)
 //! - `benchmark.exe` (`--4k` / `4K Output Test` profile)
 
 #![allow(dead_code)]
@@ -246,7 +246,7 @@ impl ResolutionTier {
     }
 }
 
-/// Hardware capabilities snapshot shared across all TEQUILA binaries.
+/// Hardware capabilities snapshot shared across all EMU-XBOX binaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HardwareCaps {
     pub is_uma: bool,
@@ -501,7 +501,7 @@ pub fn is_resolution_allowed(
     res <= max_resolution_for(vram, total_uma)
 }
 
-/// Startup request passed by `tequila.exe` or `launch.exe` to `clamp_runtime_request`.
+/// Startup request passed by `emu-xbox.exe` or `launch.exe` to `clamp_runtime_request`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeRequest {
     pub console_series_s: bool,
