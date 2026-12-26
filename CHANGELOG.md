@@ -36,7 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added & Fixed
 - **Intel Arc & Wave32 GPU Stability (`host.rs`, `draw.rs`, `rt.rs`, `tequila-shader`):**
-  - Propagated `prior_gpu_writes` across split `list_cut` parts (`TEQUILA_PART_WRITES`) so cross-part resource barriers are preserved on Intel Arc GPUs (addresses [#3](https://github.com/neon-agi/neon-tequila/issues/3) & [#4](https://github.com/neon-agi/neon-tequila/issues/4)).
+  - Propagated `prior_gpu_writes` across split `list_cut` parts (`TEQUILA_PART_WRITES`) so cross-part resource barriers are preserved on Intel Arc GPUs (addresses [#3](https://github.com/neon-agi/emu-x/issues/3) & [#4](https://github.com/neon-agi/emu-x/issues/4)).
   - Added all-thread in-flight command-list breadcrumb marker resolution (`try_snapshot_inflight_notes` / `resolve_breadcrumb_markers`) and automatic 1-session post-crash DRED arming (`dred-next-run.txt`, cleared on clean exit).
   - Added Wave32/Intel shader lowering passes while keeping AMD RDNA native fast lowering intact: Intel bitcast `med3` select, 64-bit typed `image_atomic_umax` ROV/CAS fallback (`TEQUILA_TYPED_ATOMIC64_FALLBACK`), `s_waitcnt_vscnt null, 0` workgroup barrier preservation (`TEQUILA_STORE_WAITS`), Wave32 cross-half barrier synthesis (`TEQUILA_HALVES_MEET`), Wave32 shared-memory light-mask accumulation (`TEQUILA_LIGHT_WORDS_SHARED`), nested-loop `fold_limits` guard (`TEQUILA_LOOP_LIMIT_NESTS`), and uniform control-flow barrier hoisting (`TEQUILA_EVEN_WAITS`).
   - Kept lossless Series X ray tracing enabled on `>= 8 GB` Intel Arc GPUs.
@@ -102,11 +102,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Added `FSR 4 INT8` HUD badge formatting (trimming redundant vendor suffixes so `F8` stays crisp) and benchmark report provider detection.
 
 ### Fixed
-- **Wave32 GPU Daytime Overexposure (`93cbd0fbe56c13e3.compute.views`, closes [#2](https://github.com/neon-agi/neon-tequila/issues/2)):**
+- **Wave32 GPU Daytime Overexposure (`93cbd0fbe56c13e3.compute.views`, closes [#2](https://github.com/neon-agi/emu-x/issues/2)):**
   - Added `min-wave-lanes 64` to `shaders/replace/93cbd0fbe56c13e3.compute.views` so Wave32 GPUs (NVIDIA RTX / Intel Arc) skip the `[WaveSize(64)]` override cleanly instead of hitting `0x80070057` and dropping the bloom/exposure downsample pass.
   - Added automated `[WaveSize(64)]` `.views` regression guards in both `shader_replace` unit tests and `tools/package-release.ps1`.
   - Added runtime `E_INVALIDARG` fallback in compute PSO creation (`pipeline/host.rs`) that retries with the translated DXIL shader if a replaced compute shader is ever refused.
-- **`WaitForSingleObject` Failure Handling (`crates/tequila-gpu/src/host.rs`, closes [#1](https://github.com/neon-agi/neon-tequila/issues/1)):**
+- **`WaitForSingleObject` Failure Handling (`crates/tequila-gpu/src/host.rs`, closes [#1](https://github.com/neon-agi/emu-x/issues/1)):**
   - Added `poll_event()` distinguishing `WAIT_OBJECT_0` (signaled), `WAIT_TIMEOUT`, and `WAIT_FAILED`/unexpected statuses (capturing `GetLastError()` immediately before logging).
   - Updated `wait_card` and `wait_long` (release and diagnostics builds) and all 4 callers (`card_back`, `relay_fetch`, `level_read_back`, `relay`) to return/handle wait errors, restore `working` state, and verify fence completion values before reading back GPU memory. Added unit tests covering invalid handles and real Win32 events.
 

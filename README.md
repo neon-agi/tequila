@@ -4,7 +4,7 @@
 
 > **Disclaimer:** this repository, its installer and its releases contain **no third-party application files, code or copyrighted assets**. You must supply your own legally obtained files. TEQUILA is an independent open-source project (`GPL-3.0-or-later`).
 
-**[⬇ Download v3.4.1](https://github.com/neon-agi/neon-tequila/releases)**: standalone installer (**`TEQUILA-v3.4.1-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.4.1-portable-windows-x64.zip`**).
+**[⬇ Download v3.4.1](https://github.com/neon-agi/emu-x/releases)**: standalone installer (**`TEQUILA-v3.4.1-Setup.exe`**) or portable ZIP (**`TEQUILA-v3.4.1-portable-windows-x64.zip`**).
 
 **Contents:** [Quick start](#quick-start) · [Supported hardware](#supported-hardware) · [Benchmarks](#benchmarks) · [Automated benchmarking](#automated-benchmarking) · [Hotkeys & configuration](#hotkeys--configuration)
 
@@ -26,7 +26,7 @@
 | **Drivers** | AMD Adrenalin **26.11+**, current NVIDIA Game Ready, or current Intel Arc driver |
 
 **Installer (recommended):**
-1. Download and run **`TEQUILA-v3.4.1-Setup.exe`** from [Releases](https://github.com/neon-agi/neon-tequila/releases).
+1. Download and run **`TEQUILA-v3.4.1-Setup.exe`** from [Releases](https://github.com/neon-agi/emu-x/releases).
 2. It detects your GPU/CPU, links your game folder without copying (`runner\game_dir.txt`), preserves existing saves and warm shader caches on upgrades, and offers the optional NVIDIA 2 GB Shader Heap Profile.
 3. Launch via **`launch.exe`** (or **Save & Launch** in `GameSetup.exe`).
 
