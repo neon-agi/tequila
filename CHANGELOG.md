@@ -2,6 +2,19 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v3.4.1 — TEQUILA] - 2026-12-26
+
+> **Note:** Zero shader-cache invalidation — existing compiled shader and pipeline caches from `v3.3.0` and `v3.4.0` remain valid.
+
+### Added & Fixed
+- **Unbuffered SSD Reads for Streaming & Decoded Asset Cache (`crates/tequila-hle/src/modules/dstorage.rs`, `crates/tequila-hle/src/modules/dstorage/store.rs`):**
+  - Added 4 KiB-aligned `FILE_FLAG_NO_BUFFERING` reads (`AlignedBuf` reusable 4 MiB chunked bounce buffer) for SSD archive reader handles and immutable warm `dstorage` store records (with automatic buffered fallback for newly appended records, HDDs, or unsupported volumes; overridable via `TEQUILA_DSTORAGE_UNBUFFERED=0|1`).
+  - Eliminates multi-gigabyte Windows active System File Cache bloat during long sessions, preserving ~2.5–3 GB of free OS RAM.
+- **Dedicated-VRAM Watchdog & Recovery Tuning (`crates/tequila-gpu/src/cardmem.rs`, `crates/tequila-gpu/src/shadow.rs`):**
+  - Stopped the live memory watchdog from downgrading `kept_mips` and `texture_drop` (`-1/-2 mip`) on low OS RAM when VRAM textures reside strictly inside dedicated VRAM with headroom (e.g., >= 8 GiB UMA carveouts or discrete GPUs with negligible `L0` spill); trims empty spare heaps instead.
+  - Lowered the OS RAM safeguard recovery floor from `2,560 MiB` to `1,536 MiB` on `<= 18 GiB` OS RAM partitions.
+  - Added host OS RAM (`os ram <avail> MB free of <total> MB`) to the periodic `memory:` log line in `shadow.rs`.
+
 ## [v3.4.0 — TEQUILA] - 2026-12-25
 
 > **Note:** Zero shader-cache invalidation — existing compiled shader and pipeline caches from `v3.3.0` remain valid.
