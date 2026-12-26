@@ -2276,6 +2276,10 @@ struct MockOsState {
 #[cfg(all(windows, test))]
 static MOCK_OS: Mutex<Option<MockOsState>> = Mutex::new(None);
 
+#[cfg(windows)]
+#[path = "mouse/rawthread.rs"]
+mod rawthread;
+
 #[cfg(all(windows, test))]
 fn with_mock_os<R>(f: impl FnOnce(&mut MockOsState) -> R) -> Option<R> {
     let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2291,12 +2295,16 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     }) {
         return hook.map_or(default_ok, |f| f(hwnd as usize));
     }
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+    let (flags, target) = match rawthread::sink() {
+        Some(sink) => (RIDEV_INPUTSINK, sink),
+        None => (0, hwnd),
+    };
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
         usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
-        dwFlags: 0,
-        hwndTarget: hwnd,
+        dwFlags: flags,
+        hwndTarget: target,
     };
     unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
@@ -2651,6 +2659,11 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if message == rawthread::NUDGE {
+        rawthread::nudged();
+        return handle_window_message(hwnd, wm::WM_INPUT, 0, 0);
+    }
+
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
@@ -2951,24 +2964,35 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
-            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
-                if deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
-                }
-                // The direct camera's share (XBOX_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
+            if lparam != 0 {
+                take_raw_motion(lparam);
             }
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn takes_motion() -> bool {
+    mnk_enabled()
+}
+
+#[cfg(windows)]
+fn take_raw_motion(lparam: isize) {
+    if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+        if dx != 0 || dy != 0 {
+            crate::vehicle::note_mouse_motion();
+        }
+        if deliberate_motion(dx, dy) {
+            super::note_input(super::LastInput::KeyboardMouse);
+        }
+        // The direct camera's share (XBOX_MOUSE_CAMERA=direct; nothing otherwise).
+        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+            crate::mousehook::add_motion(dx, dy);
+        }
     }
 }
 

@@ -974,6 +974,7 @@ pub(crate) fn pipeline(
     };
     let created = Instant::now();
     let pso = {
+        let _compile_permit = crate::compilemem::begin(name).ok_or_else(crate::memguard::refusal)?;
         let _igc = IgcPermit::acquire();
         let _call = call("make", name);
         invoke_create(name, kind_name, "make", || create(None))?

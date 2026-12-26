@@ -868,7 +868,7 @@ mod tests {
         assert!(parse("[xbox-settings]\nversion = 2\n").is_err());
         assert!(parse("[xbox-settings]\nformat = something-else\nversion = 1\n").is_err());
         assert!(parse("[xbox-settings]\nversion = x\n").is_err());
-        assert!(parse("\u{feff}[EMU-XBOX-SETTINGS]\nVersion = 1\n").is_ok());
+        assert!(parse("\u{feff}[XBOX-SETTINGS]\nVersion = 1\n").is_ok());
         assert!(parse("[xbox-settings]\nversion = 1 ; ours\n").is_ok());
     }
 

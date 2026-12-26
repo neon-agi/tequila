@@ -503,6 +503,7 @@ struct Mips {
     /// By the address of their bytes.
     buffers: BTreeMap<usize, Buffer>,
     store: Store,
+    compaction: Compaction,
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
@@ -1715,7 +1716,7 @@ impl Store {
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let asked = f.free_asked();
         if asked == 0 {
             return;
         }
@@ -1731,6 +1732,37 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        let s = self.by_name.remove(&name)?;
+        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.going.push_back((crate::host::started(), frame, s.bytes));
+        add(DROPPED, 1);
+        add(DROPPED_BYTES, s.bytes);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        Some(s.bytes)
+    }
+
+    fn drop_from(&mut self, frame: u64, heaps: &[u64]) {
+        let there: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| self.by_name.get(name).is_some_and(|s| heaps.contains(&s.hosted.heap())))
+            .map(|(&since, _)| since)
+            .collect();
+        for since in there {
+            if let Some(name) = self.kept.remove(&since) {
+                self.dropped(frame, name);
+            }
+        }
+    }
+
+    fn leave_kept(&self, heaps: &mut Vec<u64>) {
+        let with: BTreeSet<u64> =
+            self.kept.values().filter_map(|name| self.by_name.get(name)).map(|s| s.hosted.heap()).collect();
+        heaps.retain(|heap| !with.contains(heap));
+    }
+
+    fn dropped(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1883,10 +1915,224 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// [`Compaction::next`] after the last pass, read without locking.
+static NEXT_PASS: AtomicU64 = AtomicU64::new(0);
+
+fn ops_wait() -> bool {
+    !OPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+fn pass_now(frame: u64, next: u64, over: bool, waiting: impl FnOnce() -> bool) -> bool {
+    frame >= next && (over || frame >= next.saturating_add(PUT_OFF_FRAMES) || !waiting())
+}
+
+const SPARSE_MILLI: u64 = 300;
+const SPARSE_HEAPS: usize = 32;
+const SLACK_HEAPS: u64 = 3;
+const MOVE_TEXTURES: usize = 16;
+const MOVE_BYTES: u64 = 16 << 20;
+const MOVE_TIME: std::time::Duration = std::time::Duration::from_millis(1);
+const MOVE_REFUSED: usize = 4;
+const PASS_FRAMES: u64 = 4;
+const IDLE_FRAMES: u64 = 120;
+const PUT_OFF_FRAMES: u64 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Packing {
+    No,
+    Early,
+    Full,
+}
+
+fn packing(f: Option<crate::cardmem::Figures>) -> Packing {
+    match f {
+        Some(f) if f.used > f.target() => Packing::Full,
+        Some(f) if f.free_asked() > 0 => Packing::Early,
+        _ => Packing::No,
+    }
+}
+
+#[derive(Default)]
+struct Compaction {
+    next: u64,
+    behind: usize,
+}
+
+struct Moving {
+    rank: usize,
+    hosted: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<u64>,
+}
+
+fn plain_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels) * slices)
+}
+
+fn movable(r: &Record, hosted: &Hosted) -> bool {
+    r.changes.is_empty()
+        && hosted.settled()
+        && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent && l.moved_from.is_none())
+}
+
+fn movables(m: &Mips, sparse: &[u64]) -> Vec<Moving> {
+    let mut by: HashMap<*const Hosted, Option<Moving>> = HashMap::new();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        let heap = hosted.heap();
+        if heap == 0 {
+            continue;
+        }
+        let Some(rank) = sparse.iter().position(|&h| h == heap) else { continue };
+        let entry = by.entry(Arc::as_ptr(hosted)).or_insert_with(|| {
+            Some(Moving { rank, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+        });
+        match entry {
+            Some(g) if movable(r, hosted) && g.name == r.shown_name => g.handles.push(handle_of(index as u32, slot.generation)),
+            _ => *entry = None,
+        }
+    }
+    let mut all: Vec<Moving> = by
+        .into_values()
+        .flatten()
+        .filter(|g| match g.name {
+            Some(name) => m
+                .store
+                .by_name
+                .get(&name)
+                .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+            None => g.handles.len() == 1,
+        })
+        .collect();
+    all.sort_unstable_by_key(|g| (g.rank, g.handles[0]));
+    all
+}
+
+fn compact(m: &mut Mips) {
+    let frame = crate::frame::current();
+    if frame < m.compaction.next {
+        return;
+    }
+    m.compaction.next = frame + PASS_FRAMES;
+    let packing = packing(crate::cardmem::figures());
+    if packing == Packing::No {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+    m.compaction.next = frame + IDLE_FRAMES;
+    if heaps.saturating_sub(taken) < SLACK_HEAPS * crate::texheap::block_bytes(host) {
+        return;
+    }
+    let Some((mut sparse, room)) = crate::texheap::sparse(SPARSE_MILLI, SPARSE_HEAPS) else { return };
+    if packing == Packing::Early {
+        m.store.leave_kept(&mut sparse);
+    }
+    if room == 0 || sparse.is_empty() {
+        return;
+    }
+    let _zone = xbox_tracy::zone!("mips: compact sparse heaps");
+    if packing == Packing::Full {
+        m.store.drop_from(frame, &sparse);
+    }
+    let mut order = movables(m, &sparse);
+    if order.is_empty() {
+        return;
+    }
+    let start = m.compaction.behind % order.len();
+    order.rotate_left(start);
+    let began = std::time::Instant::now();
+    let (mut moved, mut bytes, mut refused) = (0, 0, 0);
+    for g in &order {
+        if moved >= MOVE_TEXTURES || bytes >= MOVE_BYTES || refused >= MOVE_REFUSED || began.elapsed() >= MOVE_TIME {
+            break;
+        }
+        let Some((old, count)) = g.hosted.made().zip(plain_subresources(g.hosted.desc())) else { continue };
+        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            refused += 1;
+            continue;
+        };
+        show_moved(m, g, g.hosted.moved(texture, size), count, exchange);
+        moved += 1;
+        bytes += size;
+    }
+    m.compaction.behind = if refused > 0 { start + refused } else { 0 };
+    if moved > 0 {
+        if packing == Packing::Early && !m.store.kept.is_empty() {
+            m.store.going.push_back((crate::host::started(), frame, bytes));
+        }
+        m.compaction.next = frame + PASS_FRAMES;
+        crate::cardmem::add(crate::cardmem::MOVED, moved as u64);
+        crate::cardmem::add(crate::cardmem::MOVED_BYTES, bytes);
+    }
+}
+
+fn show_moved(
+    m: &mut Mips,
+    g: &Moving,
+    new: Arc<Hosted>,
+    count: u32,
+    mut show: impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
+) {
+    let mut ops =
+        vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
+    for &handle in &g.handles {
+        let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+        let Some((first, shape, old)) = r.shown.take() else { continue };
+        show(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+        r.shown = Some((first, shape, new.clone()));
+        if let Some(l) = r.loaded.as_mut() {
+            l.moved_from = Some(old);
+        }
+    }
+    if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name)) {
+        s.hosted = new;
+    }
+}
+
+/// The store's look at the card's memory once per frame, plus sparse-heap
+/// compaction when due (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static LOOKED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    let trim = LOOKED.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame;
+    let pass = crate::perf_flags::compact_textures() && {
+        let (used, budget) = crate::cardmem::pressure_figures();
+        pass_now(frame, NEXT_PASS.load(Relaxed), budget > 0 && used > budget, || ops_wait() || crate::texevents::uploads_wait())
+    };
+    if !trim && !pass {
+        return;
+    }
+    with_mips(|m| {
+        if trim {
+            m.store.trim();
+        }
+        if pass {
+            compact(m);
+            NEXT_PASS.store(m.compaction.next, Relaxed);
+        }
+    });
 }
 
 /// Diagnostics builds with `XBOX_KEPT_CHECK=1` (read once): a change
@@ -1970,6 +2216,7 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    moved_from: Option<Arc<Hosted>>,
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2029,7 +2276,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false, moved_from: None })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -2318,6 +2565,7 @@ pub(crate) fn sent(handle: u64) {
             && let Some(l) = r.loaded.as_mut()
         {
             l.unsent = None;
+            l.moved_from = None;
             l.sent = true;
         }
     });
@@ -2384,7 +2632,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 add(IMAGES_UPLOAD, 1);
                 Some(Got::Image(plan.image(bytes)))
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
+            None if l.sent => Some(Got::Card(l.moved_from.clone().unwrap_or(hosted), plan)),
             None => {
                 premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
                 None

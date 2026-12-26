@@ -140,12 +140,12 @@ pub unsafe fn detour(
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
         VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
-        pages[index].1 = used + SLOT;
-        original.store(copy, Ordering::Release);
 
         if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Err(DetourError::Protect(target));
         }
+        pages[index].1 = used + SLOT;
+        original.store(copy, Ordering::Release);
         let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
         // The jump, and traps over what is left of the last instruction.
         entry[0] = 0xE9;
@@ -335,37 +335,40 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if stub.is_empty() || need > PAGE {
         return Err(DetourError::Length(stub.len()));
     }
-    let at = {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + need <= PAGE;
-        let index = match pages.iter().position(serves) {
-            Some(index) => index,
-            None => {
-                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
-                pages.push((page as usize, 0));
-                pages.len() - 1
-            }
-        };
-        let (page, used) = pages[index];
-        // SAFETY: our page, executable whenever code in it can run.
-        unsafe {
-            let mut was = 0u32;
-            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
-                return Err(DetourError::Protect(page));
-            }
-            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
-            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + need <= PAGE;
+    let index = match pages.iter().position(serves) {
+        Some(index) => index,
+        None => {
+            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+            pages.push((page as usize, 0));
+            pages.len() - 1
         }
-        pages[index].1 = used + need;
-        page + used
     };
+    let (page, used) = pages[index];
+    let at = page + used;
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    // SAFETY: our page, executable whenever code in it can run.
+    unsafe {
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), at as *mut u8, stub.len());
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, stub.len());
+    }
     let mut new = vec![0x90u8; old.len()];
     new[0] = 0xE8;
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
-    unsafe { patch(target, old, &new) }
+    unsafe { patch(target, old, &new) }?;
+    pages[index].1 = used + need;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -10,11 +10,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -167,12 +168,117 @@ impl Port {
     }
 }
 
+struct TimerEntry {
+    deadline: Instant,
+    seq: u64,
+    fire: Box<dyn FnOnce() + Send>,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        (self.deadline, self.seq) == (other.deadline, other.seq)
+    }
+}
+impl Eq for TimerEntry {}
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.deadline, self.seq).cmp(&(other.deadline, other.seq))
+    }
+}
+
+struct TimerWheel {
+    state: Mutex<(BinaryHeap<Reverse<TimerEntry>>, u64)>,
+    wake: Condvar,
+    started: AtomicBool,
+}
+
+static TIMERS: TimerWheel = TimerWheel {
+    state: Mutex::new((BinaryHeap::new(), 0)),
+    wake: Condvar::new(),
+    started: AtomicBool::new(false),
+};
+
+impl TimerWheel {
+    fn start(&'static self) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("xbox-xasync-timer".into())
+            .spawn(move || self.run())
+            .expect("spawn xbox-xasync-timer");
+    }
+
+    fn push(&'static self, deadline: Instant, fire: Box<dyn FnOnce() + Send>) {
+        self.start();
+        let mut st = lock(&self.state);
+        let seq = st.1;
+        st.1 = st.1.wrapping_add(1);
+        let earlier = st
+            .0
+            .peek()
+            .is_none_or(|Reverse(top)| (deadline, seq) < (top.deadline, top.seq));
+        st.0.push(Reverse(TimerEntry { deadline, seq, fire }));
+        if earlier {
+            self.wake.notify_one();
+        }
+    }
+
+    fn run(&self) {
+        let mut st = lock(&self.state);
+        loop {
+            let Some(Reverse(top)) = st.0.peek() else {
+                st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if top.deadline > now {
+                let wait = top.deadline - now;
+                let (g, _) = self
+                    .wake
+                    .wait_timeout(st, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = g;
+                continue;
+            }
+            let Reverse(entry) = st.0.pop().unwrap();
+            drop(st);
+            // Offload execution to a worker so blocking title callbacks never
+            // stall other delayed timers.
+            POOL.submit_closure(entry.fire);
+            st = lock(&self.state);
+        }
+    }
+}
+
+fn schedule_delayed(queue: Arc<Queue>, port: u32, delay_ms: u32, task: Task) {
+    let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
+    TIMERS.push(
+        deadline,
+        Box::new(move || {
+            if !queue.deliver(port, task) {
+                task.run(true);
+            }
+        }),
+    );
+}
+
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
 /// new one starts whenever more tasks wait than workers idle, so a callback
 /// that blocks on another never starves it. Workers stay for reuse.
+enum WorkItem {
+    Task(Task),
+    Closure(Box<dyn FnOnce() + Send>),
+}
+
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
+    /// Queued items and the number of idle workers.
+    state: Mutex<(VecDeque<WorkItem>, usize)>,
     ready: Condvar,
 }
 
@@ -183,8 +289,16 @@ static POOL: Pool = Pool {
 
 impl Pool {
     fn submit(&'static self, task: Task) {
+        self.push_item(WorkItem::Task(task));
+    }
+
+    fn submit_closure(&'static self, f: Box<dyn FnOnce() + Send>) {
+        self.push_item(WorkItem::Closure(f));
+    }
+
+    fn push_item(&'static self, item: WorkItem) {
         let mut state = lock(&self.state);
-        state.0.push_back(task);
+        state.0.push_back(item);
         if state.0.len() > state.1 {
             std::thread::spawn(move || {
                 xbox_tracy::thread_name("xasync: worker");
@@ -204,13 +318,39 @@ impl Pool {
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 state.1 -= 1;
             }
-            let task = state.0.pop_front();
+            let item = state.0.pop_front();
             drop(state);
-            if let Some(task) = task {
-                task.run(false);
+            match item {
+                Some(WorkItem::Task(task)) => task.run(false),
+                Some(WorkItem::Closure(f)) => f(),
+                None => {}
             }
             state = lock(&self.state);
         }
+    }
+}
+
+#[cfg(test)]
+mod timer_wheel_tests {
+    use super::*;
+
+    #[test]
+    fn timer_wheel_orders_deadlines_ascending() {
+        let now = Instant::now();
+        let mut heap: BinaryHeap<Reverse<TimerEntry>> = BinaryHeap::new();
+        let log = Arc::new(Mutex::new(Vec::<u32>::new()));
+        for (ms, id) in [(50, 3u32), (10, 1), (30, 2)] {
+            let log = log.clone();
+            heap.push(Reverse(TimerEntry {
+                deadline: now + Duration::from_millis(ms),
+                seq: id as u64,
+                fire: Box::new(move || lock(&log).push(id)),
+            }));
+        }
+        while let Some(Reverse(e)) = heap.pop() {
+            (e.fire)();
+        }
+        assert_eq!(*lock(&log), vec![1, 2, 3]);
     }
 }
 
@@ -243,15 +383,7 @@ impl Queue {
                 return E_ABORT;
             }
         } else {
-            let queue = self.clone();
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                if !queue.deliver(port, task) {
-                    task.run(true);
-                }
-            });
+            schedule_delayed(self.clone(), port, delay_ms, task);
         }
         S_OK
     }

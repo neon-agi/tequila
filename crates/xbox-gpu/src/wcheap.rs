@@ -192,7 +192,7 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
 }
 
 /// Why a candidate of the creation under way is not taken (diagnostics).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Left {
     /// A ring member of a ring whose members are not taken.
@@ -271,12 +271,13 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         None
     };
     CREATING.with(|cell| cell.set(Some(c)));
+    if left == Some(Left::Overlap) {
+        OVERLAP_LEFT.fetch_add(1, Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(why) = left {
         counts::add(counts::LEFT + why as usize, 1);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = left;
     if let Some(object) = object {
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
         return Registered::Uploaded(object);
@@ -536,6 +537,14 @@ static TAKEN_RING_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Creations over a taken buffer whose release was not seen, since the
 /// start (must be 0): [`created`] gives the old one back.
 static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
+/// Taken-eligible buffers left mirrored because they overlapped an existing
+/// allocation (counted in every build).
+static OVERLAP_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative `(overlap_left, stale_takes)` counters for release telemetry.
+pub(crate) fn health_counts() -> (u64, u64) {
+    (OVERLAP_LEFT.load(Relaxed), STALE_TAKES.load(Relaxed))
+}
 
 /// Another title buffer was still registered over a buffer being taken,
 /// and was let go (`crate::shadow::register`); `copy`: it had a host copy.

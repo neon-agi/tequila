@@ -300,9 +300,13 @@ pub(crate) struct Module {
     fast_fp: bool,
     allow_fmad_contract: bool,
     strict_outputs: Vec<u32>,
+    no_helper_lanes: bool,
 }
 
 impl Module {
+    pub(crate) fn set_no_helper_lanes(&mut self, none: bool) {
+        self.no_helper_lanes = none;
+    }
     pub(crate) fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
     }

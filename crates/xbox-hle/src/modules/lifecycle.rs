@@ -647,6 +647,7 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     xbox_gpu::pipeline::save_pipeline_cache();
+    super::dstorage::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

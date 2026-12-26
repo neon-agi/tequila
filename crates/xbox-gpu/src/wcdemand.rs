@@ -61,6 +61,11 @@ const DECOMMIT_NS: usize = 7;
 /// Frames presented when [`figures`] last took the per-frame counts.
 static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// Total commit calls the host refused (`COUNTS[3]`), non-destructive.
+pub(crate) fn refused_commits() -> u64 {
+    COUNTS[3].load(Relaxed)
+}
+
 /// The detours on the allocator's entries are in place for the allocator
 /// object at `allocator`: from now on the heap's reservation is not
 /// committed. Call before the title runs.

@@ -59,6 +59,23 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn xbox_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn xbox_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn xbox_d3d12ma_heap_of(texture: *mut c_void) -> u64;
+    fn xbox_d3d12ma_sparse(
+        heaps: *mut c_void,
+        most: u64,
+        sparse: *mut u64,
+        cap: u64,
+        count: *mut u64,
+        free: *mut u64,
+    );
+    fn xbox_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -196,4 +213,122 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         xbox_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// The heap `texture` sits in if it belongs to a compactable pool; else `0`.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
+    // SAFETY: live resource; shim only reads private data and returns an opaque pointer value.
+    unsafe { xbox_d3d12ma_heap_of(texture.as_raw()) }
+}
+
+/// Compactable heaps filled at most `most_milli` / 1000 (up to `cap`), plus total free bytes
+/// across fuller heaps in those pools.
+pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut found = vec![0u64; cap];
+    let (mut count, mut free) = (0u64, 0u64);
+    // SAFETY: live allocator and sized buffers.
+    unsafe {
+        xbox_d3d12ma_sparse(
+            allocator.0,
+            most_milli,
+            found.as_mut_ptr(),
+            cap as u64,
+            &mut count,
+            &mut free,
+        );
+    }
+    found.truncate(count as usize);
+    Some((found, free))
+}
+
+/// Places a copy of `old`'s texture description in a fuller existing heap without growing pools.
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut texture, mut bytes) = (std::ptr::null_mut(), 0u64);
+    // SAFETY: live allocator, device, and source texture; out pointers are valid.
+    let hr = unsafe {
+        xbox_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            old.as_raw(),
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST.0,
+            &mut texture,
+            &mut bytes,
+        )
+    };
+    if hr.is_err() || texture.is_null() {
+        return None;
+    }
+    // SAFETY: fresh COM reference returned by `CreatePlacedResource`.
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+
+    #[test]
+    fn a_nearly_empty_heaps_textures_move_to_the_fuller_one() {
+        // SAFETY: plain DXGI/WARP device creation and allocator calls.
+        let warp: IDXGIAdapter =
+            unsafe { CreateDXGIFactory1::<IDXGIFactory4>().expect("factory").EnumWarpAdapter() }.expect("WARP");
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device) }.expect("device");
+        let device = device.expect("device");
+        let mut heaps = std::ptr::null_mut();
+        unsafe { xbox_d3d12ma_create(device.as_raw(), warp.as_raw(), BLOCK, &mut heaps) }.ok().expect("heaps");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let state = D3D12_RESOURCE_STATE_COPY_DEST.0;
+        let place = || {
+            let (mut t, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+            unsafe {
+                xbox_d3d12ma_texture(heaps, device.as_raw(), &desc, state, 1, &mut t, &mut bytes, &mut how, &mut saved)
+                    .ok()
+                    .expect("placed");
+                (ID3D12Resource::from_raw(t), bytes)
+            }
+        };
+        let relocate = |old: &ID3D12Resource| {
+            let (mut t, mut bytes) = (std::ptr::null_mut(), 0);
+            unsafe {
+                let made = xbox_d3d12ma_relocate(heaps, device.as_raw(), old.as_raw(), state, &mut t, &mut bytes);
+                made.is_ok().then(|| (ID3D12Resource::from_raw(t), bytes))
+            }
+        };
+        let sparse = || {
+            let (mut found, mut count, mut free) = ([0u64; 4], 0, 0);
+            unsafe { xbox_d3d12ma_sparse(heaps, 300, found.as_mut_ptr(), 4, &mut count, &mut free) };
+            (found[..count as usize].to_vec(), free)
+        };
+        let (first, each) = place();
+        let fits = (BLOCK / each) as usize;
+        let mut full = vec![first];
+        full.extend((1..fits).map(|_| place().0));
+        let few: Vec<ID3D12Resource> = (0..fits / 4).map(|_| place().0).collect();
+        let (dense, thin) = (heap_of(&full[0]), heap_of(&few[0]));
+        assert!(dense != 0 && thin != 0 && dense != thin);
+        assert_eq!(sparse(), (vec![], 0));
+        assert!(relocate(&few[0]).is_none());
+        full.truncate(fits - few.len());
+        assert_eq!(sparse(), (vec![thin], each * few.len() as u64));
+        let moved: Vec<_> = few.iter().map(|t| relocate(t).expect("room")).collect();
+        assert!(moved.iter().all(|(t, bytes)| heap_of(t) == dense && *bytes == each));
+        assert!(relocate(&full[0]).is_none());
+        drop(few);
+        assert_eq!(sparse(), (vec![], 0));
+    }
 }

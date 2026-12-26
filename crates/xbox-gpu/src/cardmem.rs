@@ -85,7 +85,8 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
-        | Pool::AliasPool => Class::Required,
+        | Pool::AliasPool
+        | Pool::DescriptorHeaps => Class::Required,
     }
 }
 
@@ -197,6 +198,17 @@ impl Figures {
         }
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    pub(crate) fn free_asked(&self) -> u64 {
+        self.used.saturating_add(self.reserve()).saturating_sub(self.target())
+    }
+}
+
+static NEAR_USED: AtomicU64 = AtomicU64::new(0);
+static NEAR_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pressure_figures() -> (u64, u64) {
+    (NEAR_USED.load(Relaxed), NEAR_BUDGET.load(Relaxed))
 }
 
 /// The least margin between the budget and the target.
@@ -268,6 +280,13 @@ fn look() -> (Option<Figures>, u64) {
     add(LOOKS, 1);
     let figs = l.figures;
     let heaps = l.heaps;
+    if let Some(f) = figs {
+        NEAR_USED.store(f.used, Relaxed);
+        NEAR_BUDGET.store(f.budget, Relaxed);
+    } else {
+        NEAR_USED.store(0, Relaxed);
+        NEAR_BUDGET.store(0, Relaxed);
+    }
     if figs.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
@@ -413,13 +432,16 @@ fn watchdog_tick(f: Figures, ctx: WatchdogContext) {
     };
     if trim_spares {
         let dropped = crate::heaps::let_go_empty_spares();
-        if dropped > 0 {
+        let (slabs_freed, slab_bytes) = crate::directslab::trim();
+        if dropped > 0 || slabs_freed > 0 {
             tracing::info!(
                 dropped,
+                slabs_freed,
+                slab_mb = slab_bytes >> 20,
                 avail_ram_mb = avail_ram.unwrap_or(0) >> 20,
                 used_mb = f.used >> 20,
                 dedicated_mb = ctx.dedicated >> 20,
-                "cardmem: low OS RAM while VRAM has headroom; released empty spare heaps without lowering texture detail"
+                "cardmem: low OS RAM while VRAM has headroom; released empty spare heaps/slabs without lowering texture detail"
             );
         } else {
             tracing::debug!(
@@ -720,7 +742,10 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Textures moved out of nearly empty heaps (`crate::mips::compact`), and their bytes.
+pub(crate) const MOVED: usize = 9;
+pub(crate) const MOVED_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 

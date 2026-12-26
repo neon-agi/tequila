@@ -130,14 +130,17 @@ pub use lower::{
     host_typed_atomic64_fallback, host_uses_wave32, intel_median_bits,
     light_words_shared_enabled, loop_limit_nests_enabled, loop_tails_enabled, set_host_amd,
     set_host_intel, set_host_max_wave, set_host_nvidia, set_host_rdna2,
-    set_host_typed_atomic64_fallback, store_waits_enabled, uniform_first_lane_enabled,
+    set_host_typed_atomic64_fallback, store_waits_enabled, uniform_first_lane_enabled, with_rooted,
 };
 pub use shader::even_waits_enabled;
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, LIST_LEAD, MEMORY_FAULTS, MEMORY_PAGES,
+    ROOT_CBV_SPACE, ROOTED_CBV, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE,
+    SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE,
+    USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, WHOLE_LIST, heap_view_slot, set_view_heap_limit,
+    set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -287,8 +290,77 @@ fn parse_loop_fold(value: Option<&str>) -> LoopFold {
 /// Part of the translation: the shader cache keys on it (`xbox-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("XBOX_SHADER_OPT").ok().as_deref()))
+    let all = *PASSES.get_or_init(|| {
+        let asked = parse_shader_opt(std::env::var("XBOX_SHADER_OPT").ok().as_deref());
+        let asked = if opt_more_on(std::env::var("XBOX_OPT_MORE").ok().as_deref()) {
+            asked | bitcode::opt::MORE
+        } else {
+            asked
+        };
+        if guarded_selects_on(std::env::var("XBOX_GUARDED_SELECTS").ok().as_deref()) {
+            asked | bitcode::opt::GUARDS_EXACT
+        } else {
+            asked
+        }
+    });
+    if OPT_MORE_HELD.contains(&by_hash::current_hash()) {
+        all & !(bitcode::opt::MORE | bitcode::opt::GUARDS_EXACT)
+    } else {
+        all
+    }
+}
+
+/// Programs left on the default optimisation passes (avoiding compiler faults or block
+/// artefacts reported with the extra passes on them).
+const OPT_MORE_HELD: [u64; 2] = [0xf0c9_1b4d_2578_f5bf, 0xc1ee_e35d_bc50_a9ef];
+
+fn on_by_default(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// `XBOX_OPT_MORE` (on unless `0` or `off`): adds `bitcode::opt::MORE`.
+fn opt_more_on(value: Option<&str>) -> bool {
+    on_by_default(value)
+}
+
+/// `XBOX_GUARDED_SELECTS` (on unless `0` or `off`): adds `bitcode::opt::GUARDS_EXACT`.
+fn guarded_selects_on(value: Option<&str>) -> bool {
+    on_by_default(value)
+}
+
+/// `XBOX_OPT_WAVE_FOLD` (off by default on AMD when `uniform_first_lane` is active):
+/// controls folding `waveReadLaneFirst(u) -> u` in `opt::more::lanes`.
+pub(crate) fn opt_wave_fold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XBOX_OPT_WAVE_FOLD").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// `XBOX_LOOP_ALIKE` (on unless `0` or `off`): tracks wave-uniform values across loops
+/// that some lanes leave or skip part of (`opt::more::lanes`).
+pub(crate) fn loop_alike() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("XBOX_LOOP_ALIKE").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override for `shader_opt()` in unit tests.
+    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -313,6 +385,7 @@ pub fn defer_pixel_discards() -> bool {
 pub(crate) const FAST_FP: u32 = 512;
 
 const ALL_SHADER_OPT: u32 = bitcode::opt::ALL | FAST_FP;
+const DEFAULT_SHADER_OPT: u32 = bitcode::opt::DEFAULT | FAST_FP;
 
 /// `XBOX_AMD_FAST_FP`: whether AMD RDNA 3/3.5 emits strict-safe FMF (`0x19`,
 /// stripping `nnan`/`ninf` so indirect lighting never gets black NaN blocks).
@@ -345,11 +418,42 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(ALL_SHADER_OPT, |n| n & ALL_SHADER_OPT)
+    parsed.map_or(DEFAULT_SHADER_OPT, |n| n & ALL_SHADER_OPT)
 }
 
 /// `XBOX_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
+/// `XBOX_ROOT_CONSTANTS` (on on NVIDIA; `1` on any, `0` on none): constant views read most
+/// from fixed table places are bound as root constant buffers ([`HostShader::rooted`]).
+/// Part of the translation: keyed in [`crate::SWITCHES`].
+pub fn rooted_constants() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("XBOX_ROOT_CONSTANTS").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    });
+    asked.unwrap_or_else(host_nvidia)
+}
+
+static NO_LISTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Disables root-list binding ([`rooted_lists`]) in this process regardless of environment.
+pub fn set_no_root_lists() {
+    NO_LISTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `XBOX_ROOT_LISTS` (on unless `0`), with [`rooted_constants`]: table lists read at fixed
+/// places are bound as root constant buffers too ([`WHOLE_LIST`]).
+/// Part of the translation: keyed in [`crate::SWITCHES`].
+pub fn rooted_lists() -> bool {
+    if NO_LISTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XBOX_ROOT_LISTS").map_or(true, |v| v.trim() != "0"))
+}
+
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -433,6 +537,10 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Constant views (or whole lists, [`WHOLE_LIST`]) read from fixed places in the
+    /// title's tables, bound as root constant buffers `b<ROOTED_CBV + k>` in
+    /// [`ROOT_CBV_SPACE`].
+    pub rooted: Vec<(u8, u32)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -440,6 +548,13 @@ pub struct HostShader {
 pub const EVERY_ENTRY: u32 = u32::MAX;
 
 impl HostShader {
+    /// Dwords the shader's root signature needs: user-data root constants, root descriptors,
+    /// and rooted constant buffers ([`Self::rooted`]).
+    pub fn root_dwords(&self) -> u32 {
+        let views = self.root_cbvs.len() + self.root_srvs.len() + self.root_uavs.len();
+        self.user_data_dwords() + 2 * views as u32
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
@@ -547,6 +662,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        rooted: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -824,16 +940,30 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = xbox_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    let rooted = lower::rooting() && !by_hash::reads_lists(by_hash::hash(c));
+    let emitted = || {
+        ir::with_gone(by_hash::stripped_gone(c), || {
+            match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
             }
-            r => r,
+        })
+    };
+    let with_root = || lower::with_rooted(rooted, emitted);
+    match with_root() {
+        Ok(shader)
+            if !shader.rooted.is_empty()
+                && shader.root_dwords() > lower::root_room(native.stage) =>
+        {
+            lower::with_rooted(false, emitted)
         }
-    })
+        Err(_) if rooted => lower::with_rooted(false, emitted),
+        r => r,
+    }
 }
 
 /// [`emit`]: the forms tried.
@@ -1405,6 +1535,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        rooted: l.rooted,
     };
     Ok((shader, wave_size))
 }

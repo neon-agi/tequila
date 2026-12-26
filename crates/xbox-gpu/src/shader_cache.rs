@@ -136,16 +136,56 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| xbox_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    let rooted = rooted(container);
+    let translate = |c: &[u8]| {
+        xbox_shader::emit::with_rooted(rooted, || xbox_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(
+        container,
+        if rooted { "shader-rooted.dxil" } else { "shader.dxil" },
+        translate,
+    )
+}
+
+thread_local! {
+    /// See [`unrooted`].
+    static UNROOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with translations reading tables' constants through their lists
+/// rather than root constant buffers (`HostShader::rooted`).
+pub(crate) fn unrooted<R>(f: impl FnOnce() -> R) -> R {
+    let before = UNROOTED.replace(true);
+    let out = f();
+    UNROOTED.set(before);
+    out
+}
+
+fn rooted(container: &[u8]) -> bool {
+    xbox_shader::emit::rooted_constants()
+        && !UNROOTED.get()
+        && !crate::shader_replace::replaces(container)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`xbox_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| xbox_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    let rooted = rooted(container);
+    let translate = |c: &[u8]| {
+        xbox_shader::emit::with_rooted(rooted, || xbox_shader::emit::translate_quad_masked(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(
+        container,
+        if rooted {
+            "shader-quad-mask-rooted.dxil"
+        } else {
+            "shader-quad-mask.dxil"
+        },
+        translate,
+    )
 }
 
 fn translation(
@@ -246,7 +286,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -357,6 +397,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.rooted.len() as u32);
+    for &(slot, entry) in &s.rooted {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
     out
 }
 
@@ -442,6 +487,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut rooted = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        rooted.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -457,6 +507,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        rooted,
     })
 }
 
@@ -534,6 +585,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            rooted: Vec::new(),
         }
     };
 

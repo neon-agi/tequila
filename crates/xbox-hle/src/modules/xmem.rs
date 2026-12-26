@@ -10,18 +10,19 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, DiscardVirtualMemory, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc,
+    VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -36,6 +37,91 @@ const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of live (allocated and not yet freed) physical pages owned by the title.
+static LIVE_PHYSICAL_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of freed `MEM_MAPPED` physical pages discarded back to the OS working set.
+static DISCARDED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn discard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("XBOX_XMEM_DISCARD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn legacy_working_set() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("XBOX_XMEM_LEGACY_WS").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+fn mark_bit(bits: &[AtomicU64], idx: usize) {
+    if let Some(word) = bits.get(idx / 64) {
+        word.fetch_or(1u64 << (idx % 64), Ordering::Release);
+    }
+}
+
+fn test_bit(bits: &[AtomicU64], idx: usize) -> bool {
+    bits.get(idx / 64)
+        .is_some_and(|w| (w.load(Ordering::Acquire) >> (idx % 64)) & 1 != 0)
+}
+
+/// Discards physical RAM backing a committed `MEM_MAPPED` view range without
+/// invalidating the virtual mapping or clearing `Section` commit bits.
+/// (`VirtualFree(..., MEM_DECOMMIT)` is invalid on `MEM_MAPPED` views.)
+fn discard_mapped_pages(addr: usize, len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: `addr..addr+len` is a live, committed, freed `MEM_MAPPED` view
+    // that no remaining view references, about to be unmapped.
+    let done = unsafe { DiscardVirtualMemory(addr as *mut c_void, len) } == 0
+        || !unsafe { VirtualAlloc(addr as *const c_void, len, MEM_RESET, PAGE_NOACCESS) }.is_null();
+    if done {
+        let total = DISCARDED_BYTES.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+        if total == len as u64 || (total >> 26) != ((total - len as u64) >> 26) {
+            tracing::info!(
+                discarded_mb = total >> 20,
+                chunk_kb = len >> 10,
+                "xmem: discarded freed MEM_MAPPED physical pages"
+            );
+        }
+        len as u64
+    } else {
+        0
+    }
+}
+
+fn compute_working_set(
+    gpu_optimal: usize,
+    standard: usize,
+    transferred: usize,
+    live_physical: u64,
+    process_commit: usize,
+    use_legacy: bool,
+) -> WorkingSet {
+    let title_limit = (gpu_optimal + standard).saturating_sub(transferred);
+    let title_used = if use_legacy {
+        process_commit
+    } else {
+        (live_physical.min(usize::MAX as u64) as usize).min(title_limit)
+    };
+    let physical_pages = (live_physical / 4096).min(u32::MAX as u64) as u32;
+    WorkingSet {
+        title_limit,
+        title_used,
+        physical_pages,
+        gpu_optimal_limit: gpu_optimal,
+        ..Default::default()
+    }
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -491,10 +577,18 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
+/// Then its bytes, which of its places hold a page, whether it is the
 /// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// committed when it is mapped, and which of its pages have been freed by
+/// `XMemFreePhysicalPages` (safe to discard when their last view unmaps).
+struct Section(
+    HANDLE,
+    Box<[AtomicU64]>,
+    usize,
+    Mutex<Places>,
+    bool,
+    Box<[AtomicU64]>,
+);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -826,8 +920,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         "XMemAllocatePhysicalPages: allocated"
     );
     // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let words = n.div_ceil(64);
+    let committed = (0..words)
+        .map(|_| AtomicU64::new(if whole { u64::MAX } else { 0 }))
+        .collect();
+    let freed = (0..words).map(|_| AtomicU64::new(0)).collect();
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, freed));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -837,6 +935,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    LIVE_PHYSICAL_BYTES.fetch_add(size as u64, Ordering::Relaxed);
     1
 }
 
@@ -850,10 +949,22 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    let mut freed_count = 0u64;
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) }) {
+            freed_count += 1;
+            if let Some(idx) = page.place {
+                mark_bit(&page.section.5, idx);
+            }
+        }
+    }
+    if freed_count > 0 {
+        let bytes = freed_count * PAGE as u64;
+        let _ = LIVE_PHYSICAL_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(bytes))
+        });
     }
     1
 }
@@ -868,42 +979,50 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
-    let mut physical = physical();
-    // Pages already shown where the title maps them are left as they are.
-    // Each change of mapping takes whole views away and maps them again,
-    // and under Wine each of those holds the lock over the process's memory
-    // map across wineserver requests, which every write-watch asking and
-    // protection change of ours waits for. Pages that stay where they are
-    // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
-        // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
-            xbox_gpu::mapping_note(3, n as u64);
-            return address;
+    // Lock order: wait on `xbox_gpu::title_memory_remapping` with `PHYSICAL`
+    // released so concurrent readers/mapping calls never deadlock behind a
+    // waiter. Re-acquire `PHYSICAL` and widen the waited range if a racing
+    // mapping call expanded `[from, to)`.
+    let wanted_range = |phys: &Physical| {
+        let (from, to) = reach(phys, base, n * PAGE);
+        if pages.is_null() {
+            (from, to)
+        } else {
+            joins(phys, from, to)
         }
-    }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`xbox_gpu::title_memory_remapping`); reads of other
-    // bytes go on.
-    //
-    // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let _changing = xbox_gpu::title_memory_remapping(from, to - from);
+    };
+    let (mut wait_from, mut wait_to) = {
+        let phys = physical();
+        if !pages.is_null() && n > 0 {
+            // SAFETY: the title passes `n` page numbers.
+            let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+            if shown_already(&phys, base, wanted) {
+                xbox_gpu::mapping_note(3, n as u64);
+                return address;
+            }
+        }
+        wanted_range(&phys)
+    };
+    let (_changing, mut physical) = loop {
+        let changing = xbox_gpu::title_memory_remapping(wait_from, wait_to - wait_from);
+        let phys = physical();
+        if !pages.is_null() && n > 0 {
+            // SAFETY: the title passes `n` page numbers.
+            let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+            if shown_already(&phys, base, wanted) {
+                xbox_gpu::mapping_note(3, n as u64);
+                return address;
+            }
+        }
+        let (from, to) = wanted_range(&phys);
+        if from >= wait_from && to <= wait_to {
+            break (changing, phys);
+        }
+        wait_from = wait_from.min(from);
+        wait_to = wait_to.max(to);
+        drop(phys);
+        drop(changing);
+    };
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -1455,6 +1574,35 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if gone_end < at + size {
             xbox_gpu::title_memory_view_again(gone_end, at + size - gone_end);
         }
+        // Discard committed pages that were already freed and have no other
+        // view mapping the same `(section, index)` before unmapping.
+        if !slice.section.4 && discard_enabled() && gone < gone_end {
+            let start_pg = (gone - at) / PAGE;
+            let end_pg = (gone_end - at) / PAGE;
+            let sec_ptr = Arc::as_ptr(&slice.section);
+            let mut run_start: Option<usize> = None;
+            for rel in start_pg..end_pg {
+                let idx = slice.index + rel;
+                let discardable = test_bit(&slice.section.1, idx)
+                    && test_bit(&slice.section.5, idx)
+                    && !physical.views.values().any(|(vsize, vslice)| {
+                        Arc::as_ptr(&vslice.section) == sec_ptr
+                            && idx >= vslice.index
+                            && idx < vslice.index + vsize / PAGE
+                    });
+                if discardable {
+                    if run_start.is_none() {
+                        run_start = Some(at + rel * PAGE);
+                    }
+                } else if let Some(rs) = run_start.take() {
+                    let re = at + rel * PAGE;
+                    discard_mapped_pages(rs, re - rs);
+                }
+            }
+            if let Some(rs) = run_start {
+                discard_mapped_pages(rs, gone_end - rs);
+            }
+        }
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let unmapped = xbox_gpu::mapping_call(true, || unsafe {
             UnmapViewOfFile2(
@@ -1520,12 +1668,14 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = xbox_gpu::console::current().title_memory();
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
-    };
+    let stats = compute_working_set(
+        gpu_optimal,
+        standard,
+        TRANSFERRED.load(Ordering::Relaxed),
+        LIVE_PHYSICAL_BYTES.load(Ordering::Relaxed),
+        counters.PagefileUsage,
+        legacy_working_set(),
+    );
     // What the title is told, logged at the first asking and at every
     // 1,024th: "used" is all the process has committed, the layer's own
     // memory and the card's included (27 GB in one run's gameplay against a
@@ -1591,5 +1741,27 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+
+    #[test]
+    fn section_freed_bitset_and_working_set_math() {
+        let bits: Box<[AtomicU64]> = (0..2).map(|_| AtomicU64::new(0)).collect();
+        assert!(!test_bit(&bits, 65));
+        mark_bit(&bits, 65);
+        assert!(test_bit(&bits, 65));
+        assert!(!test_bit(&bits, 64));
+
+        let ws = compute_working_set(10 << 30, 3 << 30, 0, 2 << 30, 27 << 30, false);
+        assert_eq!(ws.title_limit, 13 << 30);
+        assert_eq!(ws.title_used, 2 << 30);
+        assert_eq!(ws.physical_pages, (2 << 30) / 4096);
+
+        let legacy = compute_working_set(10 << 30, 3 << 30, 0, 2 << 30, 27 << 30, true);
+        assert_eq!(legacy.title_used, 27 << 30);
     }
 }

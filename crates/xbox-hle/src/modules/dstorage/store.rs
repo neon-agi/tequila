@@ -79,8 +79,10 @@ const FAILED: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(OFF);
 /// Cleared when a write fails or the cap is reached: nothing more is stored.
 static WRITING: AtomicBool = AtomicBool::new(true);
+static STOPPING: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
+static DONE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -364,6 +366,15 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - data_end,
         "dstorage store: read"
     );
+    if data_end >= store.cap {
+        FULL.store(true, Release);
+        WRITING.store(false, Release);
+        tracing::info!(
+            cap_gb = store.cap >> 30,
+            mb = data_end >> 20,
+            "dstorage store: already at cap on load; writes disabled"
+        );
+    }
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
     Ok(Files {
         data,
@@ -460,13 +471,18 @@ fn write(store: &Store, mut files: Files) {
             loop {
                 if !WRITING.load(Acquire) {
                     queue.clear();
-                    return;
+                    PENDING.store(0, Relaxed);
+                    break None;
                 }
                 match queue.pop_front() {
-                    Some(entry) => break entry,
+                    Some(entry) => break Some(entry),
+                    None if STOPPING.load(Acquire) => break None,
                     None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
                 }
             }
+        };
+        let Some(entry) = entry else {
+            break;
         };
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
@@ -481,6 +497,11 @@ fn write(store: &Store, mut files: Files) {
                     );
                 }
                 OVER_CAP.fetch_add(1, Relaxed);
+                WRITING.store(false, Release);
+                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+                queue.clear();
+                PENDING.store(0, Relaxed);
+                break;
             }
             Ok(WriteOutcome::Oversized) => {
                 DROPPED.fetch_add(1, Relaxed);
@@ -490,9 +511,46 @@ fn write(store: &Store, mut files: Files) {
                 let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
                 WRITING.store(false, Release);
                 queue.clear();
-                return;
+                PENDING.store(0, Relaxed);
+                break;
             }
         }
+    }
+    let _ = std::io::Write::flush(&mut files.data);
+    let _ = std::io::Write::flush(&mut files.index);
+    let (lock, cv) = &DONE;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cv.notify_all();
+}
+
+/// Stops accepting new store writes and waits up to `timeout` for the writer
+/// thread to flush queued entries before process exit.
+pub(crate) fn shutdown(timeout: std::time::Duration) {
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    if STATE.load(Acquire) != READY {
+        WRITING.store(false, Release);
+        STOPPING.store(true, Release);
+        store.wake.notify_all();
+        return;
+    }
+    STOPPING.store(true, Release);
+    store.wake.notify_all();
+    let (lock, cv) = &DONE;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            WRITING.store(false, Release);
+            store.wake.notify_all();
+            break;
+        }
+        let (g, _) = cv
+            .wait_timeout(done, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        done = g;
     }
 }
 
@@ -801,7 +859,7 @@ impl Wanted<'_> {
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
+        if !WRITING.load(Acquire) || STOPPING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
         }
         if FULL.load(Relaxed) {
@@ -827,7 +885,8 @@ impl Wanted<'_> {
             bytes,
         };
         let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
+        if !WRITING.load(Acquire) || STOPPING.load(Acquire) {
+            PENDING.fetch_sub(entry.bytes.0.len() as u64, Relaxed);
             return;
         }
         queue.push_back(entry);

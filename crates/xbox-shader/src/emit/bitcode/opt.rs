@@ -70,10 +70,74 @@ pub const GUARDS: u32 = 2048;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// A loop of one block that reads one lane's values at a time (`waveReadLaneFirst`) until
+/// its own match, the payload made of what the lane had before the loop, is that payload
+/// made once before it ([`more`]). Not in [`DEFAULT`].
+pub const WATERFALL: u32 = 1 << 12;
+/// Reads of consecutive dwords of one read-only raw buffer in one block, with no write
+/// between them, are one read of up to 4 dwords. Not in [`DEFAULT`].
+pub const WIDE: u32 = 1 << 13;
+/// A loop that looks up the 176-byte record whose `[start, start + length)` holds the
+/// thread's number, one record at a time, in a compute program of waves of 32, is the same
+/// lookup with the records shared out over the wave's lanes. Not in [`DEFAULT`].
+pub const SCAN: u32 = 1 << 14;
+/// One heap handle made the same way in two blocks beside each other is made once in the
+/// block above both. Not in [`DEFAULT`].
+pub const HEAP_HOIST: u32 = 1 << 15;
+/// A first-lane read of a value every lane holds alike is the value; a heap handle whose
+/// index every lane holds alike is not marked non-uniform. Not in [`DEFAULT`].
+pub const WAVE_UNIFORM: u32 = 1 << 16;
+/// A raw buffer read of more dwords than are used reads those up to the last used one. Not
+/// in [`DEFAULT`].
+pub const NARROW: u32 = 1 << 17;
+/// Kept for the number alone: `simplify_cfg` handles this in every round.
+pub const CFG: u32 = 1 << 18;
+/// A two-armed branch whose arms hold a few instructions without an effect is the arms run
+/// in the block above, and selects at the join. Not in [`DEFAULT`].
+pub const DIAMONDS: u32 = 1 << 19;
+/// A block reached by one jump alone joins the block before it (after [`DIAMONDS`]). Not in
+/// [`DEFAULT`].
+pub const LINEAR: u32 = 1 << 20;
+/// Selects of selects under two conditions are one select under both; equal operations on
+/// both sides of a select are one operation of the select. Not in [`DEFAULT`].
+pub const SELECT_TREES: u32 = 1 << 21;
+/// A barrier right after one that covers it, with no memory access between, is left out.
+/// Not in [`DEFAULT`].
+pub const BARRIERS: u32 = 1 << 22;
+/// A select whose every reader wants one side alone is that side ([`guards`]). In neither
+/// [`DEFAULT`] nor [`MORE`]: `XBOX_GUARDED_SELECTS` (on unless `0`) adds it.
+pub const GUARDS_EXACT: u32 = 1 << 23;
+/// In a program with a loop that counts from a constant: an integer that can only have one
+/// value is that constant, and a comparison that comes out one way for every value its
+/// operands can have is that outcome. Not in [`DEFAULT`].
+pub const VALUES: u32 = 1 << 24;
+/// The group barriers of a program in which no lane can have read or written a UAV before
+/// any of them ask for no UAV fence (mode 9 in place of 11). Not in [`DEFAULT`].
+pub const FENCES: u32 = 1 << 25;
+/// The extra passes ([`more`]): `XBOX_OPT_MORE` (on unless `0`) adds them all.
+pub const MORE: u32 = WATERFALL
+    | WIDE
+    | SCAN
+    | HEAP_HOIST
+    | WAVE_UNIFORM
+    | NARROW
+    | CFG
+    | DIAMONDS
+    | LINEAR
+    | SELECT_TREES
+    | BARRIERS
+    | VALUES
+    | FENCES;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | GUARDS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | GUARDS | MORE | GUARDS_EXACT;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+/// The passes when `XBOX_SHADER_OPT` is unset: all but [`MORE`] and [`GUARDS_EXACT`],
+/// which `XBOX_OPT_MORE` and `XBOX_GUARDED_SELECTS` add.
+pub const DEFAULT: u32 = ALL & !MORE & !GUARDS_EXACT;
+
+mod guards;
+mod more;
 
 /// [`Module::heap_index_kinds`]: the index of a heap handle that is not marked non-uniform.
 const UNIFORM_INDEX: u8 = 1;
@@ -344,13 +408,15 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
+pub(super) struct Tree {
     order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
     /// Immediate dominator per block (`idom[0] == 0`, `usize::MAX` if unreached).
-    idom: Vec<usize>,
+    pub(super) idom: Vec<usize>,
+    /// Per block: its depth in the dominator tree (the entry is 0).
+    pub(super) depth: Vec<usize>,
 }
 
 fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
@@ -397,7 +463,7 @@ fn hoist_loop_enabled() -> bool {
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
-fn opposite(p: u8) -> u8 {
+pub(super) fn opposite(p: u8) -> u8 {
     match p {
         0..=15 => 15 - p,
         pred::EQ => pred::NE,
@@ -435,12 +501,12 @@ impl Facts {
     }
 }
 
-fn mask(bits: u32) -> u64 {
+pub(super) fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
 
 /// `x` of `bits` bits as a signed number.
-fn signed(bits: u32, x: u64) -> i64 {
+pub(super) fn signed(bits: u32, x: u64) -> i64 {
     if bits < 64 && x >> (bits - 1) & 1 != 0 {
         (x | !mask(bits)) as i64
     } else {
@@ -448,8 +514,46 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// The integer operation `op` on two numbers of `bits` bits. `None` where it has no defined
+/// result (a shift by the width or more, a division by zero), and for a signed division.
+pub(super) fn int_bin(op: Bin, bits: u32, x: u64, y: u64) -> Option<u64> {
+    let amount = u32::try_from(y).ok().filter(|&y| y < bits);
+    let r = match op {
+        Bin::Add => x.wrapping_add(y),
+        Bin::Sub => x.wrapping_sub(y),
+        Bin::Mul => x.wrapping_mul(y),
+        Bin::And => x & y,
+        Bin::Or => x | y,
+        Bin::Xor => x ^ y,
+        Bin::Shl => x << amount?,
+        Bin::LShr => x >> amount?,
+        Bin::AShr => (signed(bits, x) >> amount?) as u64,
+        Bin::UDiv if y != 0 => x / y,
+        Bin::URem if y != 0 => x % y,
+        _ => return None,
+    };
+    Some(r & mask(bits))
+}
+
+/// The integer comparison `p` ([`pred::EQ`] to [`pred::SLE`]) of two numbers of `bits` bits.
+pub(super) fn int_cmp(p: u8, bits: u32, x: u64, y: u64) -> bool {
+    let (sx, sy) = (signed(bits, x), signed(bits, y));
+    match p {
+        pred::EQ => x == y,
+        pred::NE => x != y,
+        pred::IUGT => x > y,
+        pred::IUGE => x >= y,
+        pred::IULT => x < y,
+        pred::IULE => x <= y,
+        pred::SGT => sx > sy,
+        pred::SGE => sx >= sy,
+        pred::SLT => sx < sy,
+        _ => sx <= sy,
+    }
+}
+
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -460,7 +564,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -517,18 +621,116 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// The two questions a branch asks of every lane that runs it ([`Module::ballot`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ballot {
+    /// `waveAnyTrue`
+    Any,
+    /// `waveAllTrue`
+    All,
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_in(passes, false);
+    }
+
+    /// [`Self::optimise`] for the host: on AMD, whose driver can take the wrong side of a
+    /// branch on `xor i1 c, true`, with [`FOLD`] every branch is on the plain condition,
+    /// before and after the passes.
+    pub(crate) fn optimise_for(&mut self, passes: u32, wave32: bool, amd: bool) {
+        let plain = amd && passes & FOLD != 0;
+        if plain {
+            self.branch_on_plain_conditions();
+        }
+        self.optimise_in(passes, wave32);
+        if plain && self.branch_on_plain_conditions() && passes & DEAD != 0 {
+            self.optimise_in(DEAD, wave32);
+        }
+    }
+
+    /// Exchanges the targets of a branch on a negated condition, once per negation.
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            for _ in 0..64 {
+                let Some(inner) = self.negated(c) else { break };
+                c = inner;
+                std::mem::swap(&mut t, &mut f);
+                changed = true;
+            }
+            self.blocks[b].term = Some(Term::CondBr(c, t, f));
+        }
+        changed
+    }
+
+    /// What the i1 `v` is the negation of (`xor x, true`), if it is one.
+    fn negated(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Xor, x, y) = self.insts[i as usize].op else {
+            return None;
+        };
+        match (self.int_k(x), self.int_k(y)) {
+            (_, Some((1, 1))) => Some(x),
+            (Some((1, 1)), _) => Some(y),
+            _ => None,
+        }
+    }
+
+    /// The question instruction `i` asks of the wave's lanes ([`Ballot`]), and its operand.
+    pub(super) fn ballot(&self, i: u32) -> Option<(Ballot, V)> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        let &[code, x] = &args[..] else { return None };
+        let (kind, name) = match self.int_k(code)? {
+            (32, 113) => (Ballot::Any, "dx.op.waveAnyTrue"),
+            (32, 114) => (Ballot::All, "dx.op.waveAllTrue"),
+            _ => return None,
+        };
+        (self.funcs[*f as usize].name == name).then_some((kind, x))
+    }
+
+    /// `waveAnyTrue(false)` is false and `waveAllTrue(true)` is true, whichever lanes take
+    /// part, and even where none does. The other two are not folded (helper lanes in pixel
+    /// programs take no part).
+    fn wave_of_constant(&self, i: u32) -> Option<bool> {
+        let (kind, x) = self.ballot(i)?;
+        match (kind, self.int_k(x)?.1) {
+            (Ballot::Any, 0) => Some(false),
+            (Ballot::All, 1) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Runs the clean-up passes named in `passes`, passing `wave32` for compute shaders
+    /// that require waves of 32 lanes.
+    pub(crate) fn optimise_in(&mut self, passes: u32, wave32: bool) {
+        if passes & GUARDS_EXACT != 0 {
+            return self.optimise_with_guards(passes, wave32);
+        }
+        let in_rounds = passes & (SELECT_TREES | WIDE | HEAP_HOIST | WAVE_UNIFORM | WATERFALL | SCAN | VALUES);
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-            let effects = effects.as_deref().expect("effects computed");
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 || in_rounds != 0 {
+            let mut effects_buf = effects;
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..8 {
+                if in_rounds != 0 || effects_buf.is_none() {
+                    effects_buf = Some(self.effects());
+                }
+                let effects = effects_buf.as_deref().expect("effects computed");
                 let mut changed = false;
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
@@ -560,6 +762,10 @@ impl Module {
                     dead_clean = false;
                 }
                 if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && self.remove_guarded_selects() {
+                    changed = true;
+                    dead_clean = false;
+                }
+                if in_rounds != 0 && self.more_round(in_rounds, wave32) {
                     changed = true;
                     dead_clean = false;
                 }
@@ -611,6 +817,10 @@ impl Module {
                 dead_clean = false;
             }
         }
+        if passes & (DIAMONDS | LINEAR) != 0 {
+            self.more_blocks(passes);
+            dead_clean = false;
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
                 let effects = self.effects();
@@ -619,6 +829,12 @@ impl Module {
             self.drop_unused_functions();
             self.drop_unused_tables();
         } else if self.fast_fp && passes & FOLD != 0 {
+            self.drop_unused_functions();
+        }
+        if passes & (NARROW | BARRIERS | FENCES) != 0 {
+            self.more_last(passes);
+        }
+        if passes & DEAD == 0 && passes & MORE != 0 {
             self.drop_unused_functions();
         }
     }
@@ -647,7 +863,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -716,14 +932,17 @@ impl Module {
             }
         }
         let mut children = vec![Vec::new(); n];
+        let mut depth = vec![0usize; n];
         for &b in &order[1..] {
             children[idom[b]].push(b);
+            depth[b] = depth[idom[b]] + 1;
         }
         Tree {
             order,
             children,
             preds,
             idom,
+            depth,
         }
     }
 
@@ -1685,7 +1904,7 @@ impl Module {
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
@@ -2660,6 +2879,9 @@ impl Module {
                         return None;
                     }
                 }
+                if let Some(holds) = self.wave_of_constant(i) {
+                    return Some(self.bool(holds));
+                }
                 let (a, b) = self.umin_args(f, args)?;
                 if self.int_bits(ty) != Some(32) {
                     return None;
@@ -3074,19 +3296,23 @@ impl Module {
     /// take it, [`UNIFORM_INDEX`] and [`NON_UNIFORM_INDEX`] (0: none does).
     fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0u8; self.insts.len()];
-        for inst in &self.insts {
-            let Op::Call(f, args) = &inst.op else { continue };
-            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
-                continue;
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                    continue;
+                }
+                // (opcode, index, samplerHeap, nonUniformIndex)
+                let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                    continue;
+                };
+                kinds[index as usize] |= match self.int_k(flag) {
+                    Some((_, 0)) => UNIFORM_INDEX,
+                    _ => NON_UNIFORM_INDEX,
+                };
             }
-            // (opcode, index, samplerHeap, nonUniformIndex)
-            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
-                continue;
-            };
-            kinds[index as usize] |= match self.int_k(flag) {
-                Some((_, 0)) => UNIFORM_INDEX,
-                _ => NON_UNIFORM_INDEX,
-            };
         }
         kinds
     }
@@ -3989,7 +4215,7 @@ impl Module {
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
-    fn prune(&mut self) -> bool {
+    pub(super) fn prune(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
@@ -4031,7 +4257,7 @@ impl Module {
     /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
     /// trampolines into phi-free targets, and coalescing single-predecessor
     /// unconditional chains (`a: Br(b)` into `a`).
-    fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
+    pub(super) fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
             return false;
@@ -4590,7 +4816,7 @@ impl Module {
     /// Keeps the instructions with an effect, the branch conditions, and what
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+    pub(super) fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -4635,7 +4861,7 @@ impl Module {
     /// Retypes `i32` PHI nodes whose only incoming edges and non-PHI uses are
     /// `bitcast f32 <-> i32` (or constant float bit patterns / peer candidates)
     /// directly to `f32`, eliminating loop-edge bitcasts.
-    fn retype_float_phis(&mut self) -> bool {
+    pub(super) fn retype_float_phis(&mut self) -> bool {
         let Some(i32t) = self
             .types
             .iter()
@@ -4937,7 +5163,7 @@ impl Module {
     /// A constant table no remaining load reads leaves the module (the
     /// validator refuses an internal declaration nothing uses). Shared
     /// memory stays declared whether it is read or not.
-    fn drop_unused_tables(&mut self) {
+    pub(super) fn drop_unused_tables(&mut self) {
         let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
         if used.iter().all(|&u| u) {
             return;
@@ -4985,7 +5211,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(super) fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -6091,12 +6317,27 @@ mod tests {
     fn optimise_is_idempotent_with_cfg_simplification() {
         for seed in 0..30u64 {
             let mut m = build_random_module(seed);
-            m.optimise(ALL);
+            m.optimise(DEFAULT);
             let b1 = m.write();
-            m.optimise(ALL);
+            m.optimise(DEFAULT);
             let b2 = m.write();
-            assert_eq!(b1, b2, "optimise(ALL) not idempotent on seed {seed}");
+            assert_eq!(b1, b2, "optimise(DEFAULT) not idempotent on seed {seed}");
         }
+        // With `MORE | GUARDS_EXACT` enabled, verify `ALL` reaches a fixed point cleanly.
+        let mut m = build_random_module(0);
+        m.optimise(ALL);
+        let mut prev = m.write();
+        let mut converged = false;
+        for _ in 0..4 {
+            m.optimise(ALL);
+            let next = m.write();
+            if next == prev {
+                converged = true;
+                break;
+            }
+            prev = next;
+        }
+        assert!(converged, "optimise(ALL) did not converge on seed 0");
     }
 
     #[test]
@@ -7543,7 +7784,7 @@ mod tests {
         );
         m.terminate(b, Term::Ret);
 
-        m.optimise(ALL);
+        m.optimise(DEFAULT);
 
         let raw_loads: Vec<(V, V, u8, u32)> = m.blocks[b]
             .body

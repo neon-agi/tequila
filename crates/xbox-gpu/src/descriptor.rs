@@ -1336,15 +1336,24 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 4096;
+const _: () = assert!(STRIPES.is_power_of_two() && std::mem::size_of::<Stripe>() == 128);
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe index of the record at `handle`: mixes upper bits of the 32-byte
+/// slot so slots at matching offsets across tables, pages, and heaps do not
+/// alias onto the same stripe.
+const fn stripe_of(handle: u64) -> usize {
+    let slot = (handle >> 5) as usize;
+    (slot ^ (slot >> 12) ^ (slot >> 24)) & (STRIPES - 1)
+}
+
+/// The stripe of the record at `handle` ([`stripe_of`]).
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[stripe_of(handle)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1370,6 +1379,10 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations in [`read_record`] before sleeping 1 ms so concurrent
+/// unpreempted writes in the same stripe do not incur timer-sleep spikes.
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1380,7 +1393,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -2058,5 +2071,16 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn stripe_mix_separates_2k_and_page_aliased_slots() {
+        use super::{READ_SPINS, STRIPES, stripe_of};
+        assert_eq!(STRIPES, 4096);
+        assert_eq!(READ_SPINS, 2048);
+        assert_ne!(stripe_of(0), stripe_of(2048));
+        assert_ne!(stripe_of(0), stripe_of(4096));
+        assert_ne!(stripe_of(0), stripe_of(1 << 17));
+        assert!(stripe_of(u64::MAX) < STRIPES);
     }
 }

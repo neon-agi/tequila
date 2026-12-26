@@ -16,7 +16,8 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+    VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -111,12 +112,16 @@ xbox_after_thunk:
 /// it, no exception through it); no title code runs yet.
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
+    if old[0] != 0xE8 {
+        return Err(DetourError::OtherCode(target));
+    }
+    // SAFETY: mapped title code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
-    let site = {
-        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        sites.push(Site { callee, after, cookie });
-        sites.len() - 1
-    };
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let site = sites.len();
     // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
     let mut code = [0xCCu8; STUB];
     code[..2].copy_from_slice(&[0x49, 0xBB]);
@@ -133,8 +138,16 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
         let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        if VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was) == 0 {
+            VirtualFree(stub as *mut _, 0, MEM_RELEASE);
+            return Err(DetourError::Protect(stub));
+        }
         FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
-        call_site(target, old, stub)
+        if let Err(e) = call_site(target, old, stub) {
+            VirtualFree(stub as *mut _, 0, MEM_RELEASE);
+            return Err(e);
+        }
     }
+    sites.push(Site { callee, after, cookie });
+    Ok(())
 }

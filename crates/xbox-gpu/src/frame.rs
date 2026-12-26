@@ -296,6 +296,7 @@ pub(crate) extern "system" fn wait(
         xbox_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::stall::start();
+        crate::ramtrim::frame(frame);
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

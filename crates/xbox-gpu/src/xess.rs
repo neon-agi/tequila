@@ -582,9 +582,12 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
             })
             .chain(out.is_none().then_some(OUTPUT))
             .collect();
-        let mut result: Option<(i32, Arc<Runtime>)> = None;
+        let mut result: Option<(i32, Arc<Runtime>, Option<crate::sharpen::Aimed>)> = None;
+        let hdr = ctx_flags & FFX_HDR != 0;
+        let mut out_kept = None;
         if missing.is_empty() {
             let (color, depth, vectors, out) = (color.unwrap(), depth.unwrap(), vectors.unwrap(), out.unwrap());
+            out_kept = Some(out.clone());
             let use_exposure_tex = !auto_exp && exposure.is_some();
             let (runtime, old) = {
                 let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,13 +628,15 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
                 } else {
                     1.0
                 };
+                let aimed = crate::sharpen::aim(list, &out, title.upscale, hdr);
+                let eval_out = aimed.as_ref().map_or_else(|| out.as_raw(), crate::sharpen::Aimed::raw);
                 let exec = XessExecuteParams {
                     color: color.as_raw(),
                     velocity: vectors.as_raw(),
                     depth: depth.as_raw(),
                     exposure_scale_tex: exposure.map_or(null_mut(), Interface::as_raw),
                     responsive_mask: null_mut(),
-                    output: out.as_raw(),
+                    output: eval_out,
                     jitter_x: title.jitter[0],
                     jitter_y: title.jitter[1],
                     exposure_scale: pre_exposure,
@@ -660,7 +665,7 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
                     // SAFETY: initialized handle, open host list, valid resource states.
                     unsafe { (api.execute)(runtime.handle as Handle, list.list.as_raw(), &exec) }
                 };
-                result = Some((exec_code, runtime));
+                result = Some((exec_code, runtime, aimed));
             }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -675,17 +680,25 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some((exec_code, runtime)) = result else { return };
+        let Some((exec_code, runtime, aimed)) = result else { return };
         state.after_foreign(list);
         list.hold(Box::new(runtime));
         if !succeeded(exec_code) {
+            if let Some(aimed) = aimed {
+                aimed.let_go(list);
+            }
             once_failed("executing", exec_code);
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
-        if let Some(out_raw) = out_raw {
-            crate::sharpen::record(list, state, out_raw, ctx_flags & FFX_HDR != 0);
+        match (aimed, out_kept.as_ref()) {
+            (Some(aimed), Some(out)) => crate::sharpen::record_aimed(list, state, aimed, out, hdr),
+            _ => {
+                if let Some(out_raw) = out_raw {
+                    crate::sharpen::record(list, state, out_raw, hdr);
+                }
+            }
         }
         crate::dlssfg::dispatched(
             list,

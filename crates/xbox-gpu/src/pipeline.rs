@@ -70,6 +70,11 @@ pub(crate) struct Shader {
     pub(crate) translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     pub(crate) quad: OnceLock<Option<Translated>>,
+    /// Fallback translation without `HostShader::rooted` when a pipeline's
+    /// combined root signature exceeds 64 dwords.
+    pub(crate) plain: OnceLock<Option<Translated>>,
+    /// Fallback quad-mask variant without `HostShader::rooted`.
+    pub(crate) plain_quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -143,6 +148,8 @@ fn shader_hashed_with(
                 container: Mutex::new(bytes.to_vec()),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                plain: OnceLock::new(),
+                plain_quad: OnceLock::new(),
             })
         })
         .clone();
@@ -240,23 +247,67 @@ impl Shader {
     /// Returns the stage's DXIL bytecode, reloading it on demand from `shader_cache`
     /// (and `shader_replace`) if startup RAM purge evicted `Translated::dxil`.
     pub(crate) fn dxil(&self, quad: bool) -> Option<Arc<[u8]>> {
-        let t = if quad { self.quad_translated()? } else { self.translated()? };
+        self.dxil_for(quad, false)
+    }
+
+    /// [`Shader::dxil`] for the rooted (`plain == false`) or unrooted (`plain == true`) form.
+    pub(crate) fn dxil_for(&self, quad: bool, plain: bool) -> Option<Arc<[u8]>> {
+        let t = self.form(quad, plain)?;
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(bytes.clone());
         }
         let container = self.load_container()?;
-        let bytes: Arc<[u8]> = if quad {
-            Arc::from(crate::shader_cache::host_shader_quad_masked(&container).ok()?.dxil)
+        let fetch = || {
+            if quad {
+                Some(Arc::from(crate::shader_cache::host_shader_quad_masked(&container).ok()?.dxil))
+            } else {
+                let mut host = match crate::shader_cache::host_shader(&container) {
+                    Ok(h) => h,
+                    Err(_) => untranslated(&container, &self.hash, self.stage)?.host,
+                };
+                let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut host);
+                Some(Arc::from(host.dxil))
+            }
+        };
+        let bytes: Arc<[u8]> = if plain {
+            crate::shader_cache::unrooted(fetch)?
         } else {
-            let mut host = match crate::shader_cache::host_shader(&container) {
-                Ok(h) => h,
-                Err(_) => untranslated(&container, &self.hash, self.stage)?.host,
-            };
-            let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut host);
-            Arc::from(host.dxil)
+            fetch()?
         };
         *t.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.clone());
         Some(bytes)
+    }
+
+    /// Returns this shader's translation for `(quad, plain)`. When `plain` is true and
+    /// the normal form had no `rooted` bindings, it reuses the normal translation.
+    pub(crate) fn form(&self, quad: bool, plain: bool) -> Option<&Translated> {
+        if !plain {
+            return if quad {
+                self.quad_translated()
+            } else {
+                self.translated()
+            };
+        }
+        let normal = if quad {
+            self.quad_translated()?
+        } else {
+            self.translated()?
+        };
+        if normal.host.rooted.is_empty() {
+            return Some(normal);
+        }
+        let slot = if quad { &self.plain_quad } else { &self.plain };
+        slot.get_or_init(|| {
+            let container = self.load_container()?;
+            let mut t = crate::shader_cache::unrooted(|| translate(&container, quad)).ok()?;
+            if !quad {
+                let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+            }
+            let dxil_bytes = std::mem::take(&mut t.host.dxil);
+            *t.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(dxil_bytes));
+            Some(t)
+        })
+        .as_ref()
     }
 
     /// Raw translated DXIL bytecode without any `shader_replace` override, used
@@ -542,6 +593,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Mutex::new(Vec::new()),
         translated,
         quad: OnceLock::new(),
+        plain: OnceLock::new(),
+        plain_quad: OnceLock::new(),
     }))
 }
 
@@ -768,6 +821,17 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Total host pipelines made or loaded from cached blobs since startup.
+pub(crate) fn made_so_far() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    blobs::MADE.load(Relaxed) + blobs::LOADED.load(Relaxed)
+}
+
+/// Whether the driver is currently compiling or has pipelines queued.
+pub(crate) fn driver_busy() -> bool {
+    make::making_now() > 0 || make::waiting() > 0
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the

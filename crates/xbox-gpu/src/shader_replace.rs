@@ -626,6 +626,12 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether the replacements folder has a usable file for `container` (any stage).
+pub fn replaces(container: &[u8]) -> bool {
+    let hash = format!("{:016x}", u64::from_be_bytes(blake3::hash(container).as_bytes()[..8].try_into().unwrap()));
+    files().keys().any(|(h, _)| h == &hash)
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -799,6 +805,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        rooted: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

@@ -963,6 +963,8 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Event-driven wakeup handle for the rumble thread.
+    rumble_thread: std::sync::OnceLock<std::thread::Thread>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -995,6 +997,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_thread: std::sync::OnceLock::new(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -1030,25 +1033,30 @@ impl Hub {
                 hub.poll();
             }
         });
-        std::thread::spawn(move || {
+        let rumble_handle = std::thread::spawn(move || {
             xbox_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
-                hub.rumble();
+                if !hub.rumble() {
+                    std::thread::park();
+                }
             }
         });
+        let _ = hub.rumble_thread.set(rumble_handle.thread().clone());
         hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
-    fn rumble(&self) {
+    /// time, the newest per pad. Returns `true` if any slot had a pending update.
+    fn rumble(&self) -> bool {
+        let mut any = false;
         for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
+            let wanted = wanted.swap(0, Ordering::AcqRel);
             if wanted & RUMBLE_SET != 0 {
+                any = true;
                 (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
             }
         }
+        any
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1697,7 +1705,11 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let hub = device.hub();
+    hub.rumble[device.index].store(wanted, Ordering::Release);
+    if let Some(t) = hub.rumble_thread.get() {
+        t.unpark();
+    }
     stats::rumble(asked.elapsed());
 }
 

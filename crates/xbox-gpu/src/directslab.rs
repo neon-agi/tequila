@@ -9,6 +9,7 @@
 //!
 //! Controlled by `XBOX_DIRECT_SLAB` (default ON on AMD UMA hosts; `0` disables).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -111,6 +112,54 @@ impl Drop for Slice {
 
 static WB_SLABS: Mutex<Vec<Arc<Slab>>> = Mutex::new(Vec::new());
 static UPLOAD_SLABS: Mutex<Vec<Arc<Slab>>> = Mutex::new(Vec::new());
+static RECLAIMED_SLABS: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reclaimed_stats() -> (u64, u64) {
+    (
+        RECLAIMED_SLABS.load(Ordering::Relaxed),
+        RECLAIMED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+fn trim_pool(pool: &Mutex<Vec<Arc<Slab>>>) -> Vec<Arc<Slab>> {
+    let mut slabs = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept_empty = false;
+    let mut removed = Vec::new();
+    let mut i = 0;
+    while i < slabs.len() {
+        // Under `pool.lock()`, no new `Slice` can be cloned from `slabs[i]`,
+        // so `strong_count == 1` proves zero live slices remain.
+        if Arc::strong_count(&slabs[i]) == 1 {
+            if !kept_empty {
+                kept_empty = true;
+                i += 1;
+            } else {
+                removed.push(slabs.swap_remove(i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    removed
+}
+
+/// Reclaims empty 4 MiB slabs beyond one warm spare per pool, retiring their
+/// backing D3D12 resources after in-flight GPU work finishes.
+pub(crate) fn trim() -> (usize, u64) {
+    let mut removed = trim_pool(&WB_SLABS);
+    removed.extend(trim_pool(&UPLOAD_SLABS));
+    let count = removed.len();
+    let bytes = count as u64 * SLAB_BYTES;
+    if count > 0 {
+        RECLAIMED_SLABS.fetch_add(count as u64, Ordering::Relaxed);
+        RECLAIMED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        for slab in removed {
+            crate::host::retire_release(SLAB_BYTES as usize, slab);
+        }
+    }
+    (count, bytes)
+}
 
 /// Whether 256-byte slab packing for small direct-mapped buffers is enabled.
 #[inline]
@@ -197,7 +246,7 @@ pub(crate) fn alloc_gpu_upload(len: u64, make_slab: impl FnOnce(u64) -> Option<(
 
 #[cfg(test)]
 mod tests {
-    use super::{ALIGN, FreeList, MAX_ALLOC, SLAB_BYTES};
+    use super::{ALIGN, Arc, FreeList, MAX_ALLOC, Mutex, SLAB_BYTES};
 
     #[test]
     fn freelist_aligns_reuses_and_coalesces() {
@@ -214,5 +263,34 @@ mod tests {
         assert_eq!(fl.alloc(1024), Some(0));
         assert_eq!(SLAB_BYTES % ALIGN, 0);
         assert!(MAX_ALLOC < SLAB_BYTES);
+    }
+
+    #[test]
+    fn trim_selects_surplus_empty_slabs_and_keeps_one() {
+        // Pure Arc strong_count check matching `trim_pool` semantics.
+        let pool: Mutex<Vec<Arc<u32>>> = Mutex::new(vec![Arc::new(1), Arc::new(2), Arc::new(3)]);
+        let live_ref = pool.lock().unwrap()[1].clone();
+        let mut kept_empty = false;
+        let mut removed = Vec::new();
+        {
+            let mut slabs = pool.lock().unwrap();
+            let mut i = 0;
+            while i < slabs.len() {
+                if Arc::strong_count(&slabs[i]) == 1 {
+                    if !kept_empty {
+                        kept_empty = true;
+                        i += 1;
+                    } else {
+                        removed.push(slabs.swap_remove(i));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        assert_eq!(removed.len(), 1);
+        assert_eq!(*removed[0], 3);
+        assert_eq!(pool.lock().unwrap().len(), 2);
+        drop(live_ref);
     }
 }

@@ -2029,7 +2029,18 @@ pub(crate) fn memory_line() {
             DIRECT_BUFOBJ_FIRST[1].load(Ordering::Relaxed) as f64 / 1e6,
         );
     }
+    let _ = crate::directslab::trim();
     crate::hostmem::summary_info();
+    let (overlap_left, stale_takes) = crate::wcheap::health_counts();
+    let (stale_reads, stale_bytes, window_reads_taken) = crate::regions::health_counts();
+    let refused_views = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed);
+    let wcdemand_refused = crate::wcdemand::refused_commits();
+    let (slabs_freed, slab_bytes) = crate::directslab::reclaimed_stats();
+    tracing::info!(
+        "  health: overlap_left={overlap_left} stale_takes={stale_takes} stale_reads={stale_reads} ({:.1} MB) window_reads_taken={window_reads_taken} refused_views={refused_views} wcdemand_refused={wcdemand_refused} directslab_reclaimed={slabs_freed} ({} MB)",
+        stale_bytes as f64 / 1e6,
+        slab_bytes >> 20,
+    );
     let [shapes, shapes_most, entries, room, free, ownerless, cap, entry_bytes] = crate::descriptor::views_counts();
     tracing::info!(
         "  placed views' shapes {shapes} of {shapes_most}; views table {entries} entries ({} MB of room for {room},          {free} free for reuse), {ownerless} of them views without a resource (at most {cap}, XBOX_OWNERLESS_VIEWS)",

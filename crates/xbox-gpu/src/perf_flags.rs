@@ -118,6 +118,16 @@ pub(crate) fn opt_ace_compute() -> bool {
 }
 
 #[inline]
+pub(crate) fn compact_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XBOX_COMPACT_TEXTURES",
+        "compact sparsely occupied texture heaps",
+    )
+}
+
+#[inline]
 pub(crate) fn opt_twin_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(

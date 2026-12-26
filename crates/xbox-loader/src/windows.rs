@@ -367,24 +367,47 @@ impl LoadedImage {
         unsafe { write_slot(slot, rva, pointer) }
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
-    /// sections with different protections (delay-load tables in `.didat`).
+    /// Protects and restores each touched 4 KiB page once (import tables can
+    /// sit in sections with different protections, e.g. `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
+        const PAGE: usize = 0x1000;
+        let mut by_page: std::collections::BTreeMap<usize, Vec<(u32, usize)>> =
+            std::collections::BTreeMap::new();
         for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
+            let slot = self.base() + rva as usize;
+            if (slot & (PAGE - 1)) <= PAGE - 8 {
+                by_page.entry(slot & !(PAGE - 1)).or_default().push((rva, address));
+            } else {
+                // Rare page-straddling slot: protect on its own.
+                let mut old = 0;
+                if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
+                    bail!(
+                        "VirtualProtect(IAT slot {rva:#x}) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                unsafe { (slot as *mut u64).write_volatile(address as u64) };
+                let mut ignored = 0;
+                unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+            }
+        }
+        for (page, page_slots) in by_page {
             let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
+            // SAFETY: every slot in `page_slots` lies inside the image on `page`.
+            if unsafe { VirtualProtect(page as *const c_void, PAGE, PAGE_READWRITE, &mut old) } == 0 {
                 bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
+                    "VirtualProtect(IAT page {page:#x}) failed: {}",
                     std::io::Error::last_os_error()
                 );
             }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
+            for (rva, address) in page_slots {
+                let slot = (self.base() + rva as usize) as *mut u64;
+                // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
+                unsafe { slot.write_volatile(address as u64) };
+            }
             let mut ignored = 0;
             // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+            unsafe { VirtualProtect(page as *const c_void, PAGE, old, &mut ignored) };
         }
         Ok(())
     }

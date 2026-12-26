@@ -751,15 +751,34 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// System physical/commit memory snapshot via `GlobalMemoryStatusEx`.
+pub(crate) fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
+/// Process `(WorkingSetSize, PrivateUsage)` in bytes.
+pub(crate) fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } == 0 {
+        return (0, 0);
+    }
+    (c.WorkingSetSize as u64, c.PrivateUsage as u64)
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -4923,14 +4942,38 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 }
 
 /// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// signalled on that queue's fence behind it, plus an optional extra fence
+/// such as a deferred graphics resolve queued behind a compute flight; a
+/// write or a signal behind a flight: `None`): how many, from the front, can
+/// be landed when the card has reached `completed` on each queue's fence:
+/// everything ahead of the first flight it has not run. A later flight never
+/// lands before an earlier one, whichever queue each ran on, and what
+/// follows a flight (its bottom-of-pipe writes, signals) never before the
+/// flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlightFences {
+    primary: (usize, u64),
+    extra: Option<(usize, u64)>,
+}
+
+impl FlightFences {
+    fn first_pending(self, completed: [u64; 2]) -> Option<(usize, u64)> {
+        if self.primary.1 > completed[self.primary.0] {
+            Some(self.primary)
+        } else if let Some(extra) = self.extra
+            && extra.1 > completed[extra.0]
+        {
+            Some(extra)
+        } else {
+            None
+        }
+    }
+}
+
+fn landable(line: &[Option<FlightFences>], completed: [u64; 2]) -> usize {
+    line.iter()
+        .position(|f| f.is_some_and(|ff| ff.first_pending(completed).is_some()))
+        .unwrap_or(line.len())
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -5156,6 +5199,10 @@ struct Sent {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// Optional extra `(queue, fence)` that must also complete before this
+    /// submission lands (e.g. deferred depth-plane resolve queued on `GRAPHICS`
+    /// behind a `COMPUTE` submission).
+    extra_fence: Option<(usize, u64)>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
@@ -5185,6 +5232,9 @@ struct Flight {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// Optional extra `(queue, fence)` that must also complete before this
+    /// flight lands (see [`Sent::extra_fence`]).
+    extra_fence: Option<(usize, u64)>,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -6804,11 +6854,14 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
+                let fences: Vec<Option<FlightFences>> = line
                     .line
                     .iter()
                     .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
+                        Late::Run(flight) => Some(FlightFences {
+                            primary: (flight.queue, flight.fence),
+                            extra: flight.extra_fence,
+                        }),
                         _ => None,
                     })
                     .collect();
@@ -6817,7 +6870,10 @@ fn relay_worker() {
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    let wait_on = fences[0]
+                        .and_then(|ff| ff.first_pending(completed))
+                        .unwrap_or((crate::queues::GRAPHICS, 0));
+                    break Err(wait_on);
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -7678,16 +7734,22 @@ impl Host {
 
     fn small_list_for(&self, alloc_kind: usize) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // outside the pool lock (resetting an allocator can acquire its
+            // own pool lock).
             for (_, _, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
             }
             pool.iter()
                 .position(|(n, k, ..)| *n <= finished && *k == alloc_kind)
                 .map(|i| pool.swap_remove(i).3)
         };
+        drop(dropped_leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(alloc_kind)?,
@@ -10476,6 +10538,7 @@ impl Host {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
+                extra_fence: sent.extra_fence,
                 lists,
                 order,
                 card: sent.card,
@@ -10575,6 +10638,7 @@ impl Host {
                 number,
                 queue: sent.queue,
                 fence: sent.fence,
+                extra_fence: sent.extra_fence,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -11169,6 +11233,7 @@ impl Host {
             if defer_sends_signal {
                 self.sends_at.store(fence, Ordering::Release);
             }
+            let mut deferred_gfx_fence: Option<(usize, u64)> = None;
             if queue == crate::queues::COMPUTE {
                 let mut deferred_planes = Vec::new();
                 for r in runs {
@@ -11190,9 +11255,16 @@ impl Host {
                         if unsafe { list.Close() }.is_ok() {
                             let cmd: Option<ID3D12CommandList> = list.cast().ok();
                             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[cmd]) };
-                            let _ = self.signal(&mut submitted, crate::queues::GRAPHICS);
+                            self.card_sent(crate::queues::GRAPHICS);
+                            let gfx_fence = match self.signal(&mut submitted, crate::queues::GRAPHICS) {
+                                Ok(v) => v,
+                                Err(e) => fail(format_args!(
+                                    "deferred depth-plane resolve could not be followed by a graphics signal ({e})"
+                                )),
+                            };
+                            deferred_gfx_fence = Some((crate::queues::GRAPHICS, gfx_fence));
+                            keep_small_for(this_submission, crate::allocators::DIRECT, (lease, list), Vec::new());
                         }
-                        keep_small_for(this_submission, crate::allocators::DIRECT, (lease, list), Vec::new());
                     }
                 }
             }
@@ -11228,6 +11300,7 @@ impl Host {
                 number: this_submission,
                 queue,
                 fence,
+                extra_fence: deferred_gfx_fence,
                 card,
                 back,
                 closed,
@@ -18024,5 +18097,29 @@ mod present_pacing_tests {
         // Non-Intel vendors
         assert!(!is_xe_hpg_device(0x1002, 0x56a0));
         assert!(!is_xe_hpg_device(0x10de, 0x56a0));
+    }
+
+    #[test]
+    fn landable_waits_for_extra_fence_before_landing() {
+        use super::{FlightFences, landable};
+        let line = [
+            Some(FlightFences {
+                primary: (1, 10),
+                extra: Some((0, 50)),
+            }),
+            Some(FlightFences {
+                primary: (1, 11),
+                extra: None,
+            }),
+        ];
+        // Compute done (10), graphics deferred resolve still pending (49 < 50): must NOT land.
+        assert_eq!(landable(&line, [49, 100]), 0);
+        assert_eq!(line[0].unwrap().first_pending([49, 100]), Some((0, 50)));
+        // Primary compute not done yet: reports primary first.
+        assert_eq!(line[0].unwrap().first_pending([50, 9]), Some((1, 10)));
+        // Both done for flight 0 and flight 1: lands both.
+        assert_eq!(landable(&line, [50, 11]), 2);
+        // Only flight 0 done: lands flight 0 only.
+        assert_eq!(landable(&line, [50, 10]), 1);
     }
 }

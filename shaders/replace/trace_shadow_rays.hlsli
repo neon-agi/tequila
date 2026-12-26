@@ -26,6 +26,17 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+// One wave of 32 lanes publishes one atlas entry per tile, and the lane that
+// chose the entry writes the tile table. Read that lane's register directly so
+// lanes never observe an unsynchronized groupshared write (avoids 8x8 dark/lit
+// blocks).
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
+
 #include "view_heap_layout.hlsli"
 
 struct BindlessCBV_1_1_1

@@ -1184,6 +1184,16 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
 /// start: reads, bytes; and per frame (taken by the frame lines).
 pub(crate) static STALE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Non-destructive cumulative `(stale_reads, stale_bytes, window_reads_taken)`
+/// counters for release telemetry.
+pub(crate) fn health_counts() -> (u64, u64, u64) {
+    (
+        STALE[0].load(Relaxed),
+        STALE[1].load(Relaxed),
+        WINDOW_READS_TAKEN.load(Relaxed),
+    )
+}
+
 /// [`STALE`] by where in the layer the read was made.
 static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> =
     std::sync::Mutex::new(Vec::new());

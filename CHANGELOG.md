@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.0.3] - 2026-12-26
+
+### Added
+- **Memory Guard, Compile Throttling, RAM Trim & Texture Heap Compaction (`xbox-gpu`):** Added `memguard` and `compilemem` learned-footprint throttling (eliminating OOM crashes during cold shader/pipeline compilation), `ramtrim` driver-cache trimming (`XBOX_RAM_TRIM=driver-cache`), and sparse `texheap` compaction (`XBOX_COMPACT_TEXTURES`).
+- **Shader Compiler Optimization Passes & Rooted Bindings (`xbox-shader`, `xbox-gpu`):** Added exact guarded-select elimination (`XBOX_GUARDED_SELECTS`), extra exact compiler passes (`XBOX_OPT_MORE`, `XBOX_LOOP_ALIKE`, `XBOX_OPT_WAVE_FOLD`), RayQuery guarded hit reads, widened `flat()` raw loads, `HostShader::rooted` (`XBOX_ROOT_CONSTANTS`, `XBOX_ROOT_LISTS`) with 64-dword root-signature overflow fallback, and the `VSH2` shader cache format (one-time shader/pipeline cache rebuild on first launch).
+- **Sharpening, HDR, Input, Audio & Replacement Shaders:** Added AMD CAS and RCAS sharpeners (`XBOX_SHARPENER`, `XBOX_SHARPEN_DIRECT`), HDR10 PQ transfer handling for FSR frame generation, 4096-stripe descriptor table locking, per-frame mip residency gating, a dedicated raw mouse input thread, a high-priority Opus voice decode worker thread, and 38 AMD RayQuery committed-hit guards across updated replacement shaders (`99` usable).
+
+### Changed
+- **Runtime, Loader & HLE Hardening (Phases 1–3):** Performance, memory-stability, and correctness improvements across `xbox-loader`, `xbox-hle`, and `xbox-gpu`, plus updated [CREDITS.md](CREDITS.md) attribution.
+
 ## [v0.0.2] - 2026-12-26
 
 ### Fixed

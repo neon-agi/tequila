@@ -505,6 +505,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// GPU virtual addresses of constant views placed for [`State::rooted`]:
+    /// `(heap_key, slot)` (or `(0, units)` for aligned copies of in-heap constants).
+    constants_at: crate::host::FastMap<(usize, u32), (u64, u64)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -820,12 +823,14 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::rooted`]: GPU virtual addresses of the stage's rooted constant buffers.
+    rooted: Vec<u64>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, rooted } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -834,6 +839,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        rooted.reuse();
     }
 }
 
@@ -902,6 +908,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.constants_at.clear();
         self.tables_gone = true;
     }
 }
@@ -1571,6 +1578,41 @@ enum Constants {
 /// piece, off 256 bytes: the list's scratch memory, filled now from the
 /// piece's system copy); else the list's scratch memory, filled
 /// when it is submitted (none without scratch memory).
+/// Dwords of packed view shifts written ahead of every table list
+/// (`xbox_shader::emit::LIST_LEAD`), or 0 when rooted list binding is disabled.
+fn list_lead() -> usize {
+    static LEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LEAD.get_or_init(|| {
+        let read =
+            xbox_shader::emit::rooted_constants() && xbox_shader::emit::rooted_lists();
+        if read {
+            xbox_shader::emit::LIST_LEAD as usize
+        } else {
+            0
+        }
+    })
+}
+
+/// Writes `words` at `to`, after any leading shift header ([`list_lead`]).
+///
+/// # Safety
+/// Room for `list_lead() + words.len()` dwords at `to`, which nothing else writes.
+unsafe fn write_list(host: &crate::descriptor::host::HostHeap, words: &[u32], to: *mut u32) {
+    // SAFETY: guaranteed by caller.
+    unsafe {
+        let lead_len = list_lead();
+        if lead_len != 0 {
+            let lead = host.list_lead(words);
+            let count = words.len().div_ceil(16).min(lead.len());
+            std::ptr::copy_nonoverlapping(lead.as_ptr(), to, count);
+            if count < lead_len {
+                std::ptr::write_bytes(to.add(count), 0, lead_len - count);
+            }
+        }
+        std::ptr::copy_nonoverlapping(words.as_ptr(), to.add(lead_len), words.len());
+    }
+}
+
 fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
@@ -2350,6 +2392,7 @@ impl State {
             input_index,
             input_copies,
             const_raw_srv_cache,
+            constants_at,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2419,6 +2462,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         const_raw_srv_cache.reuse();
+        constants_at.reuse();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3457,6 +3501,15 @@ impl State {
             let mut arrays = [None; xbox_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if !srv && slot >= xbox_shader::emit::ROOTED_CBV {
+                        // Ours: table constant views or whole lists (`State::rooted`).
+                        let k = usize::from(slot - xbox_shader::emit::ROOTED_CBV);
+                        if let Some(&gpu) = self.scratch.rooted.get(k) {
+                            // SAFETY: an open list; the buffer lives while the list holds it.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        }
+                        continue;
+                    }
                     if srv && slot == xbox_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4470,7 +4523,7 @@ impl State {
         let mut base: Vec<(String, u64, Option<u64>, Host)> = Vec::new();
         for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav")] {
             for &(slot, _) in views {
-                if slot >= xbox_shader::emit::sites::SLOT_RTAS {
+                if slot >= xbox_shader::emit::ROOTED_CBV {
                     continue;
                 }
                 let name = format!("root{slot} {what}");
@@ -4939,7 +4992,7 @@ impl State {
             }
             for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav (written)")] {
                 for &(slot, _) in views {
-                    if slot >= xbox_shader::emit::sites::SLOT_RTAS {
+                    if slot >= xbox_shader::emit::ROOTED_CBV {
                         continue;
                     }
                     match self.roots_ref(compute).get(usize::from(slot)) {
@@ -5261,7 +5314,13 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let mut handle = self.stage_lists(list, t, plan, compute, made, lists);
+        if handle.is_some()
+            && !t.host.rooted.is_empty()
+            && self.rooted(list, t, compute, &words, &starts).is_none()
+        {
+            handle = None;
+        }
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -5270,6 +5329,113 @@ impl State {
             drawstat::add(drawstat::LIST_DROPPED, 1);
         }
         handle
+    }
+
+    /// Resolves GPU virtual addresses for each entry of `t.host.rooted` into
+    /// `self.scratch.rooted`. Returns `None` if scratch memory is exhausted.
+    fn rooted(
+        &mut self,
+        list: &HostList,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        words: &[u32],
+        starts: &[Placed],
+    ) -> Option<()> {
+        use xbox_shader::emit::CONSTANTS_IN_HEAP;
+        let mut out = std::mem::take(&mut self.scratch.rooted);
+        out.clear();
+        let heap_key = match self.heaps[0] {
+            0 => 0,
+            h => std::ptr::from_ref(crate::descriptor::heap(h as This)) as usize,
+        };
+        let mut done = Some(());
+        for &(slot, entry) in &t.host.rooted {
+            if entry == xbox_shader::emit::WHOLE_LIST {
+                out.push(match starts.iter().find(|p| p.slot == slot && p.chunk != 0) {
+                    Some(p) => {
+                        // SAFETY: the scratch chunk holding the list, kept alive by `list`.
+                        let gpu = unsafe {
+                            ID3D12Resource::from_raw_borrowed(&(p.chunk as *mut std::ffi::c_void))
+                                .map(|b| b.GetGPUVirtualAddress())
+                        };
+                        match gpu {
+                            Some(addr) => addr + p.offset - u64::from(xbox_shader::emit::LIST_LEAD) * 4,
+                            None => {
+                                done = None;
+                                break;
+                            }
+                        }
+                    }
+                    None => match crate::shadow::zeros() {
+                        Some(z) => z,
+                        None => {
+                            done = None;
+                            break;
+                        }
+                    },
+                });
+                continue;
+            }
+            let word = starts.iter().find(|p| p.slot == slot).and_then(|p| match p.source {
+                Source::Table(at) => self.built_ref(compute, at).words.get(entry as usize).copied(),
+                Source::Own(start) => words[start..start + p.len].get(entry as usize).copied(),
+            });
+            let gpu = match word {
+                Some(w) if w & CONSTANTS_IN_HEAP != 0 => {
+                    let units = w & !CONSTANTS_IN_HEAP;
+                    let (card, title) = crate::heapfeed::card_start()?;
+                    let gpu = card + u64::from(units) * 16;
+                    if gpu.is_multiple_of(256) {
+                        Some(gpu)
+                    } else {
+                        let size = match self.roots_ref(compute).get(usize::from(slot)) {
+                            Some(&Root::Table(table)) => {
+                                match crate::descriptor::view(table + u64::from(entry) * 32) {
+                                    Some(View::Constant(_, size)) => u64::from(size),
+                                    _ => 0,
+                                }
+                            }
+                            _ => 0,
+                        };
+                        if let Some(&(copy, _)) = self
+                            .constants_at
+                            .get(&(0, units))
+                            .filter(|&&(_, holds)| holds >= size)
+                        {
+                            Some(copy)
+                        } else if size == 0 {
+                            crate::shadow::zeros()
+                        } else {
+                            list.scratch(size.next_multiple_of(256)).map(|(copy, to)| {
+                                let from = (title + u64::from(units) * 16) as *const u8;
+                                list.defer_fill(
+                                    to,
+                                    from,
+                                    size as usize,
+                                    crate::host::StepFrom::FillTable,
+                                );
+                                self.constants_at.insert((0, units), (copy, size));
+                                copy
+                            })
+                        }
+                    }
+                }
+                Some(w) => match self.constants_at.get(&(heap_key, w & 0xcfff_ffff)) {
+                    Some(&(gpu, _)) => Some(gpu),
+                    None => crate::shadow::zeros(),
+                },
+                None => crate::shadow::zeros(),
+            };
+            match gpu {
+                Some(gpu) => out.push(gpu),
+                None => {
+                    done = None;
+                    break;
+                }
+            }
+        }
+        self.scratch.rooted = out;
+        done
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -5432,7 +5598,14 @@ impl State {
                          slot"
                     );
                 }
-                let start = words.len();
+                let lead = list_lead();
+                let start = if lead != 0 {
+                    let s = words.len().next_multiple_of(64) + lead;
+                    words.resize(s, 0);
+                    s
+                } else {
+                    words.len()
+                };
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
                 // Each twin made readable as the kind the layout names its
@@ -5467,6 +5640,12 @@ impl State {
                 if t.replaced && !t.keep_translation_views {
                     strip_table_words_shifts(&mut words[start..]);
                 }
+                if list_lead() != 0 {
+                    let lead = host.list_lead(&words[start..]);
+                    let count = (words.len() - start).div_ceil(16).min(lead.len());
+                    words[start - list_lead()..start - list_lead() + count]
+                        .copy_from_slice(&lead[..count]);
+                }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -5491,12 +5670,16 @@ impl State {
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
-            words.push(host.title_null());
-            starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
+            let lead = list_lead();
+            words.resize(lead + 1, host.title_null());
+            if lead != 0 {
+                words[..lead].fill(0);
+            }
+            starts.push(Placed { slot: 0, source: Source::Own(lead), len: 1, chunk: 0, offset: 0 });
         }
-        // The stage's own lists, together.
+        // The stage's own lists, together. (Each already includes its leading header when `list_lead() != 0`.)
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset) = self.put_raw(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5511,7 +5694,9 @@ impl State {
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
         for _ in 0..3 {
-            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
+            let lead = list_lead();
+            let stride = |len: usize| if lead != 0 { (lead + len).next_multiple_of(64) } else { len };
+            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| stride(p.len)).sum();
             if away == 0 {
                 break;
             }
@@ -5525,16 +5710,16 @@ impl State {
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
-                    // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    // `stride(p.len)` are within it.
+                    unsafe { write_list(host, from, to.add(at)) };
                 }
-                (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
+                (p.chunk, p.offset) = (chunk, offset + (at + lead) as u64 * 4);
                 if let Source::Table(table) = p.source {
                     let built = self.built_mut(compute, table);
                     (built.chunk, built.offset) = (p.chunk, p.offset);
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
-                at += p.len;
+                at += stride(p.len);
             }
             target = chunk;
         }
@@ -6019,9 +6204,9 @@ impl State {
         Some((chunk, offset, to.cast()))
     }
 
-    /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset.
-    fn put(
+    /// `words` written into `list`'s scratch memory without an extra shift header
+    /// (caller already reserved `list_lead()` before each entry).
+    fn put_raw(
         &mut self,
         list: &HostList,
         heap_key: usize,
@@ -6029,10 +6214,25 @@ impl State {
         words: &[u32],
     ) -> Option<(usize, u64)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
-        // SAFETY: room for these words of the list's scratch memory, which
-        // nothing else writes.
+        // SAFETY: room for `words` of the list's scratch memory, which nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
         Some((chunk, offset))
+    }
+
+    /// `words` written into `list`'s scratch memory ([`State::place`]) after any
+    /// leading shift header ([`list_lead`]): their chunk and byte offset.
+    fn put(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+    ) -> Option<(usize, u64)> {
+        let lead = list_lead();
+        let (chunk, offset, to) = self.place(list, heap_key, host, lead + words.len())?;
+        // SAFETY: room for `lead + words.len()` dwords of the list's scratch memory.
+        unsafe { write_list(host, words, to) };
+        Some((chunk, offset + lead as u64 * 4))
     }
 
     /// The word a table's list holds for the record at `handle`, an entry
@@ -6275,6 +6475,9 @@ impl State {
                         index
                     };
                     count(constant_kind);
+                    // SAFETY: live buffer held by `list` or static shadow.
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+                    self.constants_at.insert((heap_key, index), (gpu, aligned));
                     constants(index)
                 }
                 None => {

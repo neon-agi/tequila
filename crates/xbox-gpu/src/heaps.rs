@@ -118,6 +118,11 @@ impl Kind {
     fn place(self) -> crate::hostmem::Place {
         if matches!(self, Kind::Card | Kind::CardTiles) {
             crate::hostmem::Place::Card
+        } else if self == Kind::Shared
+            && crate::host::host().is_some_and(|h| h.is_uma())
+            && crate::cardmem::uma_mode()
+        {
+            crate::hostmem::Place::Card
         } else {
             crate::hostmem::Place::Pc
         }

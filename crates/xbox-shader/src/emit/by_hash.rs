@@ -453,6 +453,12 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// Whether program `h` reads its tables' constants only through the tables' lists, never
+/// through root constant buffers ([`super::HostShader::rooted`]).
+pub(super) fn reads_lists(h: u64) -> bool {
+    matches!(h, 0x2f03a2df10503cef | 0x9991e29feaa26e3e)
+}
+
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
@@ -859,7 +865,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 7);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");

@@ -557,6 +557,27 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
+pub(crate) fn around_foreign_write(resource: *mut core::ffi::c_void) -> [Texture; 2] {
+    let barrier = |layout| Texture {
+        sync: [SYNC_ALL, SYNC_ALL],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
+        layout,
+        resource,
+        sub: WHOLE,
+        flags: 0,
+    };
+    [
+        barrier([LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]),
+        barrier([LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON]),
+    ]
+}
+
+pub(crate) fn record_known(list: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list, &[], barriers);
+    }
+}
+
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;

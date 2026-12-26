@@ -414,6 +414,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs the unrooted fallback (`Shader::form(quad, true)`) because the
+    /// combined root signature exceeded 64 dwords.
+    pub(crate) plain: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -548,7 +551,7 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || !host.rooted.is_empty(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -566,7 +569,8 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
+        self.shader
+            .form(self.quad, self.plain)
             .expect("host pipelines are made from translated shaders")
     }
 }
@@ -667,11 +671,23 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        let mut dwords = 0u32;
+        for &(s, _, quad) in &stages {
+            dwords += s.form(quad, false)?.host.root_dwords();
+        }
+        let plain = dwords > 64
+            && stages
+                .iter()
+                .any(|&(s, _, quad)| s.form(quad, false).is_some_and(|t| !t.host.rooted.is_empty()));
+        if plain {
+            tracing::debug!(
+                dwords,
+                ?shaders,
+                "host root signature: no room for rooted constant buffers, reading through lists"
+            );
         }
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            s.form(quad, plain)?;
         }
         let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
@@ -692,14 +708,14 @@ impl HostPipeline {
         let user_data = if constants_first(is_amd) {
             let wanted = stages
                 .iter()
-                .map(|&(shader, visibility, quad)| Some((translation(shader, quad)?.host.user_data_dwords(), visibility)))
+                .map(|&(shader, visibility, quad)| Some((shader.form(quad, plain)?.host.user_data_dwords(), visibility)))
                 .collect::<Option<Vec<_>>>()?;
             hoist_user_data(&mut params, &wanted)
         } else {
             vec![None; stages.len()]
         };
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
-            let translated = translation(shader, quad)?;
+            let translated = shader.form(quad, plain)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -711,6 +727,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(xbox_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                plain,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -832,7 +849,7 @@ impl HostPipeline {
         };
         let stage_dxil: Vec<Arc<[u8]>> = stages
             .iter()
-            .map(|&(s, _, quad)| s.dxil(quad))
+            .map(|&(s, _, quad)| s.dxil_for(quad, plain))
             .collect::<Option<Vec<_>>>()?;
         let code = |i: usize| {
             stage_dxil.get(i).map_or(

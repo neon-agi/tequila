@@ -613,6 +613,13 @@ struct Scheduler {
     finished: Condvar,
 }
 
+fn wait_finished<'a>(scheduler: &'a Scheduler, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+    lanes.finished_waiters += 1;
+    let mut woken = scheduler.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+    woken.finished_waiters = woken.finished_waiters.saturating_sub(1);
+    woken
+}
+
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
@@ -630,6 +637,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Number of threads currently waiting on `scheduler.finished`.
+    finished_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -693,6 +702,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
+                    finished_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -728,6 +738,12 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Stops accepting new decoded store entries and waits briefly for queued writes
+/// to flush before process exit.
+pub(crate) fn shutdown() {
+    store::shutdown(std::time::Duration::from_millis(1500));
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -775,7 +791,9 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -936,13 +954,12 @@ fn close_lane(id: u64) {
     for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = wait_finished(scheduler, lanes);
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1112,10 +1129,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = wait_finished(scheduler, lanes);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1209,10 +1223,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
+                with_tls_scratch(&BOUNCE_SCRATCH, size, |data| {
+                    read_into(request, data)?;
+                    out.copy_from_slice(data);
+                    Ok(size)
+                })
             })
         })
         .map(|()| Served::Plain)
@@ -1282,10 +1297,19 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        let inter = request.intermediate_size as usize;
+        let mut packed = take_tls_buf(&INFLATE_SCRATCH, inter);
+        let res = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"));
+        match res {
+            Ok(n) => {
+                packed.truncate(n);
+                return Ok(Cow::Owned(packed));
+            }
+            Err(hr) => {
+                give_tls_buf(&INFLATE_SCRATCH, packed);
+                return Err(hr);
+            }
+        }
     }
     Ok(source)
 }
@@ -1376,8 +1400,57 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Max capacity retained in thread-local DirectStorage scratch buffers.
+const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+
+thread_local! {
+    static BOUNCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static INFLATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_tls_scratch<R>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    size: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    slot.with_borrow_mut(|buf| {
+        buf.resize(size, 0);
+        let out = f(&mut buf[..size]);
+        if buf.capacity() > SCRATCH_RETAIN_CAP {
+            buf.clear();
+            buf.shrink_to(SCRATCH_RETAIN_CAP);
+        }
+        out
+    })
+}
+
+fn take_tls_buf(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    size: usize,
+) -> Vec<u8> {
+    let mut buf = slot.with_borrow_mut(std::mem::take);
+    buf.resize(size, 0);
+    buf
+}
+
+fn give_tls_buf(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    mut buf: Vec<u8>,
+) {
+    if buf.capacity() > SCRATCH_RETAIN_CAP {
+        buf.clear();
+        buf.shrink_to(SCRATCH_RETAIN_CAP);
+    }
+    slot.with_borrow_mut(|dst| {
+        if buf.capacity() > dst.capacity() {
+            *dst = buf;
+        }
+    });
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
+/// file into a reusable thread-local scratch buffer.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let _zone = xbox_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
@@ -1386,8 +1459,11 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
+    let mut bytes = take_tls_buf(&SOURCE_SCRATCH, size);
+    if let Err(hr) = read_into(request, &mut bytes) {
+        give_tls_buf(&SOURCE_SCRATCH, bytes);
+        return Err(hr);
+    }
     Ok(Cow::Owned(bytes))
 }
 

@@ -108,77 +108,141 @@ fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
     HapticsSetting::Auto
 }
 
-/// Stereo frames from the mixer to the player.
-struct Ring {
-    data: Box<[[f32; 2]]>,
-    start: usize,
-    len: usize,
-    /// For the log: mixer frames seen, frames dropped, peak before gain.
-    frames: u64,
-    dropped: u64,
-    peak: f32,
+/// Lock-free single-producer (audio mixer) / single-consumer (WASAPI player)
+/// stereo ring buffer. Control threads request clears by bumping `clear_gen`.
+struct SpscRing {
+    data: Box<[std::cell::UnsafeCell<[f32; 2]>]>,
+    mask: usize,
+    write: std::sync::atomic::AtomicUsize,
+    read: std::sync::atomic::AtomicUsize,
+    clear_gen: std::sync::atomic::AtomicU64,
+    seen_clear_gen: std::sync::atomic::AtomicU64,
+    /// For the log: mixer frames seen, frames dropped, peak bits before gain.
+    frames: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+    peak_bits: std::sync::atomic::AtomicU32,
 }
 
-impl Ring {
+// SAFETY: `write` is modified solely by the producer, `read` solely by the
+// consumer, and each slot is exclusively owned by the producer until `write`
+// is published (`Release`) and by the consumer until `read` advances (`Release`).
+unsafe impl Send for SpscRing {}
+unsafe impl Sync for SpscRing {}
+
+impl SpscRing {
     fn new(capacity: usize) -> Self {
+        assert!(capacity.is_power_of_two() && capacity > 0);
+        let data = (0..capacity)
+            .map(|_| std::cell::UnsafeCell::new([0.0; 2]))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            data: vec![[0.0; 2]; capacity].into_boxed_slice(),
-            start: 0,
-            len: 0,
-            frames: 0,
-            dropped: 0,
-            peak: 0.0,
+            data,
+            mask: capacity - 1,
+            write: std::sync::atomic::AtomicUsize::new(0),
+            read: std::sync::atomic::AtomicUsize::new(0),
+            clear_gen: std::sync::atomic::AtomicU64::new(0),
+            seen_clear_gen: std::sync::atomic::AtomicU64::new(0),
+            frames: std::sync::atomic::AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            peak_bits: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
-    fn push(&mut self, left: &[f32], right: &[f32]) {
+    fn push(&self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
-        for (&l, &r) in left.iter().zip(right) {
-            if self.len == cap {
-                self.start = (self.start + 1) % cap;
-                self.len -= 1;
-                self.dropped += 1;
+        let mut w = self.write.load(Ordering::Relaxed);
+        let r = self.read.load(Ordering::Acquire);
+        let mut room = cap.saturating_sub(w.wrapping_sub(r));
+        let mut dropped = 0u64;
+        let mut peak = 0.0f32;
+        for (&l, &r_samp) in left.iter().zip(right) {
+            if room == 0 {
+                dropped += 1;
+                continue;
             }
-            self.data[(self.start + self.len) % cap] = [l, r];
-            self.len += 1;
-            self.peak = self.peak.max(l.abs()).max(r.abs());
+            // SAFETY: slot `w & mask` is outside `[read, write)`.
+            unsafe { *self.data[w & self.mask].get() = [l, r_samp] };
+            w = w.wrapping_add(1);
+            room -= 1;
+            let a = l.abs().max(r_samp.abs());
+            if a.is_finite() {
+                peak = peak.max(a);
+            }
         }
-        self.frames += 1;
+        self.write.store(w, Ordering::Release);
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if dropped > 0 {
+            self.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
+        if peak > 0.0 {
+            self.peak_bits.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn sync_clear(&self) {
+        let g = self.clear_gen.load(Ordering::Acquire);
+        if g != self.seen_clear_gen.load(Ordering::Relaxed) {
+            self.seen_clear_gen.store(g, Ordering::Relaxed);
+            let w = self.write.load(Ordering::Acquire);
+            self.read.store(w, Ordering::Release);
+        }
+    }
+
+    /// Drops the oldest frames beyond `max`, keeping latency bounded.
+    fn trim(&self, max: usize) {
+        self.sync_clear();
+        let w = self.write.load(Ordering::Acquire);
+        let r = self.read.load(Ordering::Relaxed);
+        let len = w.wrapping_sub(r);
+        if len > max {
+            let extra = len - max;
+            self.read.store(r.wrapping_add(extra), Ordering::Release);
+            self.dropped.fetch_add(extra as u64, Ordering::Relaxed);
+        }
     }
 
     /// Takes up to `out.len()` frames; returns how many.
-    fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
-        let n = out.len().min(self.len);
-        let cap = self.data.len();
+    fn pop_into(&self, out: &mut [[f32; 2]]) -> usize {
+        self.sync_clear();
+        let w = self.write.load(Ordering::Acquire);
+        let r = self.read.load(Ordering::Relaxed);
+        let n = out.len().min(w.wrapping_sub(r));
         for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.data[(self.start + i) % cap];
+            // SAFETY: slot `(r + i) & mask` is within `[read, write)`.
+            *o = unsafe { *self.data[r.wrapping_add(i) & self.mask].get() };
         }
-        self.start = (self.start + n) % cap;
-        self.len -= n;
+        if n > 0 {
+            self.read.store(r.wrapping_add(n), Ordering::Release);
+        }
         n
     }
 
-    /// Drops the oldest frames beyond `max`, so latency stays bounded when
-    /// the mixer runs a little faster than the controller.
-    fn trim(&mut self, max: usize) {
-        if self.len > max {
-            let extra = self.len - max;
-            self.start = (self.start + extra) % self.data.len();
-            self.len = max;
-            self.dropped += extra as u64;
+    fn stats(&self, reset: bool) -> (u64, u64, f32) {
+        if reset {
+            (
+                self.frames.swap(0, Ordering::Relaxed),
+                self.dropped.swap(0, Ordering::Relaxed),
+                f32::from_bits(self.peak_bits.swap(0, Ordering::Relaxed)),
+            )
+        } else {
+            (
+                self.frames.load(Ordering::Relaxed),
+                self.dropped.load(Ordering::Relaxed),
+                f32::from_bits(self.peak_bits.load(Ordering::Relaxed)),
+            )
         }
     }
 
-    fn clear(&mut self) {
-        self.start = 0;
-        self.len = 0;
+    fn request_clear(&self) {
+        self.clear_gen.fetch_add(1, Ordering::Release);
     }
 }
 
-static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
+static RING_STATE: std::sync::OnceLock<SpscRing> = std::sync::OnceLock::new();
 
-fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
-    RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn ring() -> &'static SpscRing {
+    RING_STATE.get_or_init(|| SpscRing::new(RING))
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
@@ -286,7 +350,7 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        if let Some(ring) = RING_STATE.get() {
             ring.push(left, right);
         }
     }
@@ -300,7 +364,7 @@ fn start_player() {
     if STOPPING.load(Ordering::Acquire) || PLAYER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    *lock() = Some(Ring::new(RING));
+    ring().request_clear();
     ACTIVE.store(true, Ordering::Release);
     if let Err(e) = std::thread::Builder::new()
         .name("xbox-haptics".into())
@@ -392,8 +456,8 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
+            if let Some(ring) = RING_STATE.get() {
+                ring.request_clear();
             }
         }
         HapticsSetting::ForceOn => {
@@ -414,8 +478,8 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
                 }
             } else {
                 ACTIVE.store(false, Ordering::Release);
-                if let Some(ring) = lock().as_mut() {
-                    ring.clear();
+                if let Some(ring) = RING_STATE.get() {
+                    ring.request_clear();
                 }
             }
         }
@@ -429,8 +493,8 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    if let Some(ring) = lock().as_mut() {
-        ring.clear();
+    if let Some(ring) = RING_STATE.get() {
+        ring.request_clear();
     }
     wake_player();
 }
@@ -547,7 +611,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, RING_STATE, STOPPING, interleave, ring};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -607,8 +671,8 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
+            if let Some(ring) = RING_STATE.get() {
+                ring.request_clear();
             }
             if STOPPING.load(Ordering::Acquire) {
                 break;
@@ -757,21 +821,11 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
-                let (got, stats) = {
-                    let mut guard = lock();
-                    let Some(ring) = guard.as_mut() else {
-                        return Ok(());
-                    };
-                    ring.trim(BACKLOG);
-                    let got = ring.pop_into(&mut frames[..want]);
-                    let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
-                        ring.frames = 0;
-                        ring.dropped = 0;
-                        ring.peak = 0.0;
-                    }
-                    (got, stats)
-                };
+                let ring = ring();
+                ring.trim(BACKLOG);
+                let got = ring.pop_into(&mut frames[..want]);
+                let reset_stats = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
+                let stats = ring.stats(reset_stats);
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
@@ -833,18 +887,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_keeps_order_and_drops_oldest() {
-        let mut r = Ring::new(4);
+    fn ring_keeps_order_and_drops_newest_on_overflow() {
+        let r = SpscRing::new(4);
         r.push(&[1.0, 2.0, 3.0], &[-1.0, -2.0, -3.0]);
         r.push(&[4.0, 5.0], &[-4.0, -5.0]);
-        assert_eq!(r.dropped, 1);
-        assert_eq!(r.frames, 2);
-        assert_eq!(r.peak, 5.0);
+        assert_eq!(r.stats(false), (2, 1, 4.0));
         let mut out = [[0.0; 2]; 8];
         assert_eq!(r.pop_into(&mut out), 4);
         assert_eq!(
             out[..4],
-            [[2.0, -2.0], [3.0, -3.0], [4.0, -4.0], [5.0, -5.0]]
+            [[1.0, -1.0], [2.0, -2.0], [3.0, -3.0], [4.0, -4.0]]
         );
         assert_eq!(r.pop_into(&mut out), 0);
         r.push(&[1.0, 2.0, 3.0], &[0.0; 3]);
@@ -967,5 +1019,29 @@ mod tests {
         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
         }
+    }
+
+    #[test]
+    fn spsc_ring_wraps_drops_trims_and_clears() {
+        let r = SpscRing::new(8);
+        r.push(&[1.0, 2.0, 3.0, 4.0, 5.0], &[-1.0, -2.0, -3.0, -4.0, -5.0]);
+        let mut out = [[0.0f32; 2]; 3];
+        assert_eq!(r.pop_into(&mut out), 3);
+        assert_eq!(out, [[1.0, -1.0], [2.0, -2.0], [3.0, -3.0]]);
+        // Wrap around past capacity 8; push 7 frames when only 6 slots free -> 1 dropped.
+        r.push(
+            &[6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+            &[0.0; 7],
+        );
+        assert_eq!(r.stats(false).1, 1);
+        r.trim(4);
+        let mut tail = [[0.0f32; 2]; 8];
+        assert_eq!(r.pop_into(&mut tail), 4);
+        assert_eq!(tail[0][0], 8.0);
+        assert_eq!(tail[3][0], 11.0);
+        // Cross-thread clear request discards queued frames.
+        r.push(&[1.0, 2.0], &[3.0, 4.0]);
+        r.request_clear();
+        assert_eq!(r.pop_into(&mut tail), 0);
     }
 }

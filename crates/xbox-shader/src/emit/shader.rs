@@ -29,6 +29,16 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// The first register of table constant views bound as root constant buffers
+/// ([`super::HostShader::rooted`]): `b<ROOTED_CBV + k>` in [`ROOT_CBV_SPACE`].
+pub const ROOTED_CBV: u8 = 128;
+/// The entry of [`super::HostShader::rooted`] that stands for the table's list itself
+/// ([`SLOT_TABLES`]): the root constant buffer shows [`LIST_LEAD`] dwords of packed
+/// two-bit view shifts, then the list's dwords.
+pub const WHOLE_LIST: u32 = u32::MAX;
+/// The dwords before a table's list that hold the shift ([`SLOT_SHIFTS`]) of each view
+/// it names, in dwords: two bits an entry, covering the first `LIST_LEAD * 16` entries.
+pub const LIST_LEAD: u32 = 64;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -921,7 +931,9 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            let wave32 = self.threads.is_some() && self.mesh.is_none() && self.wave_size == Some(32);
+            self.m.set_no_helper_lanes(!self.pixel);
+            self.m.optimise_for(passes, wave32, super::host_is_amd_now());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

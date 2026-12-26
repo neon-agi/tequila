@@ -69,6 +69,8 @@ pub(crate) struct Pending {
     /// The worker making it at the lowest priority, its index + 1 (the
     /// rest after a `drawn` hold); 0 otherwise ([`raise_maker`]).
     maker: AtomicUsize,
+    /// When a compile deferred by the memory guard may be retried (`host::now_ms`; 0: none).
+    retry_at: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -93,6 +95,7 @@ impl Pending {
             base: None,
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -113,6 +116,7 @@ impl Pending {
             base: Some(base.clone()),
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -165,7 +169,12 @@ impl Pending {
         let lasting = self.lasting();
         let drawn = !self.computes() && (lasting || drawn_before(&self.key));
         let warming = !lasting && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        crate::memguard::take_deferred();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        if crate::memguard::take_deferred() && made.is_none() && !passed {
+            self.defer();
+            return;
+        }
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -182,7 +191,12 @@ impl Pending {
                 done.notify_all();
                 return;
             }
+            crate::memguard::take_deferred();
             made = host();
+            if crate::memguard::take_deferred() && made.is_none() {
+                self.defer();
+                return;
+            }
         }
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
@@ -203,13 +217,9 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            // On Intel under Windows, defer dropping unused warmed PSOs until
-            // in-flight submissions finish (avoids Battlemage driver faults).
-            if crate::host::is_intel() {
-                crate::host::retire(made);
-            } else {
-                drop(made);
-            }
+            // Defer dropping unused warmed PSOs until in-flight submissions
+            // finish (`retire` drops inline when nothing is in flight).
+            crate::host::retire(made);
         }
         {
             let (lock, done) = &DONE;
@@ -231,6 +241,32 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    fn retry_waits(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        at != 0 && crate::host::now_ms() < at
+    }
+
+    fn defer(&self) {
+        static PUT_OFF: AtomicU64 = AtomicU64::new(0);
+        let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                shaders = ?self.shaders,
+                so_far = n,
+                "host pipeline not made: memory guard; it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+            );
+        }
+        self.put_back();
+    }
+
+    fn put_back(&self) {
+        self.retry_at.store(crate::host::now_ms().saturating_add(RETRY_AFTER_MS).max(1), Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
     }
 
     /// Whether a `drawn` hold makes it before the title gets its input
@@ -1689,7 +1725,12 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
+const RETRY_AFTER_MS: u64 = 1000;
+
 fn start(p: &Arc<Pending>, priority: u8) {
+    if p.retry_waits() {
+        return;
+    }
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
@@ -2100,6 +2141,8 @@ mod tests {
             container: std::sync::Mutex::new(Vec::new()),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            plain: OnceLock::new(),
+            plain_quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "emu-xbox"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -772,7 +772,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "xbox-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -782,11 +782,11 @@ dependencies = [
 
 [[package]]
 name = "xbox-formats"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "xbox-game"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "memchr",
  "thiserror",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "xbox-gpu"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "xbox-hle"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "blake3",
  "opus-pure",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "xbox-loader"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "xbox-pe"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "object",
  "thiserror",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "xbox-pipeline"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "xbox-shader"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "blake3",
  "thiserror",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "xbox-tracy"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

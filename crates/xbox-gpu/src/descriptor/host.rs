@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
@@ -385,12 +386,13 @@ impl HostHeap {
         } else {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
-        let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
-            // (A view heap's memory is in no pool of the account: the
-            // system's figures around its making say what it takes.)
-            if !sampler {
+        let make = |count: u32| -> windows::core::Result<(ID3D12DescriptorHeap, u64)> {
+            let before = if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
-            }
+                host.video_memory_groups().map(|[own, _]| own[1])
+            } else {
+                None
+            };
             // SAFETY: plain heap creation.
             let heap = unsafe {
                 host.device
@@ -401,10 +403,14 @@ impl HostHeap {
                         NodeMask: 0,
                     })
             };
-            if !sampler {
+            let delta = if !sampler {
                 host.log_video_memory("right after that view heap is made");
-            }
-            heap
+                let after = host.video_memory_groups().map(|[own, _]| own[1]);
+                before.zip(after).map(|(b, a)| a.saturating_sub(b)).unwrap_or(0)
+            } else {
+                0
+            };
+            heap.map(|h| (h, delta))
         };
         // A view heap: a null slot, the single slots and the staged views
         // past the title's.
@@ -420,7 +426,7 @@ impl HostHeap {
         } else {
             xbox_shader::emit::view_heap_limit()
         };
-        let (heap, count, size) = if sampler {
+        let (heap, count, size, measured_bytes) = if sampler {
             // A sampler heap of the most a host takes, whatever the title's
             // count: shaders that pick a sampler by an index they compute
             // clamp it to 2,047 (`xbox_shader::emit::Shader::heap_handle`),
@@ -431,7 +437,7 @@ impl HostHeap {
             // title's hold a plain sampler.
             let size = count.max(SAMPLERS);
             match make(size) {
-                Ok(heap) => {
+                Ok((heap, delta)) => {
                     // SAFETY: a live heap; slots inside it.
                     unsafe {
                         let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
@@ -452,7 +458,7 @@ impl HostHeap {
                             );
                         }
                     }
-                    (heap, count, size)
+                    (heap, count, size, delta)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
@@ -461,7 +467,7 @@ impl HostHeap {
             }
         } else if null == 0 {
             match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+                Ok((heap, delta)) => (heap, count, count + extra, delta),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
                     return None;
@@ -476,7 +482,7 @@ impl HostHeap {
             }
             let fitted = count.min(end);
             match make(size) {
-                Ok(heap) => (heap, fitted, size),
+                Ok((heap, delta)) => (heap, fitted, size, delta),
                 Err(e) => {
                     tracing::warn!(error = %e, count, size, "host view heap: not made");
                     return None;
@@ -490,6 +496,19 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
+        let tracked_bytes = if measured_bytes > 0 {
+            measured_bytes
+        } else {
+            u64::from(size) * u64::from(step.max(32))
+        };
+        if let Ok(obj) = heap.cast::<ID3D12Object>() {
+            crate::hostmem::object(
+                crate::hostmem::Pool::DescriptorHeaps,
+                crate::hostmem::Place::Card,
+                &obj,
+                tracked_bytes,
+            );
+        }
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
@@ -1187,6 +1206,26 @@ impl HostHeap {
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
         self.shifts.as_ref().map(|s| &s.0)
+    }
+
+    /// What stands before a table's list of view slots `words`
+    /// (`xbox_shader::emit::LIST_LEAD`): each view's shift in dwords, two bits an entry.
+    /// Words carrying packed shift bits (when `BYTES_IN_HEAP` is clear) are masked to
+    /// their host slot (`0xcfff_ffff`).
+    pub(crate) fn list_lead(&self, words: &[u32]) -> [u32; xbox_shader::emit::LIST_LEAD as usize] {
+        lead_of(words, |w| {
+            if w & xbox_shader::emit::BYTES_IN_HEAP != 0 {
+                return None;
+            }
+            Some(
+                self.shifts
+                    .as_ref()?
+                    .2
+                    .held
+                    .get((w & 0xcfff_ffff) as usize)?
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -2499,6 +2538,45 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+}
+
+/// Packs the two-bit dword shift of the first `LIST_LEAD * 16` entries of `words`.
+fn lead_of(
+    words: &[u32],
+    held: impl Fn(u32) -> Option<u8>,
+) -> [u32; xbox_shader::emit::LIST_LEAD as usize] {
+    let mut lead = [0; xbox_shader::emit::LIST_LEAD as usize];
+    for (k, &w) in words.iter().take(lead.len() * 16).enumerate() {
+        if let Some(shift) = held(w) {
+            lead[k / 16] |= (u32::from(shift) / 4 & 3) << (2 * (k % 16));
+        }
+    }
+    lead
+}
+
+#[cfg(test)]
+#[test]
+fn shifts_before_a_list() {
+    let held = [0u8, 4, 8, 12];
+    let mut words = vec![0u32; 1100];
+    (words[1], words[15], words[16], words[1023], words[1024]) = (1, 2, 3, 2, 3);
+    words[2] = xbox_shader::emit::BYTES_IN_HEAP | 3;
+    let lead = lead_of(&words, |w| {
+        if w & xbox_shader::emit::BYTES_IN_HEAP != 0 {
+            return None;
+        }
+        held.get((w & 0xcfff_ffff) as usize).copied()
+    });
+    let shift = |k: usize| (lead[k / 16] >> (2 * (k % 16)) & 3) * 4;
+    for k in 0..1024 {
+        let expected = match k {
+            1 => 4,
+            15 | 1023 => 8,
+            16 => 12,
+            _ => 0,
+        };
+        assert_eq!(shift(k), expected, "entry {k}");
+    }
 }
 
 /// The report's line (diagnostics builds).

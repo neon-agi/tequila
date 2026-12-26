@@ -1441,11 +1441,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let hdr = ctx.flags & FFX_HDR != 0;
+        // SAFETY: host output resource is alive for the duration of this dispatch.
+        let out_res = unsafe { ID3D12Resource::from_raw_borrowed(&out) };
+        let aimed = out_res.and_then(|r| crate::sharpen::aim(list, r, upscale, hdr));
+        let eval_out = aimed.as_ref().map_or(out, crate::sharpen::Aimed::raw);
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", eval_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1471,7 +1476,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            match (aimed, out_res) {
+                (Some(aimed), Some(r)) => crate::sharpen::record_aimed(list, state, aimed, r, hdr),
+                _ => crate::sharpen::record(list, state, out, hdr),
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -1493,6 +1501,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
+            if let Some(aimed) = aimed {
+                aimed.let_go(list);
+            }
             once_failed("evaluating", result);
         }
     });
